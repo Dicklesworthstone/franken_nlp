@@ -4087,6 +4087,29 @@ original source/question pair. See
 [complete-document INT8 question populations](docs/native-question-populations-int8.md)
 for commands, strict records, resource limits and the pending validation gates.
 
+## Implemented candidate INT8 complete-document summary populations
+
+`fnlp candidate summarize-corpus` processes ordered `{id,text}` records
+through one resident INT8 model. Each original document receives either the
+default exact bullet/evidence aggregation, explicit `--synthesize-summary`
+from collected verified quotations, or bounded `--hierarchical-summary`
+quotation selection. Generated map bullets never become source facts.
+The complete source and all native continuation results remain bound to the
+prepared request; a failed pass cannot publish a successful partial summary.
+
+`fnlp candidate summarize-job start|resume` carries the same modes through
+the authenticated owned-job runner, with opt-in result retention and original
+or retained-input replay. Resume binds both option sets, aggregation, evidence,
+hierarchy, encoding and prefill policy before repair or pending inference.
+
+Both routes compose compact input, bounded prefill and persistent projection
+teams. Admission covers retained discovery and continuation token arrays,
+complete evidence/frontiers, separate native-source and synthesis verification
+pools, and exact reducer scans. Citation validity establishes structural source
+membership; quality, semantic support and performance remain unqualified.
+See [complete-document INT8 summary populations](docs/native-summary-populations-int8.md)
+for commands, resource semantics and pending validation gates.
+
 ## Implemented candidate INT4 complete-source question corpora
 
 `fnlp candidate source-int4 answer-corpus` accepts ordered
