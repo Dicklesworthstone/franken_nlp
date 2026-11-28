@@ -10,7 +10,7 @@ pub mod hierarchy;
 pub const INT8_QUESTION_SYNTHESIS_EXECUTION: &str = "portable-int8-question-verbatim-evidence-synthesis-v1";
 const SEMANTICS: &str = "answer-from-collected-quotes-not-full-document-equivalence-v1";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct QuestionSynthesisLimits {
     /// ALL distinct (chunk, quote) passages must fit. Never top-k or truncate.
     pub max_evidence_passages: usize,

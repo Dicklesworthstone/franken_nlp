@@ -62,8 +62,9 @@ pub(crate) fn check_limits(config: Int8QuestionDocumentBatchConfig, limits: JobL
         || config.mapping.reduction.max_result_bytes > limits.max_result_bytes {
         return Err(BatchCode::InvalidLimits.into());
     }
-    // Verification has no journal columns. The immutable total attempt cap
-    // therefore bounds all three counters across failures and resumed runs.
+    // Discovery, synthesis and every hierarchy pass share this one complete
+    // QA verification allowance. It has no journal columns; the immutable
+    // attempt cap bounds all three counters across failures and resumed runs.
     // A new process-local ledger cannot renew this complete lifetime authority.
     verification_lifetime(config.verification, config.max_verification, limits.max_attempts)
 }

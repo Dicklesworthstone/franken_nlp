@@ -5,7 +5,7 @@ use crate::{canonjson,
     execution_identity::{NumericsProfile, Sha256Digest, ThinkingMode, ToolMode},
     jobs::{FrozenManifest, JobContract, JobError, JobId, JobInput, JobSecret, MismatchField,
         question_document::quantized::tests::{config, limits}},
-    native_engine::{artifact_bridge::ArtifactIdentity, decode::DecodeCancellationKind,
+    native_engine::{artifact_bridge::ArtifactIdentity, constrained_int8, decode::DecodeCancellationKind,
         lmhead::NANBEIGE_VOCAB_SIZE, strict_int8::STRICT_INT8_EXECUTION},
     tasks::answer::ANSWER_TASK_VERSION,
     tokenizer::{embedded::EmbeddedTokenizer, pinned_controls, untrusted::SafeBpeLimits}};
@@ -153,4 +153,95 @@ fn compact_policy_and_same_pair_reconstruction_allowance_bind_the_recipe() {
     let recipe = serde_json::to_value(compact.job_recipe()).unwrap();
     assert_eq!(recipe["input_encoding"]["ownership"], "one-original-source-question-prepare-and-execute-reconstruction-v1");
     assert!(recipe["input_encoding"]["accounting"].as_str().unwrap().contains("not-journal-debits"));
+}
+
+fn neural_factory(hierarchical: bool) -> Int8QuestionDocumentJobPlanner {
+    let mut config = config();
+    config.synthesis = Some(QuestionSynthesisLimits { max_evidence_passages: 8, max_evidence_bytes: 4096 });
+    if hierarchical {
+        config.hierarchy = Some(QuestionHierarchyLimits { max_levels: 3, max_passes: 4,
+            max_tokenizer_calls: 1024, max_tokenizer_bytes: 1 << 20 });
+    }
+    Int8QuestionDocumentJobPlanner::new(compiler(config), limits(config)).unwrap()
+}
+
+#[test]
+fn durable_neural_modes_fund_all_continuations_before_native_execution() {
+    let independent = factory().prepare_with_control(document(SOURCE, QUESTION), &mut Continue).unwrap();
+    let one = constrained_int8::planned_work(8128, 64).unwrap();
+    for hierarchical in [false, true] {
+        let planner = neural_factory(hierarchical);
+        let prepared = planner.prepare_with_control(document(SOURCE, QUESTION), &mut Continue).unwrap();
+        let passes = if hierarchical { 4 } else { 1 };
+        let expected = (0..passes).try_fold(independent.planned_work(), |sum, _| sum.checked_add(one)).unwrap();
+        assert_eq!(prepared.execution_identities(), independent.execution_identities());
+        assert_eq!(prepared.planned_work(), expected);
+        assert_eq!(planner.durable_work(&prepared).unwrap(), JobWork { model: expected,
+            mask_node_visits: independent.reserved_mask_visits() + passes as u64 * 1000 });
+        assert_eq!(planner.max_output_tokens(), if hierarchical { 4 * 64 } else { 0 });
+    }
+}
+
+#[test]
+fn synthesis_and_every_hierarchy_limit_are_authenticated_resume_policy() {
+    let input = record(SOURCE, QUESTION);
+    let original = neural_factory(true);
+    let original_binding = frozen(&original, &input).binding;
+    for axis in 0..6 {
+        let mut config = *original.config();
+        match axis {
+            0 => config.synthesis.as_mut().unwrap().max_evidence_passages -= 1,
+            1 => config.synthesis.as_mut().unwrap().max_evidence_bytes -= 1,
+            2 => config.hierarchy.as_mut().unwrap().max_levels -= 1,
+            3 => config.hierarchy.as_mut().unwrap().max_passes -= 1,
+            4 => config.hierarchy.as_mut().unwrap().max_tokenizer_calls -= 1,
+            _ => config.hierarchy.as_mut().unwrap().max_tokenizer_bytes -= 1,
+        }
+        let changed = Int8QuestionDocumentJobPlanner::new(compiler(config), limits(config)).unwrap();
+        assert_eq!(original_binding.compare(&frozen(&changed, &input).binding),
+            Err(JobError::Mismatch(MismatchField::Recipe)), "axis {axis}");
+    }
+    let independent = factory();
+    let flat = neural_factory(false);
+    assert_eq!(frozen(&independent, &input).binding.compare(&frozen(&flat, &input).binding),
+        Err(JobError::Mismatch(MismatchField::Recipe)));
+    assert_eq!(frozen(&flat, &input).binding.compare(&original_binding),
+        Err(JobError::Mismatch(MismatchField::Recipe)));
+    let baseline_recipe = serde_json::to_value(independent.job_recipe()).unwrap();
+    assert!(baseline_recipe.get("synthesis").is_none());
+    assert!(baseline_recipe.get("hierarchy").is_none());
+    assert_eq!(baseline_recipe["execution"], INT8_QUESTION_EXECUTION);
+    assert_eq!(serde_json::to_value(flat.job_recipe()).unwrap()["execution"], INT8_QUESTION_SYNTHESIS_EXECUTION);
+    assert_eq!(serde_json::to_value(original.job_recipe()).unwrap()["execution"], INT8_QUESTION_HIERARCHY_EXECUTION);
+}
+
+#[test]
+fn neural_jobs_keep_compact_schedule_and_original_cancellation_authority() {
+    let policy = UntrustedEncoding::SafeBpeV1(SafeBpeLimits { max_input_bytes: 8192, max_output_tokens: 8192,
+        max_pair_checks: 1 << 20, max_pair_bytes: 1 << 24 });
+    let total = SafeBpeWorkLimits { max_input_bytes: 1 << 20, max_output_tokens: 1 << 20,
+        max_pair_checks: 1 << 28, max_pair_bytes: 1 << 32 };
+    for hierarchical in [false, true] {
+        let planner = neural_factory(hierarchical).with_map_document_encoding(policy.clone(), total).unwrap()
+            .with_layer_major_prefill(prefill(4)).unwrap();
+        let recipe = serde_json::to_value(planner.job_recipe()).unwrap();
+        assert!(recipe.get("synthesis").is_some());
+        assert_eq!(recipe.get("hierarchy").is_some(), hierarchical);
+        assert_eq!(recipe["prefill"]["max_batch_rows"], 4);
+        assert!(recipe.get("input_encoding").is_some());
+        let prepared = planner.prepare_with_control(document(SOURCE, QUESTION), &mut Continue).unwrap();
+        assert_eq!(planner.durable_work(&prepared).unwrap().model, prepared.planned_work());
+        use DecodeCancellationKind::*;
+        for cause in [User, Timeout, Deadline, PollQuota, CostBudget, FailFast, RaceLost,
+            ParentCancelled, ResourceUnavailable, Shutdown, LinkedExit] {
+            let failure = planner.prepare_with_control(document(SOURCE, QUESTION), &mut Stop(cause)).err().unwrap();
+            assert_eq!(failure.fault, BatchFault::cancelled(cause));
+            assert!(failure.stop);
+        }
+        let changed = neural_factory(hierarchical).with_map_document_encoding(policy.clone(), total).unwrap()
+            .with_layer_major_prefill(prefill(2)).unwrap();
+        let input = record(SOURCE, QUESTION);
+        assert_eq!(frozen(&planner, &input).binding.compare(&frozen(&changed, &input).binding),
+            Err(JobError::Mismatch(MismatchField::Recipe)));
+    }
 }

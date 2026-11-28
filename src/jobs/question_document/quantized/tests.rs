@@ -9,7 +9,7 @@ pub(crate) fn config() -> Int8QuestionDocumentBatchConfig {
     let one = constrained_int8::planned_work(8128, 64).unwrap();
     let item = (0..64).try_fold(Int8Work::default(), |sum, _| sum.checked_add(one)).unwrap();
     let total = item.checked_add(item).unwrap(); let verification = GroundingBudget::default();
-    Int8QuestionDocumentBatchConfig { options: AnswerOptions::default(),
+    Int8QuestionDocumentBatchConfig { options: AnswerOptions::default(), synthesis: None, hierarchy: None,
         budget: TaskBudget { max_input_tokens: 8192, max_output_tokens: 64, max_output_bytes: 65_536,
             max_grammar_states: 4096, max_kv_bytes: Int8MemoryRequirement::for_context(8192).unwrap().kv_bytes },
         planning: SourcePlanningLimits::default(), mapping: Int8SourceMapLimits {
@@ -105,4 +105,38 @@ fn every_native_mask_and_whole_owner_mismatch_refuses_before_private_io() {
     assert!(memory().requirements(config, huge, JobInputMemory::RetainedRecord).is_ok());
     let mut too_big = config; too_big.max_question_bytes = original.max_input_bytes_per_item + 1;
     assert!(check_limits(too_big, original).is_err());
+}
+
+#[test]
+fn neural_document_memory_keeps_lifetime_attempts_and_retained_tokens_separate() {
+    use crate::tasks::source_planning::quantized::long::question::synthesis::{
+        QuestionSynthesisLimits, hierarchy::QuestionHierarchyLimits};
+    let baseline = config();
+    let independent = memory().requirements(baseline, limits(baseline), JobInputMemory::RetainedRecord).unwrap();
+    for hierarchical in [false, true] {
+        let mut config = baseline;
+        config.synthesis = Some(QuestionSynthesisLimits { max_evidence_passages: 8, max_evidence_bytes: 4096 });
+        if hierarchical {
+            config.hierarchy = Some(QuestionHierarchyLimits { max_levels: 3, max_passes: 4,
+                max_tokenizer_calls: 1024, max_tokenizer_bytes: 1 << 20 });
+        }
+        let job = limits(config);
+        let retained = memory().requirements(config, job, JobInputMemory::RetainedRecord).unwrap();
+        let complete = memory().requirements(config, job, JobInputMemory::CompletePopulation).unwrap();
+        assert_eq!(retained.population_buffer_bytes, independent.population_buffer_bytes);
+        assert_eq!(complete.document.input_bytes - retained.document.input_bytes, 2 * job.max_snapshot_bytes);
+        assert!(retained.document.input_bytes > independent.document.input_bytes);
+        assert!(retained.document.document_workspace_bytes > independent.document.document_workspace_bytes);
+        assert_eq!(retained.document.max_output_tokens, if hierarchical { 4 * 64 } else { 0 });
+        assert_eq!(retained.document.output_reservation_bytes,
+            4 * retained.document.max_output_bytes + 8 * retained.document.max_output_tokens + 4096);
+        for axis in 0..3 {
+            let mut short = config;
+            match axis { 0 => short.max_verification.max_fields -= 1,
+                1 => short.max_verification.max_matches -= 1, _ => short.max_verification.max_scan_steps -= 1 }
+            assert!(memory().requirements(short, job, JobInputMemory::RetainedRecord).is_err());
+        }
+        let mut retry = job; retry.max_attempts += 1;
+        assert!(memory().requirements(config, retry, JobInputMemory::RetainedRecord).is_err());
+    }
 }

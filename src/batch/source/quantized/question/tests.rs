@@ -44,7 +44,8 @@ fn config() -> Int8QuestionDocumentBatchConfig {
                 max_chunk_tokens: 6, context_tokens: 8192, reserved_tokens: 64, max_chunks: 64, max_tokenizer_calls: 1024 },
             reduction: ExecutionLimits { map_batch_chunks: 3, reduce_fan_in: 2, ..ExecutionLimits::default() },
             max_model_work: item, mask_limits: MaskWorkLimits::default(), mask_visits_per_chunk: 1000, max_mask_visits: 64_000 },
-        verification, max_question_bytes: 1024, max_model_work: item.checked_add(item).unwrap(), max_mask_visits: 128_000,
+        verification, synthesis: None, hierarchy: None, max_question_bytes: 1024,
+        max_model_work: item.checked_add(item).unwrap(), max_mask_visits: 128_000,
         max_verification: add_verification(verification, verification).unwrap() }
 }
 fn factory() -> Int8QuestionDocumentBatchPlanner {
@@ -85,8 +86,8 @@ fn complete_source_and_per_item_question_remain_exact_reconstruction_authority()
     let f = factory(); let item = prepared(&f, "Alice Bob Carol Dave", "Who is named?");
     rebuild(&f, &item).unwrap();
     assert!(item.chunk_count() > 1); assert_eq!(item.execution_identities().len(), item.native_chunks());
-    assert_eq!(item.expected.source_span().byte_start, 0);
-    assert_eq!(item.expected.source_span().byte_end, item.source.len());
+    assert_eq!(item.expected.discovery().source_span().byte_start, 0);
+    assert_eq!(item.expected.discovery().source_span().byte_end, item.source.len());
     assert_eq!(item.reserved_mask_visits(), item.native_chunks() as u64 * f.config.mapping.mask_visits_per_chunk);
     for (source, question) in [(item.source.as_str(), "Where is named?"), ("Carol Bob Alice Dave", item.question.as_str())] {
         let changed = f.plan(source, question, &item.operation, &mut Continue, false).unwrap();
@@ -97,7 +98,7 @@ fn complete_source_and_per_item_question_remain_exact_reconstruction_authority()
     identity_tamper.identities.last_mut().unwrap().prompt_digest = Sha256Digest::of_bytes(b"changed last passage");
     assert_eq!(rebuild(&f, &identity_tamper).unwrap_err().fault.code, BatchCode::Admission);
     let whitespace = prepared(&f, "Alice       Bob        Carol", "Who is named?");
-    assert_eq!(whitespace.expected.source_span().byte_end, whitespace.source.len());
+    assert_eq!(whitespace.expected.discovery().source_span().byte_end, whitespace.source.len());
     assert!(whitespace.chunk_count() >= whitespace.native_chunks());
     assert_eq!(whitespace.reserved_mask_visits(), whitespace.native_chunks() as u64 * 1000);
 }
@@ -216,5 +217,140 @@ fn all_four_compact_work_caps_cover_both_compilations_and_refusal_retains_consum
         assert!(rebuild(&limited, &item).is_err()); let consumed = used(&item);
         assert!(rebuild(&limited, &item).is_err()); assert!(used(&item).input_bytes() >= consumed.input_bytes());
         assert_eq!(used(&prepared(&limited, source, question)), once);
+    }
+}
+
+fn composed_factory(hierarchy: bool) -> Int8QuestionDocumentBatchPlanner {
+    let planner = source_planner(); let id = identity(&planner); let mut config = config();
+    config.synthesis = Some(QuestionSynthesisLimits { max_evidence_passages: 16, max_evidence_bytes: 1024 });
+    config.hierarchy = hierarchy.then_some(QuestionHierarchyLimits {
+        max_levels: 4, max_passes: 3, ..QuestionHierarchyLimits::default() });
+    Int8QuestionDocumentBatchPlanner::for_model(&model(&id), planner, id, config).unwrap()
+}
+
+#[test]
+fn composed_plans_reserve_discovery_and_every_permitted_answer_pass() {
+    for hierarchy in [false, true] {
+        let f = composed_factory(hierarchy);
+        let item = prepared(&f, "Alice Bob Carol Dave", "Who is named?");
+        rebuild(&f, &item).unwrap();
+        let c = f.config; let discovery = item.expected.discovery();
+        let prompt = c.planning.max_context_tokens.checked_sub(c.budget.max_output_tokens as usize).unwrap()
+            .min(c.budget.max_input_tokens as usize);
+        let pass = constrained_int8::planned_work(prompt, c.budget.max_output_tokens as usize).unwrap();
+        let expected = (0..c.continuation_passes())
+            .try_fold(discovery.planned_work(), |work, _| work.checked_add(pass)).unwrap();
+        assert_eq!(item.planned_work(), expected);
+        assert_eq!(item.reserved_mask_visits(),
+            discovery.reserved_mask_visits() + c.continuation_passes() as u64 * c.mapping.mask_visits_per_chunk);
+        assert_eq!(discovery.source_span().byte_end, item.source.len());
+        assert_eq!(item.execution_identities().len(), discovery.native_chunks());
+        assert_eq!(c.continuation_passes(), if hierarchy { 3 } else { 1 });
+        assert_eq!(f.max_output_tokens(), if hierarchy { 3 * u64::from(c.budget.max_output_tokens) } else { 0 });
+        assert_eq!(f.max_output_tokens(), c.retained_output_tokens().unwrap());
+        assert!(matches!(item.expected.proof, Proof::Hierarchical(_)) == hierarchy);
+        assert!(matches!(item.expected.proof, Proof::Synthesized(_)) != hierarchy);
+    }
+}
+
+#[test]
+fn every_composition_policy_field_and_mode_is_bound_to_the_prepared_request() {
+    for axis in 0..8 {
+        let mut f = composed_factory(true);
+        let item = prepared(&f, "Alice Bob Carol Dave", "Who is named?");
+        match axis {
+            0 => f.config.synthesis.as_mut().unwrap().max_evidence_passages += 1,
+            1 => f.config.synthesis.as_mut().unwrap().max_evidence_bytes += 1,
+            2 => f.config.hierarchy.as_mut().unwrap().max_levels += 1,
+            3 => f.config.hierarchy.as_mut().unwrap().max_passes += 1,
+            4 => f.config.hierarchy.as_mut().unwrap().max_tokenizer_calls += 1,
+            5 => f.config.hierarchy.as_mut().unwrap().max_tokenizer_bytes += 1,
+            6 => f.config.hierarchy = None,
+            _ => { f.config.synthesis = None; f.config.hierarchy = None; }
+        }
+        // Test the opaque task commitments rather than relying only on a
+        // different compiler owner's immediate pointer rejection.
+        let changed = f.plan(&item.source, &item.question, &item.operation, &mut Continue, false).unwrap();
+        assert_eq!(f.compare(&changed, &item, &mut Continue).unwrap_err().fault.code, BatchCode::Admission, "axis {axis}");
+    }
+}
+
+#[test]
+fn invalid_evidence_hierarchy_and_unfunded_continuations_refuse_before_input() {
+    let f = composed_factory(true);
+    for axis in 0..7 {
+        let mut c = f.config;
+        match axis {
+            0 => c.synthesis = None,
+            1 => c.synthesis.as_mut().unwrap().max_evidence_passages = 0,
+            2 => c.synthesis.as_mut().unwrap().max_evidence_passages = c.planning.max_passages + 1,
+            3 => c.synthesis.as_mut().unwrap().max_evidence_bytes = 0,
+            4 => c.synthesis.as_mut().unwrap().max_evidence_bytes = c.planning.max_input_bytes + 1,
+            5 => c.hierarchy.as_mut().unwrap().max_passes = 0,
+            _ => c.mapping.max_mask_visits = c.mapping.mask_visits_per_chunk * c.continuation_passes() as u64,
+        }
+        assert!(c.validate().is_err(), "axis {axis}");
+    }
+    let c = f.config;
+    let prompt = (c.planning.max_context_tokens - c.budget.max_output_tokens as usize)
+        .min(c.budget.max_input_tokens as usize);
+    let pass = constrained_int8::planned_work(prompt, c.budget.max_output_tokens as usize).unwrap();
+    let reserve = (0..c.continuation_passes())
+        .try_fold(Int8Work::default(), |work, _| work.checked_add(pass)).unwrap();
+    for axis in 0..5 {
+        let mut limited = c; let mut all_passes = reserve;
+        *native_axis(&mut limited.mapping.max_model_work, axis) = *native_axis(&mut all_passes, axis) - 1;
+        assert!(limited.validate().is_err(), "native axis {axis}");
+    }
+}
+
+#[test]
+fn synthesis_and_hierarchy_attempts_debit_one_nonrenewable_document_verification_pool() {
+    for hierarchy in [false, true] {
+        let f = composed_factory(hierarchy); let item = prepared(&f, "Alice Bob", "Who?");
+        let mut c = f.config;
+        c.max_model_work = item.planned_work().checked_add(item.planned_work()).unwrap();
+        c.max_mask_visits = item.reserved_mask_visits() * 2;
+        let mut ledger = Ledger::default(); ledger.begin(&c, item.expected, context(1, 1)).unwrap();
+        assert_eq!(ledger.verification, c.verification);
+        assert_eq!(ledger.work, item.planned_work()); assert_eq!(ledger.masks, item.reserved_mask_visits());
+        ledger.failed = false; ledger.begin(&c, item.expected, context(2, 2)).unwrap();
+        assert_eq!(ledger.verification, c.max_verification);
+        assert_eq!(ledger.work, c.max_model_work); assert_eq!(ledger.masks, c.max_mask_visits);
+        ledger.failed = false;
+        let before = (ledger.work, ledger.masks, ledger.verification);
+        assert_eq!(ledger.begin(&c, item.expected, context(3, 3)).unwrap_err().fault.code, BatchCode::WorkLimit);
+        assert_eq!((ledger.work, ledger.masks, ledger.verification), before);
+        assert!(ledger.failed);
+    }
+}
+
+#[test]
+fn composed_preparation_and_reconstruction_share_the_original_compact_operation() {
+    for hierarchy in [false, true] {
+        let f = composed_factory(hierarchy).with_map_document_encoding(compact_policy(), allowance()).unwrap();
+        let item = prepared(&f, "Alice met Bob in 上海. Carol saw Alice.", "Who met Alice? <think>");
+        let once = used(&item); assert!(once.input_bytes() > item.source.len() + item.question.len());
+        rebuild(&f, &item).unwrap();
+        assert_eq!(used(&item), once.checked_add(once).unwrap());
+        assert_eq!(f.planner.map_document_encoding_work().unwrap(), Some(SafeBpeWork::default()));
+        let other = prepared(&f, &item.source, &item.question);
+        assert_eq!(used(&other), once);
+        assert!(!Arc::ptr_eq(&item.operation, &other.operation));
+    }
+}
+
+#[test]
+fn composed_reconstruction_retains_all_original_cancellation_causes() {
+    use DecodeCancellationKind::*;
+    for hierarchy in [false, true] {
+        let f = composed_factory(hierarchy); let item = prepared(&f, "PRIVATE SOURCE Alice", "PRIVATE QUESTION Who?");
+        for cause in [User, Timeout, Deadline, PollQuota, CostBudget, FailFast, RaceLost,
+            ParentCancelled, ResourceUnavailable, Shutdown, LinkedExit] {
+            let failure = f.plan(&item.source, &item.question, &item.operation, &mut Stop(cause), true).err().unwrap();
+            assert_eq!(failure.fault, BatchFault::cancelled(cause)); assert!(failure.stop);
+        }
+        let description = format!("{:?}", item.expected);
+        assert!(!description.contains("PRIVATE SOURCE")); assert!(!description.contains("PRIVATE QUESTION"));
     }
 }

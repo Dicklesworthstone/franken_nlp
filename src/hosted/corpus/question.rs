@@ -51,7 +51,9 @@ pub fn int8_question_document_corpus_requirements(config: Int8QuestionDocumentBa
 impl NlpEngine {
     /// Stream strict {id,text,task_args:{question}} records. Each document keeps
     /// every independent passage answer, abstention and whitespace range with
-    /// original source coordinates. No failed chunk produces partial success.
+    /// original source coordinates. Optional synthesis or bounded hierarchy
+    /// consumes only verified quotations and retains its complete discovery.
+    /// No failed chunk or continuation produces partial success.
     #[allow(clippy::too_many_arguments)]
     pub fn batch_int8_question_documents<R, W>(&self, model: &ResidentInt8,
         planner: Int8QuestionDocumentBatchPlanner, vocabulary: Arc<ExtractionVocabulary>,
@@ -197,6 +199,7 @@ pub(in crate::hosted::corpus) fn check_question_request(base: &ExecutionIdentity
     capacity: QuestionCapacity, request: &Int8QuestionDocumentAdmission<'_>) -> Result<(), BatchItemFailure> {
     let config = capacity.config; let mapping = config.mapping;
     let admission = || BatchItemFailure::fatal(BatchCode::Admission);
+    config.validate().map_err(|_| admission())?;
     constrained_int8::check_profile(base).map_err(|_| admission())?;
     if base.task_spec != ANSWER_TASK_VERSION || request.chunk_count == 0
         || request.chunk_count > mapping.chunks.max_chunks || request.chunk_count > 256
@@ -213,8 +216,13 @@ pub(in crate::hosted::corpus) fn check_question_request(base: &ExecutionIdentity
         }
     }
     let work = request.model_work;
-    let tokens = (request.native_chunks as u64).checked_mul(u64::from(config.budget.max_output_tokens));
-    if mapping.mask_visits_per_chunk.checked_mul(request.native_chunks as u64) != Some(request.mask_node_visits)
+    // Every possible continuation is funded before discovery. Its prompt and
+    // identity depend on verified evidence, so only discovery identities are
+    // admitted now; this reservation never fabricates continuation identities.
+    let passes = request.native_chunks.checked_add(config.continuation_passes())
+        .and_then(|n| u64::try_from(n).ok()).ok_or_else(admission)?;
+    let tokens = passes.checked_mul(u64::from(config.budget.max_output_tokens));
+    if mapping.mask_visits_per_chunk.checked_mul(passes) != Some(request.mask_node_visits)
         || request.mask_node_visits == 0 || request.mask_node_visits > mapping.max_mask_visits
         || request.mask_node_visits > config.max_mask_visits
         || request.mask_limits.max_trie_node_visits != mapping.mask_limits.max_trie_node_visits
@@ -225,9 +233,11 @@ pub(in crate::hosted::corpus) fn check_question_request(base: &ExecutionIdentity
         || !work_fits(work, mapping.max_model_work) || !work_fits(work, config.max_model_work) {
         return Err(BatchItemFailure::fatal(BatchCode::InvalidExecution));
     }
+    let retained_tokens = config.retained_output_tokens()
+        .map_err(|_| BatchItemFailure::fatal(BatchCode::OutputLineLimit))?;
     if capacity.max_result_bytes == 0 || capacity.max_result_bytes != mapping.reduction.max_result_bytes as u64
         || request.max_result_bytes != capacity.max_result_bytes
-        || capacity.max_output_tokens != 0 || request.max_output_tokens != 0 {
+        || capacity.max_output_tokens != retained_tokens || request.max_output_tokens != retained_tokens {
         return Err(BatchItemFailure::fatal(BatchCode::OutputLineLimit));
     }
     Ok(())

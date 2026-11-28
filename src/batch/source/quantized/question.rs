@@ -1,9 +1,10 @@
 //! Complete-document INT8 QA with one exact private question per NDJSON item.
 //! Every nonblank passage retains the original question; the sealed task owns
-//! complete source coverage, independent answers and original-coordinate cites.
+//! complete source coverage, original-coordinate citations and optional evidence
+//! synthesis. Hierarchies retain every bounded quotation-selection pass.
 //! Attempts and flush epochs never renew native, mask or verification authority.
 use std::{fmt, sync::Arc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use crate::{
     batch::{BatchCode, BatchDocument, BatchFault, BatchItemFailure, BatchProcessor,
         BatchRequestContext, BatchWork, generation::GuardedOutput},
@@ -16,7 +17,11 @@ use crate::{
         ir::{PlanContext, TaskBudget}, mapreduce::MapReduceError,
         source_planning::{SourcePlanningError, SourcePlanningLimits, SourceTaskPlanner,
             quantized::{Int8SourceError, long::{Int8SourceMapError, Int8SourceMapLimits,
-                question::{Int8QuestionPreflight, Int8QuestionRun, PreparedInt8Question, SourceQuestion}}}}},
+                question::{Int8QuestionPreflight, Int8QuestionRun, PreparedInt8Question, SourceQuestion,
+                    synthesis::{Int8QuestionSynthesisPreflight, Int8QuestionSynthesisRun,
+                        PreparedInt8QuestionSynthesis, QuestionSynthesisLimits, SourceQuestionSynthesis,
+                        hierarchy::{Int8QuestionHierarchyPreflight, Int8QuestionHierarchyRun,
+                            PreparedInt8QuestionHierarchy, QuestionHierarchyLimits}}}}}}},
     tokenizer::untrusted::{SafeBpeWork, SafeBpeWorkLimits, UntrustedEncoding},
     validation::grounded_fields::GroundingBudget,
 };
@@ -51,7 +56,7 @@ impl<'de> Deserialize<'de> for QuestionDocumentArgs {
 }
 
 /// One immutable answer policy and finite per-document and complete-run work.
-/// Independent passage answers retain no generated-token arrays in the result.
+/// Discovery and every permitted continuation share one verification allowance.
 #[derive(Clone, Copy)]
 pub struct Int8QuestionDocumentBatchConfig {
     pub options: AnswerOptions,
@@ -59,6 +64,11 @@ pub struct Int8QuestionDocumentBatchConfig {
     pub planning: SourcePlanningLimits,
     pub mapping: Int8SourceMapLimits,
     pub verification: GroundingBudget,
+    /// Explicit answer synthesis from all collected, verified source quotes.
+    pub synthesis: Option<QuestionSynthesisLimits>,
+    /// Bounded lossy quotation selection when evidence exceeds one context.
+    /// Requires synthesis; every possible continuation reserves work up front.
+    pub hierarchy: Option<QuestionHierarchyLimits>,
     pub max_question_bytes: usize,
     pub max_model_work: Int8Work,
     pub max_mask_visits: u64,
@@ -85,7 +95,29 @@ impl Int8QuestionDocumentBatchConfig {
         let native = Int8MemoryRequirement::for_context(self.planning.max_context_tokens)
             .map_err(|_| BatchCode::InvalidLimits)?;
         if native.kv_bytes != self.budget.max_kv_bytes { return Err(BatchCode::Admission.into()); }
+        if let Some(limits) = self.synthesis {
+            if !(1..=1024).contains(&limits.max_evidence_passages)
+                || limits.max_evidence_passages > self.planning.max_passages
+                || limits.max_evidence_bytes == 0 || limits.max_evidence_bytes > self.planning.max_input_bytes {
+                return Err(BatchCode::InvalidLimits.into());
+            }
+        }
+        if let Some(limits) = self.hierarchy {
+            if self.synthesis.is_none() { return Err(BatchCode::InvalidLimits.into()); }
+            limits.validate().map_err(|_| BatchCode::InvalidLimits)?;
+        }
+        check_continuation_reserve(self)?;
         Ok(())
+    }
+    /// Includes the final answer pass; zero preserves independent passage QA.
+    pub fn continuation_passes(&self) -> usize {
+        self.hierarchy.map_or(usize::from(self.synthesis.is_some()), |limits| limits.max_passes)
+    }
+    /// Hierarchy results retain every native continuation transcript. Flat
+    /// synthesis and independent QA retain semantic text and citations only.
+    pub(crate) fn retained_output_tokens(&self) -> Result<u64, BatchFault> {
+        (self.hierarchy.map_or(0, |limits| limits.max_passes) as u64)
+            .checked_mul(u64::from(self.budget.max_output_tokens)).ok_or_else(|| BatchCode::InvalidLimits.into())
     }
 }
 
@@ -134,7 +166,10 @@ impl Int8QuestionDocumentBatchPlanner {
     }
     pub(crate) fn reset_preparation_owner(&mut self) { self.owner = Arc::new(()); }
     pub fn max_result_bytes(&self) -> u64 { self.config.mapping.reduction.max_result_bytes as u64 }
-    pub fn max_output_tokens(&self) -> u64 { 0 }
+    pub fn max_output_tokens(&self) -> u64 {
+        // Construction bounds passes to 256 and the per-pass token cap to u32.
+        self.config.hierarchy.map_or(0, |limits| limits.max_passes as u64 * u64::from(self.config.budget.max_output_tokens))
+    }
     pub(crate) fn owns(&self, prepared: &PreparedInt8QuestionDocument) -> Result<(), BatchItemFailure> {
         if !Arc::ptr_eq(&self.owner, &prepared.owner) { return Err(BatchItemFailure::fatal(BatchCode::Admission)); }
         encoding::verify_operation(&self.planner, &prepared.operation)
@@ -150,7 +185,7 @@ impl Int8QuestionDocumentBatchPlanner {
     }
     fn plan<'s, C: DecodeStepControl>(&self, source: &'s str, question: &str,
         operation: &SourceTaskPlanner, control: &mut C, fatal: bool)
-        -> Result<PreparedInt8Question<'s>, BatchItemFailure> {
+        -> Result<NativePlan<'s>, BatchItemFailure> {
         encoding::verify_operation(&self.planner, operation)?; poll(control)?;
         let reject = |code| if fatal { BatchItemFailure::fatal(code) } else { BatchItemFailure::reject(code) };
         let c = &self.config;
@@ -165,34 +200,37 @@ impl Int8QuestionDocumentBatchPlanner {
         copied.try_reserve_exact(question.len()).map_err(|_| BatchItemFailure::fatal(BatchCode::Allocation))?;
         copied.push_str(question);
         let question = SourceQuestion { question: copied, options: c.options, verification: c.verification };
-        let plan = operation.plan_int8_question_with_control(source, &question, c.budget,
-            &context, c.planning, c.mapping, control).map_err(|e| map_failure(e, fatal))?;
-        let proof = plan.preflight_metadata();
+        let plan = match (c.synthesis, c.hierarchy) {
+            (None, None) => NativePlan::Independent(operation.plan_int8_question_with_control(source,
+                &question, c.budget, &context, c.planning, c.mapping, control).map_err(|e| map_failure(e, fatal))?),
+            (Some(limits), None) => NativePlan::Synthesized(operation.plan_int8_question_synthesis_with_control(
+                source, &SourceQuestionSynthesis { question, limits }, c.budget, &context,
+                c.planning, c.mapping, control).map_err(|e| map_failure(e, fatal))?),
+            (Some(limits), Some(hierarchy)) => NativePlan::Hierarchical(operation.plan_int8_question_hierarchy_with_control(
+                source, &SourceQuestionSynthesis { question, limits }, hierarchy, c.budget, &context,
+                c.planning, c.mapping, control).map_err(|e| map_failure(e, fatal))?),
+            (None, Some(_)) => return Err(BatchItemFailure::fatal(BatchCode::InvalidLimits)),
+        };
+        let expected = plan.expected()?; let proof = expected.discovery();
         if proof.chunk_count() == 0 || proof.chunk_count() > c.mapping.chunks.max_chunks
             || proof.native_chunks() == 0 || proof.native_chunks() > proof.chunk_count()
             || proof.source_span().byte_start != 0 || proof.source_span().byte_end != source.len()
             || plan.max_result_bytes() != self.max_result_bytes()
-            || !positive(proof.planned_work()) || !fits(proof.planned_work(), c.mapping.max_model_work)
-            || proof.reserved_mask_visits() == 0 || proof.reserved_mask_visits() > c.mapping.max_mask_visits {
+            || !positive(expected.work) || !fits(expected.work, c.mapping.max_model_work)
+            || expected.masks == 0 || expected.masks > c.mapping.max_mask_visits {
             return Err(BatchItemFailure::fatal(BatchCode::Admission));
         }
         poll(control)?; Ok(plan)
     }
-    fn snapshot<C: DecodeStepControl>(&self, plan: &PreparedInt8Question<'_>, control: &mut C)
-        -> Result<(Int8QuestionPreflight, Vec<ExecutionIdentity>), BatchItemFailure> {
-        let proof = plan.preflight_metadata(); let rows = plan.execution_identities();
-        if rows.len() != proof.native_chunks() || rows.len() == 0 {
+    fn snapshot<C: DecodeStepControl>(&self, plan: &NativePlan<'_>, control: &mut C)
+        -> Result<(Expected, Vec<ExecutionIdentity>), BatchItemFailure> {
+        let expected = plan.expected()?; let identities = plan.identities(control)?;
+        if identities.len() != expected.discovery().native_chunks() || identities.is_empty() {
             return Err(BatchItemFailure::fatal(BatchCode::Admission));
         }
-        let mut identities = Vec::new();
-        identities.try_reserve_exact(rows.len()).map_err(|_| BatchItemFailure::fatal(BatchCode::Allocation))?;
-        for identity in rows {
-            poll(control)?; check_identity_size(identity).map_err(BatchItemFailure::fatal)?;
-            identities.push(identity.clone());
-        }
-        Ok((proof, identities))
+        Ok((expected, identities))
     }
-    fn compare<C: DecodeStepControl>(&self, plan: &PreparedInt8Question<'_>,
+    fn compare<C: DecodeStepControl>(&self, plan: &NativePlan<'_>,
         prepared: &PreparedInt8QuestionDocument, control: &mut C) -> Result<(), BatchItemFailure> {
         self.owns(prepared)?;
         let (proof, identities) = self.snapshot(plan, control)?;
@@ -203,24 +241,150 @@ impl Int8QuestionDocumentBatchPlanner {
     }
 }
 
+/// Opaque per-mode commitments remain the authority for original source,
+/// question, policy, discovery, continuation limits and complete result bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Proof {
+    Independent(Int8QuestionPreflight),
+    Synthesized(Int8QuestionSynthesisPreflight),
+    Hierarchical(Int8QuestionHierarchyPreflight),
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Expected { proof: Proof, work: Int8Work, masks: u64 }
+impl Expected {
+    fn discovery(self) -> Int8QuestionPreflight {
+        match self.proof {
+            Proof::Independent(p) => p,
+            Proof::Synthesized(p) => p.discovery(),
+            Proof::Hierarchical(p) => p.discovery(),
+        }
+    }
+    fn verify_completed_with_control<C: DecodeStepControl>(&self, run: &Int8QuestionDocumentRun,
+        control: &mut C) -> Result<(), BatchItemFailure> {
+        poll(control)?;
+        match (self.proof, run) {
+            (Proof::Independent(p), Int8QuestionDocumentRun::Independent(run)) => p.verify_completed_with_control(run, control),
+            (Proof::Synthesized(p), Int8QuestionDocumentRun::Synthesized(run)) => p.verify_completed_with_control(run, control),
+            (Proof::Hierarchical(p), Int8QuestionDocumentRun::Hierarchical(run)) => p.verify_completed_with_control(run, control),
+            _ => return Err(BatchItemFailure::fatal(BatchCode::InvalidExecution)),
+        }.map_err(|e| map_failure(e, true))?;
+        poll(control)
+    }
+}
+enum NativePlan<'s> {
+    Independent(PreparedInt8Question<'s>),
+    Synthesized(PreparedInt8QuestionSynthesis<'s>),
+    Hierarchical(PreparedInt8QuestionHierarchy<'s>),
+}
+impl NativePlan<'_> {
+    fn expected(&self) -> Result<Expected, BatchItemFailure> {
+        let (proof, work, masks) = match self {
+            Self::Independent(plan) => {
+                let p = plan.preflight_metadata();
+                (Proof::Independent(p), p.planned_work(), p.reserved_mask_visits())
+            }
+            Self::Synthesized(plan) => {
+                let p = plan.preflight_metadata();
+                (Proof::Synthesized(p), p.reserved_model_work().map_err(|e| map_failure(e, true))?,
+                    p.reserved_mask_visits().map_err(|e| map_failure(e, true))?)
+            }
+            Self::Hierarchical(plan) => {
+                let p = plan.preflight_metadata();
+                (Proof::Hierarchical(p), p.reserved_model_work(), p.reserved_mask_visits())
+            }
+        };
+        Ok(Expected { proof, work, masks })
+    }
+    fn max_result_bytes(&self) -> u64 {
+        match self {
+            Self::Independent(plan) => plan.max_result_bytes(),
+            Self::Synthesized(plan) => plan.max_result_bytes(),
+            Self::Hierarchical(plan) => plan.max_result_bytes(),
+        }
+    }
+    fn identities<C: DecodeStepControl>(&self, control: &mut C) -> Result<Vec<ExecutionIdentity>, BatchItemFailure> {
+        match self {
+            Self::Independent(plan) => copy_identities(plan.execution_identities(), control),
+            Self::Synthesized(plan) => copy_identities(plan.execution_identities(), control),
+            Self::Hierarchical(plan) => copy_identities(plan.execution_identities(), control),
+        }
+    }
+    fn preflight<C: DecodeStepControl>(&self, identities: &[ExecutionIdentity],
+        engine: &StrictInt8Engine<'_>, control: &mut C) -> Result<(), BatchItemFailure> {
+        poll(control)?;
+        if !clean(engine) || identities.is_empty() || identities.len() != self.expected()?.discovery().native_chunks()
+            || self.identities(control)? != identities {
+            return Err(BatchItemFailure::fatal(BatchCode::Admission));
+        }
+        for identity in identities {
+            poll(control)?; check_model(identity, engine.artifact_identity()).map_err(BatchItemFailure::fatal)?;
+        }
+        // Composed executors retain their own sealed discovery plan and run its
+        // full engine preflight before native work. Their only public admission
+        // inputs are these exact frozen discovery identities.
+        if let Self::Independent(plan) = self {
+            plan.preflight(identities, engine).map_err(|e| map_failure(e, true))?;
+        }
+        poll(control)
+    }
+    fn execute<C: DecodeStepControl>(self, admitted: &[ExecutionIdentity], operation: &SourceTaskPlanner,
+        engine: &mut StrictInt8Engine<'_>, vocabulary: &ExtractionVocabulary,
+        prefill: Option<Int8PrefillLimits>, control: &mut C) -> Result<Int8QuestionDocumentRun, BatchItemFailure> {
+        poll(control)?;
+        let result = match self {
+            Self::Independent(plan) => match prefill {
+                Some(prefill) => plan.execute_layer_major_with_control(admitted, engine, vocabulary, prefill, control),
+                None => plan.execute_with_control(admitted, engine, vocabulary, control),
+            }.map(Int8QuestionDocumentRun::Independent),
+            Self::Synthesized(plan) => match prefill {
+                Some(prefill) => plan.execute_layer_major_with_control(admitted, operation, engine, vocabulary, prefill, control),
+                None => plan.execute_with_control(admitted, operation, engine, vocabulary, control),
+            }.map(Int8QuestionDocumentRun::Synthesized),
+            Self::Hierarchical(plan) => match prefill {
+                Some(prefill) => plan.execute_layer_major_with_control(admitted, operation, engine, vocabulary, prefill, control),
+                None => plan.execute_with_control(admitted, operation, engine, vocabulary, control),
+            }.map(Int8QuestionDocumentRun::Hierarchical),
+        };
+        result.map_err(|e| map_failure(e, true))
+    }
+}
+fn copy_identities<'a, C: DecodeStepControl>(rows: impl ExactSizeIterator<Item = &'a ExecutionIdentity>,
+    control: &mut C) -> Result<Vec<ExecutionIdentity>, BatchItemFailure> {
+    let mut identities = Vec::new();
+    identities.try_reserve_exact(rows.len()).map_err(|_| BatchItemFailure::fatal(BatchCode::Allocation))?;
+    for identity in rows {
+        poll(control)?; check_identity_size(identity).map_err(BatchItemFailure::fatal)?;
+        identities.push(identity.clone());
+    }
+    poll(control)?; Ok(identities)
+}
+
 /// Owns original bytes and opaque task commitments, never a deserializable
 /// native result or caller-provided factory. Reconstruction uses the SAME
 /// cumulative tokenizer operation and must match every prepared identity.
 pub struct PreparedInt8QuestionDocument {
-    source: String, question: String, expected: Int8QuestionPreflight,
+    source: String, question: String, expected: Expected,
     identities: Vec<ExecutionIdentity>, owner: Arc<()>, operation: Arc<SourceTaskPlanner>,
 }
 impl PreparedInt8QuestionDocument {
-    pub fn chunk_count(&self) -> usize { self.expected.chunk_count() }
-    pub fn native_chunks(&self) -> usize { self.expected.native_chunks() }
-    pub fn planned_work(&self) -> Int8Work { self.expected.planned_work() }
-    pub fn reserved_mask_visits(&self) -> u64 { self.expected.reserved_mask_visits() }
+    pub fn chunk_count(&self) -> usize { self.expected.discovery().chunk_count() }
+    pub fn native_chunks(&self) -> usize { self.expected.discovery().native_chunks() }
+    pub fn planned_work(&self) -> Int8Work { self.expected.work }
+    pub fn reserved_mask_visits(&self) -> u64 { self.expected.masks }
     pub fn execution_identities(&self) -> &[ExecutionIdentity] { &self.identities }
     pub fn map_document_encoding_work(&self) -> Result<Option<SafeBpeWork>, BatchFault> {
         self.operation.map_document_encoding_work().map_err(|_| BatchCode::Admission.into())
     }
 }
-pub type Int8QuestionDocumentRun = Int8QuestionRun;
+/// Each mode retains its existing independently verified task payload. The
+/// untagged representation preserves the independent-answer wire contract.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum Int8QuestionDocumentRun {
+    Independent(Int8QuestionRun),
+    Synthesized(Int8QuestionSynthesisRun),
+    Hierarchical(Int8QuestionHierarchyRun),
+}
 pub struct Int8QuestionDocumentAdmission<'a> {
     pub identities: &'a [ExecutionIdentity], pub model_work: Int8Work, pub mask_node_visits: u64,
     pub mask_limits: MaskWorkLimits, pub kv_reservation_bytes: u64, pub max_result_bytes: u64,
@@ -269,7 +433,7 @@ impl<A: Int8QuestionDocumentBatchAdmission> BatchProcessor for NativeInt8Questio
             let operation = encoding::operation(&self.planner.planner)?;
             let plan = self.planner.plan(&document.text, &args.question, &operation, control, false)?;
             let (expected, identities) = self.planner.snapshot(&plan, control)?;
-            plan.preflight(&identities, self.engine).map_err(|e| map_failure(e, true))?;
+            plan.preflight(&identities, self.engine, control)?;
             drop(plan); poll(control)?;
             Ok(PreparedInt8QuestionDocument { source: document.text, question: args.question,
                 expected, identities, owner: Arc::clone(&self.planner.owner), operation })
@@ -292,20 +456,18 @@ impl<A: Int8QuestionDocumentBatchAdmission> BatchProcessor for NativeInt8Questio
             let kv = capacity(self.planner, self.engine)?;
             let plan = self.planner.plan(&prepared.source, &prepared.question, &prepared.operation, control, true)?;
             self.planner.compare(&plan, &prepared, control)?;
-            plan.preflight(&prepared.identities, self.engine).map_err(|e| map_failure(e, true))?;
+            plan.preflight(&prepared.identities, self.engine, control)?;
             let (admitted, guard) = self.admission.admit(Int8QuestionDocumentAdmission {
                 identities: &prepared.identities, model_work: prepared.planned_work(),
                 mask_node_visits: prepared.reserved_mask_visits(), mask_limits: self.planner.config.mapping.mask_limits,
-                kv_reservation_bytes: kv, max_result_bytes: self.planner.max_result_bytes(), max_output_tokens: 0,
+                kv_reservation_bytes: kv, max_result_bytes: self.planner.max_result_bytes(),
+                max_output_tokens: self.planner.max_output_tokens(),
                 chunk_count: prepared.chunk_count(), native_chunks: prepared.native_chunks(),
             })?;
             poll(control)?;
             if admitted != prepared.identities { return Err(BatchItemFailure::fatal(BatchCode::Admission)); }
-            let output = match self.prefill {
-                Some(prefill) => plan.execute_layer_major_with_control(&admitted, self.engine, self.vocabulary, prefill, control),
-                None => plan.execute_with_control(&admitted, self.engine, self.vocabulary, control),
-            }.map_err(|e| map_failure(e, true))?;
-            prepared.expected.verify_completed_with_control(&output, control).map_err(|e| map_failure(e, true))?;
+            let output = plan.execute(&admitted, &prepared.operation, self.engine, self.vocabulary, self.prefill, control)?;
+            prepared.expected.verify_completed_with_control(&output, control)?;
             capacity(self.planner, self.engine)?; poll(control)?;
             Ok(GuardedOutput::new(output, guard))
         })();
@@ -375,15 +537,15 @@ impl Ledger {
     fn ready(&self) -> Result<(), BatchItemFailure> {
         if self.failed { Err(BatchItemFailure::fatal(BatchCode::InvalidExecution)) } else { Ok(()) }
     }
-    fn begin(&mut self, c: &Int8QuestionDocumentBatchConfig, proof: Int8QuestionPreflight, context: BatchRequestContext)
+    fn begin(&mut self, c: &Int8QuestionDocumentBatchConfig, expected: Expected, context: BatchRequestContext)
         -> Result<(), BatchItemFailure> {
         self.ready()?; self.failed = true;
         if context.request_seq <= self.sequence || context.epoch == 0 || context.epoch < self.epoch || context.input_line <= self.line {
             return Err(BatchItemFailure::fatal(BatchCode::InvalidExecution));
         }
         let exhausted = || BatchItemFailure::fatal(BatchCode::WorkLimit);
-        let work = self.work.checked_add(proof.planned_work()).ok().filter(|&w| fits(w, c.max_model_work)).ok_or_else(exhausted)?;
-        let masks = self.masks.checked_add(proof.reserved_mask_visits()).filter(|&n| n <= c.max_mask_visits).ok_or_else(exhausted)?;
+        let work = self.work.checked_add(expected.work).ok().filter(|&w| fits(w, c.max_model_work)).ok_or_else(exhausted)?;
+        let masks = self.masks.checked_add(expected.masks).filter(|&n| n <= c.max_mask_visits).ok_or_else(exhausted)?;
         let verification = add_verification(self.verification, c.verification)
             .filter(|&v| verification_fits(v, c.max_verification)).ok_or_else(exhausted)?;
         self.work = work; self.masks = masks; self.verification = verification;
@@ -409,6 +571,26 @@ fn map_failure(error: Int8SourceMapError, fatal: bool) -> BatchItemFailure {
         Int8SourceMapError::Source(_) | Int8SourceMapError::Reduction(_) => (BatchCode::InvalidExecution, true),
     };
     if stop { BatchItemFailure::fatal(code) } else { BatchItemFailure::reject(code) }
+}
+
+/// Reserve every permitted maximum-context continuation before source IO or
+/// discovery. This is a conservative upper bound, never an execution receipt.
+fn check_continuation_reserve(c: &Int8QuestionDocumentBatchConfig) -> Result<(), BatchFault> {
+    if c.synthesis.is_none() { return Ok(()); }
+    let output = c.budget.max_output_tokens as usize;
+    let prompt = c.planning.max_context_tokens.checked_sub(output)
+        .map(|n| n.min(c.budget.max_input_tokens as usize)).filter(|&n| n > 0).ok_or(BatchCode::InvalidLimits)?;
+    let pass = constrained_int8::planned_work(prompt, output).map_err(|_| BatchCode::InvalidLimits)?;
+    let mut work = Int8Work::default();
+    for _ in 0..c.continuation_passes() {
+        work = work.checked_add(pass).map_err(|_| BatchCode::InvalidLimits)?;
+    }
+    let masks = c.mapping.mask_visits_per_chunk.checked_mul(c.continuation_passes() as u64)
+        .ok_or(BatchCode::InvalidLimits)?;
+    if !fits(work, c.mapping.max_model_work) || c.mapping.max_mask_visits <= masks {
+        return Err(BatchCode::InvalidLimits.into());
+    }
+    Ok(())
 }
 
 #[cfg(test)] mod tests;

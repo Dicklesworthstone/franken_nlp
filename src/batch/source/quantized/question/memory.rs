@@ -6,7 +6,8 @@ use crate::{
     batch::BatchLimits,
     native_engine::strict_int8::Int8MemoryRequirement,
     tasks::{answer::{PassageCitation, PassageOccurrence}, summarize::SourceCitation,
-        source_planning::quantized::long::Int8SourceMapError},
+        source_planning::quantized::long::{Int8SourceMapError,
+            question::synthesis::hierarchy::memory::workspace_bytes as hierarchy_workspace}},
     validation::grounded_fields::{SourceFieldEvidence, VerifiedSourceSpan},
 };
 
@@ -31,7 +32,8 @@ pub struct Int8QuestionDocumentMemoryRequirement {
     pub document_workspace_bytes: u64,
     pub output_reservation_bytes: u64,
     pub max_output_bytes: u64,
-    /// Independent QA retains semantic answers/citations, not token arrays.
+    /// Hierarchies retain every continuation's native token IDs. Independent
+    /// and flat synthesized answers retain semantic text and citations only.
     pub max_output_tokens: u64,
 }
 impl Int8QuestionDocumentMemoryLimits {
@@ -51,10 +53,11 @@ impl Int8QuestionDocumentMemoryLimits {
             .map_err(|_| Int8SourceMapError::InvalidLimits)?;
         if native.kv_bytes != config.budget.max_kv_bytes { return Err(Int8SourceMapError::Admission); }
         let chunks = config.mapping.chunks.max_chunks as u64;
-        // Original record plus every simultaneous passage plan retains its
+        let continuations = config.continuation_passes() as u64;
+        // Original record plus every simultaneous passage/continuation retains its
         // question. The per-byte bound covers text/encoded/context/canonical
         // rails; source compiler graphs and IO remain explicitly priced above.
-        let question_payload = mul(mul(config.max_question_bytes as u64, sum(&[chunks, 1])?)?, 64)?;
+        let question_payload = mul(mul(config.max_question_bytes as u64, sum(&[chunks, 1, continuations])?)?, 64)?;
         let source_payload = mul(config.mapping.chunks.max_input_bytes as u64, 64)?;
         // Exactly the common CorpusLimits transport quote, permitting the host
         // to add the document delta without double-counting its existing guard.
@@ -62,7 +65,7 @@ impl Int8QuestionDocumentMemoryLimits {
             mul(transport.max_output_line_bytes as u64, 4)?, mul(transport.max_epoch_ids as u64, 128)?,
             transport.max_epoch_id_bytes as u64, self.preparation_reserve_bytes, self.io_reserve_bytes])?;
         let input_bytes = sum(&[transport_bytes, source_payload, question_payload,
-            mul(chunks, QUESTION_DOCUMENT_CHUNK_METADATA_BYTES)?])?;
+            mul(sum(&[chunks, continuations])?, QUESTION_DOCUMENT_CHUNK_METADATA_BYTES)?])?;
 
         let staged = mul(sum(&[mul(config.budget.max_output_bytes, chunks)?,
             config.mapping.reduction.max_live_value_bytes as u64])?, 4)?;
@@ -76,14 +79,39 @@ impl Int8QuestionDocumentMemoryLimits {
             std::mem::size_of::<PassageCitation>() as u64, std::mem::size_of::<SourceCitation>() as u64])?)?;
         let qa_spans = mul(config.verification.max_matches as u64, sum(&[
             std::mem::size_of::<PassageOccurrence>() as u64, mul(std::mem::size_of::<VerifiedSourceSpan>() as u64, 2)?])?)?;
-        let document_workspace_bytes = sum(&[staged, mul(tokens, 8)?, source_fields, source_spans,
-            qa_fields, qa_spans, self.reduction_reserve_bytes])?;
+        let document_workspace_bytes = match (config.synthesis, config.hierarchy) {
+            (None, None) => sum(&[staged, mul(tokens, 8)?, source_fields, source_spans,
+                qa_fields, qa_spans, self.reduction_reserve_bytes])?,
+            (Some(limits), None) => {
+                // Retain every verified source quote, the joined evidence,
+                // its manifest/encodings, origin fanout and final native pass
+                // beside the complete discovery frontier. Never price top-k.
+                let synthesis = sum(&[mul(limits.max_evidence_bytes as u64, 64)?,
+                    mul(limits.max_evidence_passages as u64, 1024)?,
+                    mul(config.verification.max_fields as u64, 128)?,
+                    mul(config.verification.max_matches as u64, 128)?,
+                    mul(config.budget.max_output_bytes, 4)?, mul(u64::from(config.budget.max_output_tokens), 8)?])?;
+                sum(&[staged, mul(tokens, 8)?, source_fields, source_spans,
+                    qa_fields, qa_spans, self.reduction_reserve_bytes, synthesis])?
+            }
+            (Some(limits), Some(hierarchy)) => {
+                // The one-document hierarchy quote already prices discovery,
+                // both quote frontiers, all permitted native/lifted results,
+                // independent QA scans and level/group witnesses. Add only the
+                // concurrently live native source verifier to that shared quote.
+                sum(&[source_fields, source_spans,
+                    hierarchy_workspace(config.budget, config.mapping, config.mapping.chunks.max_chunks,
+                        self.reduction_reserve_bytes, limits, config.verification, hierarchy)?])?
+            }
+            (None, Some(_)) => return Err(Int8SourceMapError::InvalidLimits),
+        };
         let max_output_bytes = config.mapping.reduction.max_result_bytes as u64;
+        let max_output_tokens = config.retained_output_tokens().map_err(|_| Int8SourceMapError::InvalidLimits)?;
         let required = Int8QuestionDocumentMemoryRequirement {
             native, workspace_bytes: sum(&[native.rope_bytes, native.scratch_payload_bound, self.allocator_reserve_bytes])?,
             input_bytes, document_workspace_bytes,
-            output_reservation_bytes: sum(&[mul(max_output_bytes, 4)?, 4096])?,
-            max_output_bytes, max_output_tokens: 0,
+            output_reservation_bytes: sum(&[mul(max_output_bytes, 4)?, mul(max_output_tokens, 8)?, 4096])?,
+            max_output_bytes, max_output_tokens,
         };
         sum(&[required.native.kv_bytes, required.workspace_bytes, required.input_bytes,
             required.document_workspace_bytes, required.output_reservation_bytes])?;

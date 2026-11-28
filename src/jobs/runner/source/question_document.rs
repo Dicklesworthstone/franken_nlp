@@ -9,7 +9,10 @@ use crate::{
         PreparedInt8QuestionDocument, encoding::EncodingRecipe},
     jobs::{JobLimits, question_document::quantized::check_limits},
     tasks::{answer::AnswerOptions, mapreduce::{CHUNK_PROFILE, ChunkLimits, ExecutionLimits},
-        source_planning::quantized::long::{Int8SourceMapLimits, question::INT8_QUESTION_EXECUTION}},
+        source_planning::quantized::long::{Int8SourceMapLimits,
+            question::{INT8_QUESTION_EXECUTION, synthesis::{INT8_QUESTION_SYNTHESIS_EXECUTION,
+                QuestionSynthesisLimits, hierarchy::{INT8_QUESTION_HIERARCHY_EXECUTION,
+                    QuestionHierarchyLimits}}}}},
     validation::grounded_fields::GroundingBudget,
 };
 pub use crate::batch::source::quantized::question::QuestionDocumentArgs;
@@ -33,6 +36,10 @@ pub struct Int8QuestionDocumentJobRecipe {
     options: AnswerOptions,
     mapping: MappingRecipe,
     verification: GroundingBudget,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    synthesis: Option<SynthesisRecipe>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hierarchy: Option<QuestionHierarchyLimits>,
     max_question_bytes: usize,
     max_verification: GroundingBudget,
     max_attempts: u64,
@@ -50,6 +57,8 @@ struct MappingRecipe {
     mask_visits_per_chunk: u64, max_mask_visits: u64,
 }
 #[derive(Serialize)]
+struct SynthesisRecipe { max_evidence_passages: usize, max_evidence_bytes: usize }
+#[derive(Serialize)]
 struct PrefillRecipe { max_batch_rows: usize, max_extra_scratch_bytes: u64 }
 impl Int8QuestionDocumentJobRecipe {
     fn new(compiler: &Int8QuestionDocumentBatchPlanner, limits: JobLimits, prefill: Option<Int8PrefillLimits>)
@@ -57,25 +66,34 @@ impl Int8QuestionDocumentJobRecipe {
         // Exhaustive projections force future policy fields into resume
         // authority instead of accidentally ignoring a new mutable setting.
         let Int8QuestionDocumentBatchConfig { options, budget, planning, mapping, verification,
-            max_question_bytes, max_model_work, max_mask_visits, max_verification } = *compiler.config();
+            synthesis, hierarchy, max_question_bytes, max_model_work, max_mask_visits,
+            max_verification } = *compiler.config();
         let Int8SourceMapLimits { chunks, reduction, max_model_work: per_document_work,
             mask_limits, mask_visits_per_chunk, max_mask_visits: per_document_masks } = mapping;
         let MaskWorkLimits { max_trie_node_visits, checkpoint_interval_nodes } = mask_limits;
         let native = Int8SourceBatchLimits { max_model_work, masks: SourceMaskBudget {
             per_mask: mask_limits, max_visits_per_item: per_document_masks, max_visits_per_run: max_mask_visits } };
         let source = Int8SourceJobRecipe::new(budget, planning, native, None);
+        let synthesis = synthesis.map(|QuestionSynthesisLimits { max_evidence_passages,
+            max_evidence_bytes }| SynthesisRecipe { max_evidence_passages, max_evidence_bytes });
+        let hierarchy = hierarchy.map(|QuestionHierarchyLimits { max_levels, max_passes,
+            max_tokenizer_calls, max_tokenizer_bytes }| QuestionHierarchyLimits {
+                max_levels, max_passes, max_tokenizer_calls, max_tokenizer_bytes });
+        let execution = if hierarchy.is_some() { INT8_QUESTION_HIERARCHY_EXECUTION }
+            else if synthesis.is_some() { INT8_QUESTION_SYNTHESIS_EXECUTION }
+            else { INT8_QUESTION_EXECUTION };
         let prefill = prefill.map(|limits| {
             limits.validate().map_err(|_| BatchCode::InvalidLimits)?;
             Ok::<_, BatchFault>(PrefillRecipe { max_batch_rows: limits.max_batch_rows,
                 max_extra_scratch_bytes: limits.max_extra_scratch_bytes })
         }).transpose()?;
         let recipe = Self { version: 1, dependency_scope: "item-local-complete-source-question",
-            input_policy: "required-private-question-fixed-answer-policy-v1", execution: INT8_QUESTION_EXECUTION,
+            input_policy: "required-private-question-fixed-answer-policy-v1", execution,
             chunk_profile: CHUNK_PROFILE,
             reservation_policy: "exact-five-axis-mask-debit-verification-across-all-durable-attempts-v1",
             source, options, mapping: MappingRecipe { chunks, reduction, max_model_work: per_document_work,
                 max_trie_node_visits, checkpoint_interval_nodes, mask_visits_per_chunk, max_mask_visits: per_document_masks },
-            verification, max_question_bytes, max_verification, max_attempts: limits.max_attempts,
+            verification, synthesis, hierarchy, max_question_bytes, max_verification, max_attempts: limits.max_attempts,
             max_stored_result_bytes: compiler.max_result_bytes(), max_output_tokens: compiler.max_output_tokens(),
             prefill, input_encoding: compiler.encoding_recipe()? };
         bounded_json(&recipe, RECIPE_BYTES).map_err(|_| BatchCode::InvalidLimits)?;

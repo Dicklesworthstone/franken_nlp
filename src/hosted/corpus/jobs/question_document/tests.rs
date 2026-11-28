@@ -15,7 +15,7 @@ fn config() -> Int8QuestionDocumentBatchConfig {
     let document = (0..64).try_fold(Int8Work::default(), |sum, _| sum.checked_add(one)).unwrap();
     let verification = GroundingBudget { max_fields: 4096, max_matches: 16384, max_scan_steps: 67_108_864 };
     Int8QuestionDocumentBatchConfig {
-        options: AnswerOptions::default(),
+        options: AnswerOptions::default(), synthesis: None, hierarchy: None,
         budget: TaskBudget { max_input_tokens: 8192, max_output_tokens: 64, max_output_bytes: 1 << 20,
             max_grammar_states: 4096, max_kv_bytes: Int8MemoryRequirement::for_context(8192).unwrap().kv_bytes },
         planning: SourcePlanningLimits::default(),
@@ -136,5 +136,46 @@ fn storage_context_frontier_and_schedule_underquotes_refuse_without_io() {
         }
         assert!(int8_question_document_job_requirements(config, job, h,
             JobInputMemory::CompletePopulation, reduction, schedule, threads).is_err(), "axis {axis}");
+    }
+}
+
+#[test]
+fn durable_neural_quotes_include_all_frontiers_and_share_one_lifetime_verification_pool() {
+    use crate::tasks::source_planning::quantized::long::question::synthesis::{
+        QuestionSynthesisLimits, hierarchy::QuestionHierarchyLimits};
+    let baseline = quote(JobInputMemory::RetainedRecord, None, None);
+    for hierarchical in [false, true] {
+        let mut config = config();
+        config.synthesis = Some(QuestionSynthesisLimits { max_evidence_passages: 8, max_evidence_bytes: 4096 });
+        if hierarchical {
+            config.hierarchy = Some(QuestionHierarchyLimits { max_levels: 3, max_passes: 4,
+                max_tokenizer_calls: 1024, max_tokenizer_bytes: 1 << 20 });
+        }
+        let required = int8_question_document_job_requirements(config, limits(), host(),
+            JobInputMemory::RetainedRecord, 64 << 20, Some(prefill(4)), Some(4)).unwrap();
+        let plain = Int8QuestionDocumentJobMemoryLimits {
+            document: Int8QuestionDocumentMemoryLimits { context_tokens: host().native.context_tokens,
+                allocator_reserve_bytes: host().native.allocator_reserve_bytes,
+                preparation_reserve_bytes: host().preparation_reserve_bytes,
+                io_reserve_bytes: host().io_reserve_bytes, reduction_reserve_bytes: 64 << 20 },
+            transport: host().transport, journal_reserve_bytes: host().journal_reserve_bytes,
+            serialization_reserve_bytes: host().serialization_reserve_bytes,
+        }.requirements(config, limits(), JobInputMemory::RetainedRecord).unwrap();
+        assert_eq!(required.population_buffer_bytes, baseline.population_buffer_bytes);
+        assert_eq!(required.document.input_bytes, plain.document.input_bytes);
+        assert_eq!(required.document.document_workspace_bytes, plain.document.document_workspace_bytes);
+        assert!(required.document.document_workspace_bytes > baseline.document.document_workspace_bytes);
+        assert_eq!(required.document.max_output_tokens, if hierarchical { 4 * 64 } else { 0 });
+        assert_eq!(required.document.output_reservation_bytes,
+            4 * required.document.max_output_bytes + 8 * required.document.max_output_tokens + 4096);
+        assert_eq!(required.document.workspace_bytes, plain.document.workspace_bytes + prefill(4).max_extra_scratch_bytes);
+        assert_eq!(required.team_workspace_bytes, dispatch::int8_prefill_team_workspace_bytes(4, 4).unwrap());
+        for axis in 0..3 {
+            let mut short = config;
+            match axis { 0 => short.max_verification.max_fields -= 1,
+                1 => short.max_verification.max_matches -= 1, _ => short.max_verification.max_scan_steps -= 1 }
+            assert!(int8_question_document_job_requirements(short, limits(), host(),
+                JobInputMemory::RetainedRecord, 64 << 20, None, None).is_err());
+        }
     }
 }

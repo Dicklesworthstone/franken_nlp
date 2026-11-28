@@ -197,7 +197,8 @@ impl QuestionDocumentArgs {
         options.validate().map_err(|_| CandidateError::Arguments)?;
         validate_work(max_model_work)?;
         let config = Int8QuestionDocumentBatchConfig { options, budget: limits.task, planning: limits.planning,
-            mapping: limits.mapping, verification: limits.verification, max_question_bytes: limits.max_question_bytes,
+            mapping: limits.mapping, verification: limits.verification,
+            synthesis: None, hierarchy: None, max_question_bytes: limits.max_question_bytes,
             max_model_work, max_mask_visits, max_verification };
         config.validate().map_err(|_| CandidateError::Arguments)?;
         Ok(config)

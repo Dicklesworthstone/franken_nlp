@@ -85,7 +85,9 @@ struct JobExecution<R> {
 impl NlpEngine {
     /// Execute or resume complete original source/question records. The
     /// request explicitly selects original input or authenticated retained
-    /// replay; failed attempts never refund native, mask or attempt authority.
+    /// replay. Optional synthesis and hierarchy remain within the same original
+    /// item, shared verification pool and complete native reservation; failed
+    /// attempts never refund native, mask or attempt authority.
     #[allow(clippy::too_many_arguments)]
     pub fn job_int8_question_documents<R>(&self, model: &ResidentInt8,
         planner: Int8QuestionDocumentJobPlanner, vocabulary: Arc<ExtractionVocabulary>,

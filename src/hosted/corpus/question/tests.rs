@@ -13,7 +13,7 @@ fn config() -> Int8QuestionDocumentBatchConfig {
     let work = constrained_int8::planned_work(8128, 64).unwrap();
     let item = work.checked_add(work).unwrap().checked_add(work).unwrap().checked_add(work).unwrap();
     let verification = GroundingBudget { max_fields: 32, max_matches: 64, max_scan_steps: 100_000 };
-    Int8QuestionDocumentBatchConfig { options: AnswerOptions::default(),
+    Int8QuestionDocumentBatchConfig { options: AnswerOptions::default(), synthesis: None, hierarchy: None,
         budget: TaskBudget { max_input_tokens: 8192, max_output_tokens: 64, max_output_bytes: 1 << 20,
             max_grammar_states: 4096, max_kv_bytes: Int8MemoryRequirement::for_context(8192).unwrap().kv_bytes },
         planning: SourcePlanningLimits::default(),
@@ -156,4 +156,86 @@ fn altered_task_tokenizer_template_or_profile_cannot_enter_question_admission() 
     let mut wrong = base.clone(); wrong.task_spec = "summarize-v1".to_owned();
     let identities = [base.clone(), base];
     assert!(check_question_request(&wrong, capacity(), &request(&identities)).is_err());
+}
+
+fn neural_capacity(hierarchical: bool) -> QuestionCapacity {
+    use crate::tasks::source_planning::quantized::long::question::synthesis::{
+        QuestionSynthesisLimits, hierarchy::QuestionHierarchyLimits};
+    let mut c = capacity();
+    c.config.synthesis = Some(QuestionSynthesisLimits { max_evidence_passages: 8, max_evidence_bytes: 4096 });
+    if hierarchical {
+        c.config.hierarchy = Some(QuestionHierarchyLimits { max_levels: 3, max_passes: 4,
+            max_tokenizer_calls: 1024, max_tokenizer_bytes: 1 << 20 });
+        c.max_output_tokens = 4 * 64;
+    }
+    // A maximum-context allowance for eight calls covers discovery and every
+    // reserved continuation, including paths whose evidence arrives later.
+    let call = constrained_int8::planned_work(8128, 64).unwrap();
+    let work = (0..8).try_fold(Int8Work::default(), |sum, _| sum.checked_add(call)).unwrap();
+    c.config.mapping.max_model_work = work;
+    c.config.mapping.max_mask_visits = 8000;
+    c.config.max_model_work = work.checked_add(work).unwrap();
+    c.config.max_mask_visits = 16_000;
+    c
+}
+fn neural_request(identities: &[ExecutionIdentity], hierarchical: bool) -> Int8QuestionDocumentAdmission<'_> {
+    let c = neural_capacity(hierarchical);
+    let mut request = request(identities);
+    let passes = if hierarchical { 4 } else { 1 };
+    let call = constrained_int8::planned_work(8128, 64).unwrap();
+    for _ in 0..passes { request.model_work = request.model_work.checked_add(call).unwrap(); }
+    request.mask_node_visits += passes as u64 * 1000;
+    request.max_output_tokens = c.max_output_tokens;
+    request
+}
+
+#[test]
+fn synthesized_and_hierarchical_admission_fund_continuations_without_fabricating_identities() {
+    let base = identity(); let identities = [base.clone(), base.clone()];
+    for hierarchical in [false, true] {
+        let c = neural_capacity(hierarchical);
+        let request = neural_request(&identities, hierarchical);
+        check_question_request(&base, c, &request).unwrap();
+        assert_eq!(request.identities.len(), 2);
+        assert_eq!(request.mask_node_visits, if hierarchical { 6000 } else { 3000 });
+        for axis in 0..6 {
+            let mut underfunded = neural_request(&identities, hierarchical);
+            match axis {
+                0 => underfunded.mask_node_visits -= 1000,
+                1 => underfunded.model_work.projected_logits -= 64 * NANBEIGE_VOCAB_SIZE as u64,
+                2 => underfunded.max_output_tokens = if hierarchical { 0 } else { 64 },
+                3 => underfunded.native_chunks += 1,
+                4 => underfunded.max_result_bytes -= 1,
+                _ => underfunded.kv_reservation_bytes -= 1,
+            }
+            assert!(check_question_request(&base, c, &underfunded).is_err(), "hierarchy={hierarchical} axis={axis}");
+        }
+        let mut wrong_output = c; wrong_output.max_output_tokens += 1;
+        assert!(check_question_request(&base, wrong_output, &request).is_err());
+        let mut missing_mode = c; missing_mode.config.synthesis = None;
+        assert!(check_question_request(&base, missing_mode, &request).is_err());
+    }
+}
+
+#[test]
+fn neural_corpus_quotes_match_shared_frontiers_with_prefill_and_team_storage() {
+    let independent = config();
+    let cold = int8_question_document_corpus_requirements(independent, limits(independent), 65_536, None, None).unwrap();
+    let prefill = Int8PrefillLimits { max_batch_rows: 4,
+        max_extra_scratch_bytes: Int8PrefillLimits::required_extra_scratch_bytes(4).unwrap() };
+    for hierarchical in [false, true] {
+        let c = neural_capacity(hierarchical);
+        let raw = Int8QuestionDocumentMemoryLimits { context_tokens: 8192, allocator_reserve_bytes: 4096,
+            preparation_reserve_bytes: 1 << 20, io_reserve_bytes: 65_536,
+            reduction_reserve_bytes: 65_536 }.requirements(c.config, limits(c.config).transport).unwrap();
+        let quote = int8_question_document_corpus_requirements(c.config, limits(c.config), 65_536, Some(prefill), Some(4)).unwrap();
+        assert_eq!(quote.document.input_bytes, raw.input_bytes);
+        assert_eq!(quote.document.document_workspace_bytes, raw.document_workspace_bytes);
+        assert_eq!(quote.document.workspace_bytes, raw.workspace_bytes + prefill.max_extra_scratch_bytes);
+        assert_eq!(quote.document.max_output_tokens, c.max_output_tokens);
+        assert_eq!(quote.document.output_reservation_bytes, 4 * raw.max_output_bytes + 8 * c.max_output_tokens + 4096);
+        assert_eq!(quote.team_workspace_bytes, dispatch::int8_prefill_team_workspace_bytes(4, 4).unwrap());
+        assert!(quote.document.document_workspace_bytes > cold.document.document_workspace_bytes);
+        assert!(quote.total_bytes().unwrap() > cold.total_bytes().unwrap());
+    }
 }
