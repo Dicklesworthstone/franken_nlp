@@ -6,6 +6,7 @@ use crate::{
         Int8SourceBatchLimits, Int8SourceBatchPlanner, NativeInt8SourceBatch}},
     tasks::{ir::TaskBudget, source_planning::{SourceTaskPlanner, SourcePlanningLimits}},
 };
+mod document;
 
 /// Fixed task/model/planner contract. Not deserializable execution authority;
 /// defaults may contain private evidence passages, so no Debug implementation.

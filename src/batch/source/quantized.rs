@@ -6,6 +6,8 @@
 pub mod question;
 /// Complete original documents with exact or evidence-based cited summaries.
 pub mod summary;
+/// Complete original NER/keyphrase documents and exact optional reducers.
+pub mod document;
 
 use super::*;
 use crate::{
