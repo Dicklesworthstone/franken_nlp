@@ -98,6 +98,8 @@ mod extraction_map;
 pub use extraction_map::{ExtractionMapConfig, Int8ObjectExtractionMapConfig};
 mod semantic;
 pub use semantic::{Int8SemanticHostLimits, Int8SemanticHostRequirements};
+mod source_semantic;
+pub use source_semantic::{Int8SourceSemanticHostLimits, Int8SourceSemanticHostRequirements};
 pub use source_map::SourceMapConfig;
 mod stream;
 pub use stream::{ChatStreamLimits, HostedChatStream};
@@ -170,6 +172,7 @@ pub enum HostedError {
     Extraction(Int8ExtractError),
     Int8ObjectExtractionMap(crate::batch::extract::quantized::long::object::Int8ObjectExtractionMapError),
     SemanticExtraction(crate::tasks::extract::semantic::int8::Int8SemanticError),
+    SourceSemantic(crate::tasks::source_planning::quantized::semantic::Int8SourceSemanticError),
     Classification(crate::tasks::classify::quantized::Int8ClassificationError),
     ClassificationMap(crate::tasks::classify::quantized::long::Int8ClassificationMapError),
     Judge(crate::tasks::judge::quantized::Int8JudgeError),
@@ -209,6 +212,7 @@ impl fmt::Display for HostedError {
             Self::Extraction(_) => "hosted native extraction failed",
             Self::Int8ObjectExtractionMap(_) => "hosted native object document extraction failed",
             Self::SemanticExtraction(_) => "hosted native semantic extraction failed",
+            Self::SourceSemantic(_) => "hosted native source semantic review failed",
             Self::Classification(_) => "hosted native classification failed",
             Self::ClassificationMap(_) => "hosted native classification document failed",
             Self::Judge(_) => "hosted native judgment failed",
@@ -239,6 +243,7 @@ impl Error for HostedError {
             Self::Int4(e) => Some(e),
             Self::Assay(e) => Some(e),
             Self::SemanticExtraction(e) => Some(e),
+            Self::SourceSemantic(e) => Some(e),
             Self::Int8ObjectExtractionMap(e) => Some(e),
             Self::SourceMap(e) => Some(e), Self::Resolution(e) => Some(e),
             Self::ClassificationMap(e) => Some(e), Self::FaithfulnessMap(e) => Some(e),

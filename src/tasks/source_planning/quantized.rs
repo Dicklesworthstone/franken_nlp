@@ -5,6 +5,7 @@
 //! complete envelope and late cancellation all finish inside the native session.
 
 use super::*;
+use crate::tokenizer::untrusted::SafeBpeWork;
 use crate::{
     native_engine::{
         constrained_int8::{self, Int8JsonBudget, Int8JsonError},
@@ -25,6 +26,7 @@ use crate::{
 pub mod long;
 pub mod capacity;
 pub mod cohort;
+pub mod semantic;
 mod selected;
 pub use selected::INT8_SPARSE_SOURCE_EXECUTION;
 
@@ -109,6 +111,9 @@ pub struct PreparedInt8SourceTask {
     extraction: Int8ExtractPlan,
     finalizer: Finalizer,
     budget: TaskBudget,
+    request_digest: Sha256Digest,
+    input_encoding: UntrustedEncoding,
+    input_encoding_work: Option<SafeBpeWork>,
 }
 impl SourceTaskPlanner {
     /// The supplied context must ALREADY name the strict INT8 profile/backend.
@@ -127,7 +132,8 @@ impl SourceTaskPlanner {
         };
         let encode = |text: &str, control: &mut C| self.encoder.encode_with_control(text,
             limits.max_input_bytes, budget.max_input_tokens as usize, &mut || control.prefill_checkpoint(0));
-        let compile = |document: &SourceDocument, schema: &str, control: &mut C| -> Result<Int8ExtractPlan, Int8SourceError> {
+        let compile = |document: &SourceDocument, schema: &str, control: &mut C|
+            -> Result<(Int8ExtractPlan, UntrustedEncoding, Option<SafeBpeWork>), Int8SourceError> {
             checkpoint(control)?;
             let task = self.task(kind, document, schema, context, budget, limits)?;
             let decode = JsonDecodeOptions { max_new_tokens: budget.max_output_tokens as usize,
@@ -139,9 +145,9 @@ impl SourceTaskPlanner {
             )?
                 .with_finalizer_version(INT8_SOURCE_EXECUTION)?;
             checkpoint(control)?;
-            Ok(extraction)
+            Ok((extraction, document.document_encoding().clone(), document.input_encoding_work()))
         };
-        let (extraction, finalizer) = match request {
+        let ((extraction, input_encoding, input_encoding_work), finalizer) = match request {
             SourceTaskRequest::Ner { document, options, .. } => {
                 let schema = options.schema_source()?; let source = encode(document, control)?;
                 (compile(&source, &schema, control)?, Finalizer::Ner(options.clone()))
@@ -165,7 +171,11 @@ impl SourceTaskPlanner {
             }
         };
         checkpoint(control)?;
-        Ok(PreparedInt8SourceTask { extraction, finalizer, budget })
+        let request_digest = Sha256Digest::of_bytes(&canonjson::canonical_bytes(request)
+            .map_err(|_| SourcePlanningError::Serialization)?);
+        checkpoint(control)?;
+        Ok(PreparedInt8SourceTask { extraction, finalizer, budget, request_digest,
+            input_encoding, input_encoding_work })
     }
 }
 impl PreparedInt8SourceTask {
@@ -174,6 +184,34 @@ impl PreparedInt8SourceTask {
     pub fn prompt_tokens(&self) -> usize { self.extraction.prompt_tokens() }
     pub fn max_result_bytes(&self) -> u64 { self.extraction.max_result_bytes() }
     pub fn task_budget(&self) -> TaskBudget { self.budget }
+    /// Preserve the actual original source/question encoding through dependent
+    /// task composition. A review cannot acquire a fresh tokenizer allowance.
+    pub fn input_encoding(&self) -> &UntrustedEncoding { &self.input_encoding }
+    pub fn input_encoding_work(&self) -> Option<SafeBpeWork> { self.input_encoding_work }
+    /// Private association of every original request field, including passage
+    /// IDs/order and options that need not alter the resulting prompt tokens.
+    pub(crate) fn request_digest(&self) -> Sha256Digest { self.request_digest }
+    pub(crate) fn require_full_projection(&self) -> Result<(), Int8SourceError> {
+        if self.selected_rows().is_some() {
+            return Err(SourcePlanningError::Contract("source workflow requires full-vocabulary projection").into());
+        }
+        Ok(())
+    }
+    /// Internal complete-result check for full-head semantic composition.
+    /// Public execution still obtains results only from the native decoder.
+    pub(crate) fn verify_completion_work(&self, tokens: &[u32], work: Int8Work) -> Result<(), Int8SourceError> {
+        self.require_full_projection()?;
+        let options = self.extraction.options();
+        let Some((&last, body)) = tokens.split_last() else { return Err(Int8SourceError::InvalidResult); };
+        if tokens.len() > options.max_new_tokens || last != options.eos_token_id
+            || body.iter().any(|&id| id == options.eos_token_id
+                || id as usize >= crate::native_engine::lmhead::NANBEIGE_VOCAB_SIZE
+                || options.excluded_token_ids.contains(&id))
+            || constrained_int8::planned_work(self.prompt_tokens(), tokens.len())? != work {
+            return Err(Int8SourceError::InvalidResult);
+        }
+        Ok(())
+    }
     pub fn verify_identity(&self, admitted: &ExecutionIdentity) -> Result<(), Int8SourceError> {
         self.extraction.verify_identity(admitted).map_err(Into::into)
     }
