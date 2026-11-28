@@ -35,6 +35,7 @@ mod scored_batch;
 mod scored_documents;
 mod extract;
 mod semantic;
+mod source_semantic;
 mod jobs;
 mod map;
 mod judge;
@@ -131,6 +132,7 @@ pub(crate) enum CandidateCommand {
     ClassifyMap(classify_map::ClassifyMapCommand),
     Extract(extract::ExtractCommand),
     SemanticExtract(semantic::SemanticCommand),
+    SourceSemantic(source_semantic::SourceSemanticCommand),
     SemanticBatch(semantic::corpus::BatchCommand),
     SemanticJob(semantic::jobs::JobCommand),
     Map(map::MapCommand),
@@ -172,6 +174,7 @@ pub(crate) fn definition() -> clap::Command {
         .subcommands(scored_documents::definitions())
         .subcommand(extract::definition())
         .subcommand(semantic::definition())
+        .subcommands(source_semantic::definitions())
         .subcommand(semantic::corpus::definition())
         .subcommand(semantic::jobs::definition())
         .subcommand(jobs::definition())
@@ -284,6 +287,9 @@ impl CandidateCommand {
         if name == "extract-semantic" {
             return semantic::SemanticCommand::from_matches(matches).map(Self::SemanticExtract);
         }
+        if matches!(name, "summarize-semantic" | "answer-semantic") {
+            return source_semantic::SourceSemanticCommand::from_matches(name, matches).map(Self::SourceSemantic);
+        }
         if name == "extract" {
             return extract::ExtractCommand::from_matches(matches).map(Self::Extract);
         }
@@ -363,6 +369,7 @@ impl CandidateCommand {
             Self::ClassifyMap(command) => return command.execute(input, output),
             Self::Extract(command) => return command.execute(input, output),
             Self::SemanticExtract(command) => return command.execute(input, output),
+            Self::SourceSemantic(command) => return command.execute(input, output),
             Self::Map(command) => return command.execute(input, output),
             Self::Judge(command) => return command.execute(input, output),
             Self::FaithfulnessMap(command) => return command.execute(input, output),

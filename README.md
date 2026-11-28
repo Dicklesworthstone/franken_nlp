@@ -977,6 +977,34 @@ completion and delivery. See the [semantic extraction guide](docs/candidate-sema
 for the complete configuration, context/KV relationship, and Rust API. Rust and
 real-model qualification remain pending.
 
+## Implemented candidate INT8 semantic summaries and answers
+
+`fnlp candidate summarize-semantic` and `fnlp candidate answer-semantic` add
+complete-source statement review to native INT8 cited generation. Each summary
+bullet or complete question/answer claim is checked against all original
+evidence. The original generated result and structural citation guarantees
+remain unchanged beside explicit `entailed`, `contradicted`, `unsupported`,
+`judge_abstained` or `not_checked` diagnostics.
+
+```sh
+fnlp candidate answer-semantic docs/examples/int8-source-semantic/question.json \
+  --model ./model.fnlpq --memory-mib 16384 --context-tokens 2048 \
+  --max-input-bytes 512 --max-new-tokens 256 --max-result-bytes 16384 \
+  --options docs/examples/int8-source-semantic/answer-options.json \
+  --semantic-options docs/examples/int8-source-semantic/options.json
+```
+
+The options explicitly opt into the same-model, uncalibrated second reader and
+bound the complete operation. Generation and all reviews share one native work
+allowance and one deadline; every dynamic review preflights before review
+inference. Byte input is the default. Compact input, prompt morsels and one
+persistent compute team compose through `--input-encoding safe-bpe-v1`,
+`--prefill-rows` and `--compute-threads`. See the
+[source semantic review guide](docs/candidate-source-semantic.md) for both
+complete examples, evidence boundaries, configuration and Rust APIs. These
+diagnostics do not repair results or certify acceptance. Executable Rust and
+model qualification remain pending.
+
 ## Implemented candidate INT8 complete-document sentiment
 
 `fnlp candidate sentiment-map` scores every chunk of a complete document with

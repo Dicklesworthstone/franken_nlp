@@ -10,6 +10,7 @@ pub(super) mod summary_corpus;
 pub(super) mod classify_map;
 pub(super) mod extraction;
 pub(super) mod semantic;
+pub(super) mod source_semantic;
 pub(super) mod map_tasks;
 pub(super) mod judgment;
 pub(super) mod faithfulness_map;

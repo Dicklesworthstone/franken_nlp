@@ -1,0 +1,7 @@
+{
+  "question": "Where did Acme open its second office?",
+  "passages": [
+    {"id": "office", "text": "Acme opened a second office in Lyon in 2025."},
+    {"id": "support", "text": "Its support team now has 12 employees."}
+  ]
+}
