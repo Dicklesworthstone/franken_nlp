@@ -7,13 +7,15 @@ native executor with authenticated retained results and explicit input replay.
 These routes connect the question-answering contract in comprehensive plan
 §7.7 with its complete-document and batch-first requirements.
 
-Each document returns all independent passage answers, model abstentions and
-whitespace ranges, with citations in original-document byte and Unicode-scalar
-coordinates. Every required chunk must complete before the document succeeds.
-The routes do not synthesize a global answer or select one answer from
-conflicting passages. Exact citation checks establish source membership;
-they do not establish semantic support, answer correctness or calibrated
-answerability. These are uncalibrated candidate interfaces.
+By default, each document returns all independent passage answers, model
+abstentions and whitespace ranges, with citations in original-document byte and
+Unicode-scalar coordinates. Explicit synthesis adds a final answer from collected
+verbatim quotations. An optional bounded hierarchy selects quotations through
+multiple levels when the evidence exceeds one native context. Every required
+chunk and continuation must complete before the document succeeds. Exact
+citation checks establish source membership; they do not establish semantic
+support, answer correctness or calibrated answerability. These are uncalibrated
+candidate interfaces.
 
 ## Input and fixed policy
 
@@ -68,6 +70,68 @@ terminal `run_complete` frame and exit status zero. A failed document does not
 publish its incomplete passage collection as a successful item. Terminal
 completion follows physical worker join.
 
+## Synthesized and hierarchical answers
+
+Both resident streams and durable jobs accept the same explicit mode options:
+
+| Mode | Options | Complete document result |
+|---|---|---|
+| Independent | Default | Every independent passage answer and original-coordinate citation |
+| Flat synthesis | `--synthesize-answer` | Discovery results plus one final native answer over verified source quotations |
+| Hierarchical synthesis | `--synthesize-answer --hierarchical-answer` | Discovery, bounded quotation-selection levels and the final native answer |
+
+The original question is carried unchanged into every continuation. Generated
+passage answers are retained for inspection; they are never supplied as source
+facts to the next pass. Synthesis consumes byte-verified original-source
+quotations and retains their original-coordinate citation mapping.
+
+For a synthesized stream:
+
+```sh
+fnlp candidate answer-corpus questions.ndjson \
+  --model /models/nanbeige.int8.fnlpq --memory-mib 16384 \
+  --synthesize-answer --input-encoding safe-bpe-v1 \
+  --max-synthesis-passages 64 --max-answer-evidence-bytes 32768 \
+  --prefill-rows 8 --compute-threads 4
+```
+
+For evidence that requires quotation selection across several contexts:
+
+```sh
+fnlp candidate answer-corpus questions.ndjson \
+  --model /models/nanbeige.int8.fnlpq --memory-mib 16384 \
+  --synthesize-answer --hierarchical-answer \
+  --max-synthesis-passages 128 --max-answer-evidence-bytes 65536 \
+  --answer-max-levels 6 --answer-max-passes 16 \
+  --answer-max-tokenizer-calls 8192 --answer-max-tokenizer-bytes 67108864 \
+  --input-encoding safe-bpe-v1 --prefill-rows 8 --compute-threads 4
+```
+
+`--max-synthesis-passages` bounds the **complete collected evidence set**
+(default 32, maximum 1024). `--max-answer-evidence-bytes` bounds its logical
+quotation bytes (default 16384, capped by `--max-input-bytes`). These are total
+collection limits even in hierarchy mode. They do not authorize truncation or
+top-k evidence collection; exceeding either limit rejects the document.
+The original question, passage manifest and actual encoded evidence must also
+fit each native prompt.
+
+Hierarchy defaults permit eight levels, including the final answer, and sixteen
+total additional native passes. `--answer-max-passes` applies across all levels;
+the final answer consumes one of those passes. Grouping probes share the
+`--answer-max-tokenizer-calls` and `--answer-max-tokenizer-bytes` allowances.
+Every permitted continuation reserves maximum-context native work and masks
+before discovery. Actual execution may use fewer passes, but an unsuccessful
+attempt does not refund its admission. Native, mask, verification and compact
+tokenizer ceilings are never renewed at a level or group boundary.
+
+Quotation selection is lossy. The result retains the intermediate passes so the
+selection can be inspected; it does not claim equivalence to full-document
+single-context inference or that all relevant evidence was discovered. An
+unanswerable result remains an explicit abstention. Context exhaustion, failed
+verification, cancellation or a failed continuation returns no successful
+partial document, and synthesis never falls back silently to independent-only
+output.
+
 ## Durable jobs
 
 The durable command additionally requires `metadata-store` on Linux x86-64 or
@@ -105,6 +169,14 @@ tail or executing pending items. `--discard-uncommitted-tail` explicitly
 permits the existing repair procedure after authentication; it does not repair
 committed corruption. Completed items are authenticated and skipped.
 
+For a synthesized or hierarchical job, add the same synthesis/hierarchy flags to
+both `start` and every `resume`. The recipe binds the mode, both complete-evidence
+caps, all hierarchy limits, the input-encoding policy and the prefill schedule.
+Changing any of those settings rejects resume before repair or pending
+inference. Independent mode retains its previous authenticated recipe bytes;
+the new optional policy fields are omitted when unused. Worker width may change
+because it remains a physical execution choice.
+
 To retain the exact input envelopes during creation, add
 `--spool-input --max-retained-input-mib N`. Later resume can omit the input
 positional argument and use
@@ -127,9 +199,11 @@ Per-document limits cover the complete source/question pair, not one chunk:
 | Original source and question | `--max-input-bytes`, `--max-question-bytes` |
 | Complete chunk planning | `--max-chunks`, `--max-chunk-bytes`, `--max-tokenizer-calls` |
 | Native work | The five `--max-document-*` native-work options |
-| Grammar-mask work | `--max-mask-node-visits` per chunk; `--max-document-mask-node-visits` per document |
+| Grammar-mask work | `--max-mask-node-visits` per discovery or continuation pass; `--max-document-mask-node-visits` per document |
 | Lifted QA verification | `--max-qa-citations`, `--max-qa-evidence-spans`, `--max-qa-scan-steps` |
 | Complete answer and retained values | `--max-map-result-bytes`, `--max-live-value-bytes`, `--max-total-value-bytes` |
+| Complete collected evidence | `--max-synthesis-passages`, `--max-answer-evidence-bytes` |
+| Hierarchy continuation and grouping | `--answer-max-levels`, `--answer-max-passes`, `--answer-max-tokenizer-calls`, `--answer-max-tokenizer-bytes` |
 
 `answer-corpus` additionally accumulates all five native work axes, masks and
 all three QA verification counters across the run. The five `--max-*`
@@ -149,8 +223,10 @@ Byte-preserving control-excluding encoding remains the default. Compact
 input uses `--input-encoding safe-bpe-v1` with finite per-call BPE limits and
 the four `--max-total-tokenizer-*` limits. Each original source/question pair
 gets one operation allowance spanning question encoding, chunk-sizing probes,
-complete preparation and exact execution reconstruction. Failed probes retain
-their consumption within that operation. Independent records receive separate
+complete preparation, exact execution reconstruction and every synthesis or
+hierarchy pass. Failed probes retain their consumption within that operation.
+Synthesized modes size the per-call encoder for the complete bounded evidence
+prompt rather than a single discovery chunk. Independent records receive separate
 operations with the same fixed limits. A new durable invocation reconstructs
 pending documents under the authenticated encoding policy; tokenizer totals
 are invocation-local, not persisted lifetime counters. Compact encoding may
@@ -158,10 +234,12 @@ change tokenization and model output while preserving original source bytes.
 
 `--prefill-rows N` selects bounded layer-major prompt execution.
 `--compute-threads N` selects one persistent projection team across all records
-and chunks. Both compose with compact input. Admission includes native KV and
+and discovery/continuation passes. Both compose with compact input. Admission includes native KV and
 scratch, prompt/team workspace, the complete source/question and identity
 owners, native transcripts, citation-verification storage, the reduction
-frontier and final output. Host and CLI share the same checked payload quote.
+frontier and final output. Hierarchy admission also includes every permitted
+retained native token array and its output guard. Host and CLI share the same
+checked payload quote.
 The memory ceiling models admitted ownership; it is not an observed process
 RSS measurement. The example memory value must be adjusted to the selected
 artifact and ceilings.
@@ -178,9 +256,20 @@ layer-major and persistent-team variants. Durable callers use
 `int8_question_document_job_requirements` helpers quote complete ownership
 before private input or model access.
 
+Set `Int8QuestionDocumentBatchConfig::synthesis` to
+`Some(QuestionSynthesisLimits { max_evidence_passages, max_evidence_bytes })`
+for flat synthesis. Set its `hierarchy` to `Some(QuestionHierarchyLimits { ... })`
+as well for bounded hierarchy. Hierarchy without synthesis is invalid. The
+adapter returns `Int8QuestionDocumentRun::{Independent, Synthesized, Hierarchical}`;
+its untagged JSON preserves the underlying task payload and independent-mode
+wire format. The same configuration feeds the resident and durable planners.
+
 Focused regression definitions cover strict question-only input, original
 source/question association, exact reconstruction, work and verification
 ceilings, compact tokenizer ownership, admission, memory and resume contracts.
+Additional definitions cover complete continuation reservations, every new
+policy field, hierarchy token/frontier ownership, mode provenance and
+composition with retained input, compact encoding, prefill and persistent teams.
 Source/API review and whitespace checks were performed. Compilation, executable
 Rust tests, actual-model replay, task quality, throughput and the controller's
 immutable-SHA DSR production checkpoint remain unrun. No model parity,

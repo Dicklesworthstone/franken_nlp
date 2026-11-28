@@ -54,7 +54,7 @@ fn start_and_resume_keep_exact_document_encoding_and_composed_physical_options()
     }
     assert!(matches!(parsed("resume", &["--discard-uncommitted-tail"]).mode,
         RunMode::Resume { discard_uncommitted: true }));
-    for flags in [vec!["--question", "fixed"], vec!["--synthesize-answer"], vec!["--cohort-chunks", "2"],
+    for flags in [vec!["--question", "fixed"], vec!["--cohort-chunks", "2"],
         vec!["--hierarchical-answer"], vec!["--reuse-prefill"], vec!["--max-selected-rows", "4096"],
         vec!["--discard-uncommitted-tail"]] {
         let mut words = argv("start"); words.extend(flags.into_iter().map(str::to_owned));
@@ -185,4 +185,63 @@ fn complete_job_peak_includes_separate_caller_and_transferred_preparation() {
     let mut too_small = command.args.validate().unwrap(); too_small.shared.memory_bytes = exact.minimum_memory_bytes - 1;
     assert_eq!(command.args.lifetime_limits(too_small, fixed, AnswerOptions::default()).err().unwrap().exit,
         ErrorCode::AdmissionOrResourceLimit);
+}
+
+#[test]
+fn durable_synthesis_and_hierarchy_keep_one_attempt_bound_across_every_pass() {
+    for operation in ["start", "resume"] {
+        for hierarchy in [false, true] {
+            let mut flags = vec!["--synthesize-answer", "--max-synthesis-passages", "64",
+                "--max-answer-evidence-bytes", "32768", "--input-encoding", "safe-bpe-v1",
+                "--compute-threads", "4", "--prefill-rows", "7"];
+            if hierarchy { flags.extend(["--hierarchical-answer", "--answer-max-passes", "6"]); }
+            let selected = parsed(operation, &flags);
+            let document = selected.args.validate().unwrap();
+            let fixed = lifetime(&document);
+            let limits = selected.args.lifetime_limits(document, fixed, AnswerOptions::default()).unwrap();
+            assert_eq!(limits.config.synthesis.unwrap().max_evidence_passages, 64);
+            assert_eq!(limits.config.synthesis.unwrap().max_evidence_bytes, 32_768);
+            assert_eq!(limits.config.hierarchy.is_some(), hierarchy);
+            assert_eq!(limits.config.max_model_work, fixed.max_work.model);
+            assert_eq!(limits.config.max_mask_visits, fixed.max_work.mask_node_visits);
+            assert_eq!(limits.config.max_verification.max_fields,
+                limits.config.verification.max_fields * fixed.max_attempts as usize);
+            assert_eq!(limits.config.max_verification.max_matches,
+                limits.config.verification.max_matches * fixed.max_attempts as usize);
+            assert_eq!(limits.config.max_verification.max_scan_steps,
+                limits.config.verification.max_scan_steps * fixed.max_attempts);
+            let tokens = if hierarchy { 6 * u64::from(limits.config.budget.max_output_tokens) } else { 0 };
+            assert_eq!(limits.memory.document.max_output_tokens, tokens);
+            assert_eq!(limits.document.shared.compute.threads, 4);
+            assert_eq!(limits.document.prefill.unwrap().max_batch_rows, 7);
+        }
+    }
+}
+
+#[test]
+fn retained_input_and_synthesis_are_independent_explicit_consents() {
+    for (operation, retained) in [("start", "--spool-input"), ("resume", "--use-retained-input")] {
+        let selected = parsed(operation, &[retained, "--max-retained-input-mib", "8",
+            "--synthesize-answer", "--hierarchical-answer", "--answer-max-passes", "4"]);
+        selected.args.storage.input_retention.validate(selected.mode, &selected.args.input).unwrap();
+        let document = selected.args.validate().unwrap(); let fixed = lifetime(&document);
+        let limits = selected.args.lifetime_limits(document, fixed, AnswerOptions::default()).unwrap();
+        assert_eq!(selected.args.storage.input_retention.input_memory().unwrap(), JobInputMemory::RetainedRecord);
+        assert_eq!(limits.memory.document.max_output_tokens, 4 * u64::from(limits.config.budget.max_output_tokens));
+        let mut refused = parsed(operation, &[retained, "--max-retained-input-mib", "8", "--synthesize-answer"]);
+        refused.args.storage.store_results = false;
+        assert_eq!(refused.execute_owned(NoIo, &mut NoIo).unwrap_err().exit, ErrorCode::Usage);
+    }
+}
+
+#[test]
+fn invalid_hierarchy_policy_refuses_before_job_limits_or_key_io() {
+    for flags in [vec!["--synthesize-answer", "--max-synthesis-passages", "0"],
+        vec!["--synthesize-answer", "--max-answer-evidence-bytes", "0"],
+        vec!["--synthesize-answer", "--hierarchical-answer", "--answer-max-passes", "0"],
+        vec!["--synthesize-answer", "--hierarchical-answer", "--answer-max-tokenizer-bytes", "0"]] {
+        for operation in ["start", "resume"] {
+            assert_eq!(parsed(operation, &flags).execute_owned(NoIo, &mut NoIo).unwrap_err().exit, ErrorCode::Usage);
+        }
+    }
 }

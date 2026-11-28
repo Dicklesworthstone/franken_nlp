@@ -18,8 +18,7 @@ use crate::{
     jobs::{JobError, JobLimits, JobSecret,
         runner::{JobRunError, source::question_document::Int8QuestionDocumentJobPlanner}},
     native_engine::strict_int8::prefill::{Int8PrefillLimits, LAYER_MAJOR_PREFILL_VERSION},
-    tasks::{BuiltInTask, extract::ExtractionVocabulary, source_planning::{SourceTaskPlanner, SourcePlanningError},
-        source_planning::quantized::long::question::INT8_QUESTION_EXECUTION},
+    tasks::{BuiltInTask, extract::ExtractionVocabulary, source_planning::{SourceTaskPlanner, SourcePlanningError}},
     tokenizer::{pinned_controls, untrusted::{SafeBpeWorkLimits, UntrustedEncoding}},
 };
 
@@ -95,14 +94,14 @@ pub(in crate::candidate_cli) fn execute<R: Read + Send + 'static>(mode: RunMode,
     let response = Response {
         protocol: "fnlp-candidate-int8-question-document-job-v1", schema_version: 1,
         scope: "real-artifact-current-candidate", evidence: "non_authoritative", task: "answer",
-        execution: INT8_QUESTION_EXECUTION, durable_unit: "complete_original_source_question",
+        execution: document.execution(), durable_unit: "complete_original_source_question",
         model_id: &facts.model_id, source_revision: &facts.revision,
         source_root_sha256: &facts.source_root_sha256, logical_model_sha256: &facts.logical_model_sha256,
         candidate_format: &identity.artifact_format, quant_recipe: &facts.recipe_id,
+        answer_synthesis: document.synthesis, answer_hierarchy: document.hierarchy,
         input_encoding: input_encoding::reported_policy(&document.encoding),
         document_encoding_work_limits: document.encoding_work,
-        document_encoding_work_scope: document.encoding_work.map(|_|
-            "one-original-source-question-prepare-and-execute-reconstruction-v1"),
+        document_encoding_work_scope: document.encoding_work.map(|_| document.encoding_scope()),
         compute_threads: (document.shared.compute.threads > 1).then_some(document.shared.compute.threads),
         prefill_schedule: document.prefill.map(PrefillSchedule::new).transpose().map_err(setup_failure)?,
         output: &report,
@@ -119,7 +118,8 @@ fn check_host_quote(job: &JobArgs, limits: &JobExecutionLimits, lifetime: JobLim
         host_limits(limits, remaining), job.storage.input_retention.input_memory().map_err(storage_failure)?,
         document.reduction_reserve_bytes, document.prefill,
         (document.shared.compute.threads > 1).then_some(document.shared.compute.threads)).map_err(job_failure)?;
-    if quote.document != limits.memory.document || quote.population_buffer_bytes != limits.memory.population_buffer_bytes
+    if document.synthesis != limits.config.synthesis || document.hierarchy != limits.config.hierarchy
+        || quote.document != limits.memory.document || quote.population_buffer_bytes != limits.memory.population_buffer_bytes
         || quote.team_workspace_bytes != document.shared.compute.workspace_bytes
         || quote.total_bytes().map_err(host_failure)? != limits.execution_bytes
         || document.shared.compute != document.common.compute.admit_prefill(document.prefill).map_err(setup_failure)?
@@ -143,6 +143,9 @@ fn check_planner_quote(planner: &Int8QuestionDocumentJobPlanner, limits: &JobExe
         || planner.encoding_workspace_bytes().map_err(batch_failure)? != workspace
         || workspace > document.shared.preparation_bytes
         || planner.task_budget() != document.task
+        || planner.config().options != limits.config.options
+        || planner.config().synthesis != limits.config.synthesis
+        || planner.config().hierarchy != limits.config.hierarchy
         || planner.max_result_bytes() != limits.memory.document.max_output_bytes
         || planner.max_output_tokens() != limits.memory.document.max_output_tokens
         || planner.prefill_limits().map(|p| (p.max_batch_rows, p.max_extra_scratch_bytes))
@@ -219,6 +222,10 @@ struct Response<'a, T: Serialize> {
     task: &'static str, execution: &'static str, durable_unit: &'static str, model_id: &'a str,
     source_revision: &'a str, source_root_sha256: &'a str, logical_model_sha256: &'a str,
     candidate_format: &'a str, quant_recipe: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    answer_synthesis: Option<crate::tasks::source_planning::quantized::long::question::synthesis::QuestionSynthesisLimits>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    answer_hierarchy: Option<crate::tasks::source_planning::quantized::long::question::synthesis::hierarchy::QuestionHierarchyLimits>,
     #[serde(skip_serializing_if = "Option::is_none")]
     input_encoding: Option<&'a UntrustedEncoding>,
     #[serde(skip_serializing_if = "Option::is_none")]

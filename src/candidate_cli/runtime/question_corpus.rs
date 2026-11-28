@@ -181,6 +181,10 @@ struct Provenance<'a> {
     model_id: &'a str, source_revision: &'a str, source_root_sha256: &'a str,
     logical_model_sha256: &'a str, quant_recipe: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    answer_synthesis: Option<crate::tasks::source_planning::quantized::long::question::synthesis::QuestionSynthesisLimits>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    answer_hierarchy: Option<crate::tasks::source_planning::quantized::long::question::synthesis::hierarchy::QuestionHierarchyLimits>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     input_encoding: Option<&'a UntrustedEncoding>,
     #[serde(skip_serializing_if = "Option::is_none")]
     document_encoding_work_limits: Option<SafeBpeWorkLimits>,
@@ -222,14 +226,15 @@ pub(in crate::candidate_cli) fn execute<R: Read + Send + 'static, W: Write + Sen
     if planner.document_encoding() != &document.encoding
         || planner.map_document_encoding_limits() != document.encoding_work
         || checked_stage(planner.encoding_workspace_bytes(), &check, batch_failure)? > document.shared.preparation_bytes
-        || planner.max_result_bytes() != admitted.memory.max_output_bytes || planner.max_output_tokens() != 0 {
+        || planner.max_result_bytes() != admitted.memory.max_output_bytes
+        || planner.max_output_tokens() != admitted.memory.max_output_tokens {
         return Err(setup_failure(CandidateError::Planning));
     }
     let vocabulary = Arc::new(vocabulary);
     let provenance = Provenance { protocol: "fnlp-candidate-int8-answer-corpus-v1", schema_version: 1,
         scope: "real-artifact-current-candidate", evidence: "non_authoritative", task: "answer",
         source_mode: "complete_document", question_source: "per_record",
-        answer_mode: "independent_passage_answers",
+        answer_mode: document.answer_mode(), answer_synthesis: document.synthesis, answer_hierarchy: document.hierarchy,
         model_id: &facts.model_id, source_revision: &facts.revision, source_root_sha256: &facts.source_root_sha256,
         logical_model_sha256: &facts.logical_model_sha256, quant_recipe: &facts.recipe_id,
         input_encoding: input_encoding::reported_policy(&document.encoding),

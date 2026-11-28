@@ -18,12 +18,12 @@ impl Write for NoIo {
 }
 
 #[test]
-fn root_routes_owned_question_population_and_excludes_unimplemented_semantics() {
+fn root_routes_owned_question_population_and_keeps_questions_per_record() {
     let matches = crate::candidate_cli::definition().try_get_matches_from([
         "candidate", "answer-corpus", "--model", "never-opened", "--memory-mib", "65536",
     ]).unwrap();
     assert!(matches!(CandidateCommand::from_matches(&matches).unwrap(), CandidateCommand::QuestionCorpus(_)));
-    for extra in [vec!["--question", "fixed"], vec!["--synthesize-answer"], vec!["--seed", "1"],
+    for extra in [vec!["--question", "fixed"], vec!["--seed", "1"],
         vec!["--reuse-prefill"], vec!["--max-selected-rows", "128"], vec!["--store-results"]] {
         assert!(parsed(&extra).is_err());
     }
@@ -155,4 +155,98 @@ fn shared_policy_accepts_immutable_durable_lifetime_beyond_resident_forward_limi
         base.config.max_mask_visits, base.config.max_verification).unwrap();
     assert_eq!(config.max_model_work, lifetime);
     assert!(super::tests::command(&["--max-forward-positions", "16777217"]).admit().is_err());
+}
+
+#[test]
+fn explicit_synthesis_and_hierarchy_share_the_original_document_and_population_budgets() {
+    let independent = command(&[]).admit().unwrap();
+    let synthesized = command(&["--synthesize-answer"]).admit().unwrap();
+    let hierarchical = command(&["--synthesize-answer", "--hierarchical-answer",
+        "--answer-max-levels", "5", "--answer-max-passes", "6"]).admit().unwrap();
+    assert!(independent.config.synthesis.is_none());
+    assert!(independent.config.hierarchy.is_none());
+    assert_eq!(independent.document.answer_mode(), "independent_passage_answers");
+    assert_eq!(synthesized.document.answer_mode(), "collected_evidence_synthesis");
+    assert_eq!(hierarchical.document.answer_mode(), "hierarchical_quote_synthesis");
+    assert_eq!(synthesized.config.synthesis.unwrap().max_evidence_passages, 32);
+    assert_eq!(synthesized.config.synthesis.unwrap().max_evidence_bytes, 16_384);
+    let hierarchy = hierarchical.config.hierarchy.unwrap();
+    assert_eq!((hierarchy.max_levels, hierarchy.max_passes), (5, 6));
+    for mode in [&synthesized, &hierarchical] {
+        assert_eq!(mode.config.budget, independent.config.budget);
+        assert_eq!(mode.config.mapping.max_model_work, independent.config.mapping.max_model_work);
+        assert_eq!(mode.config.max_model_work, independent.config.max_model_work);
+        assert_eq!(mode.config.mapping.max_mask_visits, independent.config.mapping.max_mask_visits);
+        assert_eq!(mode.config.max_mask_visits, independent.config.max_mask_visits);
+        assert_eq!(mode.config.verification, independent.config.verification);
+        assert_eq!(mode.config.max_verification, independent.config.max_verification);
+        assert_eq!(mode.transport.max_work, independent.transport.max_work);
+    }
+    assert_eq!(synthesized.memory.max_output_tokens, 0);
+    assert_eq!(hierarchical.memory.max_output_tokens,
+        6 * u64::from(hierarchical.config.budget.max_output_tokens));
+    assert!(synthesized.memory.document_workspace_bytes > independent.memory.document_workspace_bytes);
+    assert!(hierarchical.memory.output_reservation_bytes > synthesized.memory.output_reservation_bytes);
+}
+
+#[test]
+fn synthesis_knobs_require_explicit_modes_and_reject_before_private_io() {
+    for flags in [vec!["--hierarchical-answer"], vec!["--max-synthesis-passages", "4"],
+        vec!["--max-answer-evidence-bytes", "4096"],
+        vec!["--synthesize-answer", "--answer-max-passes", "4"]] {
+        assert!(parsed(&flags).is_err(), "{flags:?}");
+    }
+    for flags in [vec!["--synthesize-answer", "--max-synthesis-passages", "0"],
+        vec!["--synthesize-answer", "--max-synthesis-passages", "1025"],
+        vec!["--synthesize-answer", "--max-answer-evidence-bytes", "0"],
+        vec!["--synthesize-answer", "--max-answer-evidence-bytes", "1048577"],
+        vec!["--synthesize-answer", "--hierarchical-answer", "--answer-max-levels", "0"],
+        vec!["--synthesize-answer", "--hierarchical-answer", "--answer-max-levels", "17"],
+        vec!["--synthesize-answer", "--hierarchical-answer", "--answer-max-passes", "0"],
+        vec!["--synthesize-answer", "--hierarchical-answer", "--answer-max-passes", "257"],
+        vec!["--synthesize-answer", "--hierarchical-answer", "--answer-max-tokenizer-calls", "0"],
+        vec!["--synthesize-answer", "--hierarchical-answer", "--answer-max-tokenizer-bytes", "0"]] {
+        let mut diagnostics = Vec::new();
+        assert_eq!(command(&flags).run_owned(NoIo, NoIo, &mut diagnostics),
+            ErrorCode::Usage.as_process_exit(), "{flags:?}");
+        assert!(!String::from_utf8(diagnostics).unwrap().contains("private-never-opened"));
+    }
+}
+
+#[test]
+fn synthesized_compact_prompts_admit_collected_evidence_beyond_a_discovery_chunk() {
+    let independent = command(&["--input-encoding", "safe-bpe-v1", "--max-chunk-bytes", "256",
+        "--max-question-bytes", "128"]).admit().unwrap();
+    let synthesized = command(&["--input-encoding", "safe-bpe-v1", "--max-chunk-bytes", "256",
+        "--max-question-bytes", "128", "--synthesize-answer",
+        "--max-answer-evidence-bytes", "65536", "--max-synthesis-passages", "96",
+        "--compute-threads", "4", "--prefill-rows", "7"]).admit().unwrap();
+    let UntrustedEncoding::SafeBpeV1(independent_call) = &independent.document.encoding else { panic!("compact"); };
+    let UntrustedEncoding::SafeBpeV1(synthesis_call) = &synthesized.document.encoding else { panic!("compact"); };
+    assert!(independent_call.max_input_bytes < 65_536);
+    assert_eq!(synthesis_call.max_input_bytes, synthesized.document.planning.max_input_bytes);
+    assert_eq!(synthesis_call.max_output_tokens, synthesis_call.max_input_bytes);
+    assert_eq!(synthesized.document.planning.max_passages, 96);
+    assert_eq!(synthesized.config.synthesis.unwrap().max_evidence_bytes, 65_536);
+    assert_eq!(synthesized.document.shared.compute.threads, 4);
+    assert_eq!(synthesized.document.prefill.unwrap().max_batch_rows, 7);
+    assert_eq!(synthesized.document.encoding_work, independent.document.encoding_work);
+    assert_eq!(synthesized.document.encoding_scope(), "one-original-source-question-with-all-synthesis-passes-v1");
+}
+
+#[test]
+fn hierarchy_token_and_frontier_owners_are_checked_before_input_or_model_loading() {
+    let selected = command(&["--synthesize-answer", "--hierarchical-answer",
+        "--answer-max-passes", "6", "--compute-threads", "4", "--prefill-rows", "4"]);
+    let declared = selected.admit().unwrap();
+    let peak = validate_peak(&declared).unwrap();
+    let mut short = command(&["--synthesize-answer", "--hierarchical-answer",
+        "--answer-max-passes", "6", "--compute-threads", "4", "--prefill-rows", "4"]);
+    short.document.host.memory_mib = (peak - 1) / MIB;
+    let mut diagnostics = Vec::new();
+    assert_eq!(short.run_owned(NoIo, NoIo, &mut diagnostics), ErrorCode::Usage.as_process_exit());
+    let help = definition().render_long_help().to_string();
+    for flag in ["--synthesize-answer", "--hierarchical-answer", "--answer-max-levels",
+        "--answer-max-passes", "--max-answer-evidence-bytes"] { assert!(help.contains(flag)); }
+    assert!(help.contains("every synthesis pass"));
 }

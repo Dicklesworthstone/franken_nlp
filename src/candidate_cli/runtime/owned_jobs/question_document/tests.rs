@@ -194,9 +194,10 @@ fn only_complete_verified_progress_becomes_metadata_without_source_question_or_a
     let report = progress_report(progress(), id, fixed, true, selected.mode, "answer").unwrap();
     let response = Response { protocol: "fnlp-candidate-int8-question-document-job-v1", schema_version: 1,
         scope: "real-artifact-current-candidate", evidence: "non_authoritative", task: "answer",
-        execution: INT8_QUESTION_EXECUTION, durable_unit: "complete_original_source_question",
+        execution: document.execution(), durable_unit: "complete_original_source_question",
         model_id: "Nanbeige4.2-3B", source_revision: "fixture-public-revision", source_root_sha256: "fixture-source",
         logical_model_sha256: "fixture-logical", candidate_format: "fixture-int8", quant_recipe: "fixture-recipe",
+        answer_synthesis: document.synthesis, answer_hierarchy: document.hierarchy,
         input_encoding: input_encoding::reported_policy(&document.encoding),
         document_encoding_work_limits: document.encoding_work,
         document_encoding_work_scope: Some("one-original-source-question-prepare-and-execute-reconstruction-v1"),
@@ -211,4 +212,80 @@ fn only_complete_verified_progress_becomes_metadata_without_source_question_or_a
     assert_eq!(value["document_encoding_work_scope"], "one-original-source-question-prepare-and-execute-reconstruction-v1");
     assert!(value.get("invocation_encoding_work_limits").is_none());
     public_metadata(&value);
+}
+
+#[test]
+fn retained_synthesis_and_hierarchy_match_host_quotes_without_renewing_lifetime_allowances() {
+    for hierarchy in [false, true] {
+        for retained in [false, true] {
+            let mut flags = vec!["--synthesize-answer", "--input-encoding", "safe-bpe-v1",
+                "--compute-threads", "4", "--prefill-rows", "7"];
+            if hierarchy { flags.extend(["--hierarchical-answer", "--answer-max-passes", "6"]); }
+            if retained { flags.extend(["--use-retained-input", "--max-retained-input-mib", "8"]); }
+            let selected = parsed("resume", &flags);
+            let document = selected.args.validate().unwrap(); let fixed = lifetime(&document);
+            let limits = selected.args.lifetime_limits(document, fixed, question::parse_options(None).unwrap()).unwrap();
+            check_host_quote(&selected.args, &limits, fixed, Duration::from_secs(1)).unwrap();
+            assert_eq!(limits.config.max_model_work, fixed.max_work.model);
+            assert_eq!(limits.config.max_mask_visits, fixed.max_work.mask_node_visits);
+            let tokens = if hierarchy { 6 * u64::from(limits.config.budget.max_output_tokens) } else { 0 };
+            assert_eq!(limits.memory.document.max_output_tokens, tokens);
+            for owner in 0..3 {
+                let mut short = selected.args.lifetime_limits(selected.args.validate().unwrap(), fixed,
+                    question::parse_options(None).unwrap()).unwrap();
+                match owner {
+                    0 => short.memory.document.document_workspace_bytes -= 1,
+                    1 => short.memory.document.output_reservation_bytes -= 1,
+                    _ => short.memory.document.max_output_tokens = tokens + 1,
+                }
+                assert_eq!(check_host_quote(&selected.args, &short, fixed, Duration::from_secs(1))
+                    .unwrap_err().code, "int8_question_document_job_host_quote");
+            }
+        }
+    }
+}
+
+#[test]
+fn synthesized_job_metadata_names_execution_and_caps_without_retaining_request_content() {
+    for hierarchy in [false, true] {
+        let mut flags = vec!["--synthesize-answer", "--input-encoding", "safe-bpe-v1"];
+        if hierarchy { flags.extend(["--hierarchical-answer", "--answer-max-passes", "4"]); }
+        let selected = parsed("resume", &flags);
+        let document = selected.args.validate().unwrap();
+        let response = Response {
+            protocol: "fnlp-candidate-int8-question-document-job-v1", schema_version: 1,
+            scope: "real-artifact-current-candidate", evidence: "non_authoritative", task: "answer",
+            execution: document.execution(), durable_unit: "complete_original_source_question",
+            model_id: "fixture", source_revision: "fixture", source_root_sha256: "fixture",
+            logical_model_sha256: "fixture", candidate_format: "fixture", quant_recipe: "fixture",
+            answer_synthesis: document.synthesis, answer_hierarchy: document.hierarchy,
+            input_encoding: input_encoding::reported_policy(&document.encoding),
+            document_encoding_work_limits: document.encoding_work,
+            document_encoding_work_scope: Some(document.encoding_scope()),
+            compute_threads: None, prefill_schedule: None, output: &true,
+        };
+        let value = serde_json::to_value(response).unwrap();
+        assert_eq!(value["execution"], document.execution());
+        assert_eq!(value["document_encoding_work_scope"], "one-original-source-question-with-all-synthesis-passes-v1");
+        assert!(value.get("answer_synthesis").is_some());
+        assert_eq!(value.get("answer_hierarchy").is_some(), hierarchy);
+        public_metadata(&value);
+    }
+}
+
+#[test]
+fn same_geometry_durable_hierarchy_policy_drift_refuses_before_private_job_io() {
+    let selected = parsed("resume", &["--synthesize-answer", "--hierarchical-answer",
+        "--answer-max-passes", "6"]);
+    let document = selected.args.validate().unwrap(); let fixed = lifetime(&document);
+    for owner in [false, true] {
+        let mut limits = selected.args.lifetime_limits(selected.args.validate().unwrap(), fixed,
+            question::parse_options(None).unwrap()).unwrap();
+        let memory = limits.memory.document;
+        if owner { limits.document.hierarchy.as_mut().unwrap().max_tokenizer_bytes -= 1; }
+        else { limits.config.hierarchy.as_mut().unwrap().max_tokenizer_bytes -= 1; }
+        assert_eq!(limits.memory.document, memory);
+        assert_eq!(check_host_quote(&selected.args, &limits, fixed, Duration::from_secs(1))
+            .unwrap_err().code, "int8_question_document_job_host_quote");
+    }
 }

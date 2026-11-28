@@ -4063,21 +4063,27 @@ and physical crash qualification remain pending controller DSR gates.
 for each complete original source. One resident INT8 model serves the stream.
 The result preserves every independent passage answer, abstention and whitespace
 range, with citations in original-document byte and scalar coordinates. Every
-required chunk must complete before an item succeeds. These routes return
-independent answers without global synthesis or calibrated correctness claims.
+required chunk must complete before an item succeeds. `--synthesize-answer`
+adds a final answer over verified original-source quotations, and
+`--hierarchical-answer` enables bounded quotation-selection levels before that
+answer. All passes preserve the original question and citations. Selection may
+omit evidence; source membership remains separate from semantic correctness.
 
 `fnlp candidate answer-job start|resume` applies the same document compiler and
 native executor to authenticated retained jobs. Each complete source/question
 pair is one durable item. Resume checks exact inputs, options, model and recipe
-before recovery or pending execution; native work, masks and attempt authority
-stay spent. Explicit retained-input creation/replay and materialization use the
+before recovery or pending execution; synthesis mode and every evidence/hierarchy
+limit are authenticated policy. Native work, masks and attempt authority stay
+spent. Explicit retained-input creation/replay and materialization use the
 existing protected job machinery.
 
 Both routes admit complete source/question, identity, citation, frontier and
 native memory, and compose bounded compact input, layer-major prefill and one
 persistent projection team. The resident route keeps native, mask and QA
-verification totals across all records and flushes. Tokenizer preparation and
-reconstruction share one allowance per original source/question pair. See
+verification totals across all records and flushes. Every permitted continuation
+is reserved before discovery, including hierarchy token storage. Tokenizer
+preparation, reconstruction and all synthesis passes share one allowance per
+original source/question pair. See
 [complete-document INT8 question populations](docs/native-question-populations-int8.md)
 for commands, strict records, resource limits and the pending validation gates.
 

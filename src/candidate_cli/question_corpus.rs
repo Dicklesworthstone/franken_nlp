@@ -8,7 +8,10 @@ use crate::{
     native_engine::{portable_int8::ProjectionWork,
         strict_int8::{Int8Work, prefill::Int8PrefillLimits}},
     tasks::{answer::AnswerOptions, ir::TaskBudget, mapreduce::{ChunkLimits, ExecutionLimits},
-        source_planning::{SourcePlanningLimits, quantized::long::Int8SourceMapLimits}},
+        source_planning::{SourcePlanningLimits, quantized::long::{Int8SourceMapLimits,
+            question::{INT8_QUESTION_EXECUTION, synthesis::{QuestionSynthesisLimits,
+                INT8_QUESTION_SYNTHESIS_EXECUTION, hierarchy::{QuestionHierarchyLimits,
+                    INT8_QUESTION_HIERARCHY_EXECUTION}}}}}},
     tokenizer::untrusted::{SafeBpeWork, SafeBpeWorkLimits, UntrustedEncoding},
     validation::grounded_fields::GroundingBudget,
 };
@@ -21,6 +24,19 @@ pub(in crate::candidate_cli) struct QuestionDocumentArgs {
     pub host: source::SourceHostArgs,
     #[command(flatten)]
     pub prefill: source::prefill::SourcePrefillArgs,
+    /// Add one final native answer over verified original-source quotations.
+    /// Discovery answers remain visible; source membership is not entailment.
+    #[arg(long)]
+    synthesize_answer: bool,
+    /// Complete collected evidence passage ceiling (default 32, max 1024).
+    #[arg(long, requires = "synthesize_answer")]
+    max_synthesis_passages: Option<usize>,
+    /// Complete collected quotation byte ceiling (default 16384), capped by
+    /// --max-input-bytes; the original question and manifest must also fit.
+    #[arg(long, requires = "synthesize_answer")]
+    max_answer_evidence_bytes: Option<usize>,
+    #[command(flatten)]
+    hierarchy: map::question::synthesis::hierarchy::HierarchyArgs,
     /// Complete AnswerOptions JSON file fixed for every question; defaults only when omitted.
     #[arg(long, value_name = "FILE")]
     pub options: Option<PathBuf>,
@@ -77,11 +93,37 @@ pub(in crate::candidate_cli) struct QuestionDocumentLimits {
     pub planning: SourcePlanningLimits,
     pub mapping: Int8SourceMapLimits,
     pub verification: GroundingBudget,
+    pub synthesis: Option<QuestionSynthesisLimits>,
+    pub hierarchy: Option<QuestionHierarchyLimits>,
     pub max_question_bytes: usize,
     pub encoding: UntrustedEncoding,
     pub encoding_work: Option<SafeBpeWorkLimits>,
     pub prefill: Option<Int8PrefillLimits>,
     pub reduction_reserve_bytes: u64,
+}
+
+impl QuestionDocumentLimits {
+    pub(in crate::candidate_cli) fn answer_mode(&self) -> &'static str {
+        if self.hierarchy.is_some() { "hierarchical_quote_synthesis" }
+        else if self.synthesis.is_some() { "collected_evidence_synthesis" }
+        else { "independent_passage_answers" }
+    }
+    #[cfg_attr(not(all(feature = "metadata-store", target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64"))), allow(dead_code))]
+    pub(in crate::candidate_cli) fn execution(&self) -> &'static str {
+        if self.hierarchy.is_some() { INT8_QUESTION_HIERARCHY_EXECUTION }
+        else if self.synthesis.is_some() { INT8_QUESTION_SYNTHESIS_EXECUTION }
+        else { INT8_QUESTION_EXECUTION }
+    }
+    #[cfg_attr(not(all(feature = "metadata-store", target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64"))), allow(dead_code))]
+    pub(in crate::candidate_cli) fn encoding_scope(&self) -> &'static str {
+        if self.synthesis.is_some() {
+            "one-original-source-question-with-all-synthesis-passes-v1"
+        } else {
+            "one-original-source-question-prepare-and-execute-reconstruction-v1"
+        }
+    }
 }
 
 /// Compose these fixed document options into either a live corpus or a durable
@@ -91,13 +133,13 @@ pub(in crate::candidate_cli) fn document_definition(command: clap::Command) -> c
         .mut_arg("max_input_bytes", |arg| arg.default_value("1048576")
             .help("Maximum decoded COMPLETE original source bytes per record; question has its own bound"))
         .mut_arg("preparation_mib", |arg| arg.default_value("1024"))
-        .mut_arg("max_mask_node_visits", |arg| arg.help("Per-chunk mask visits, including the terminal EOS"))
+        .mut_arg("max_mask_node_visits", |arg| arg.help("Per-native-pass mask visits, including the terminal EOS; discovery and continuation share document/run limits"))
         .mut_arg("max_checkpoints", |arg| arg.help("Original cooperative checkpoint ceiling across the complete population"))
-        .mut_arg("compute_threads", |arg| arg.help("One persistent INT8 projection team, 1..=64, across every record and chunk; composes with --prefill-rows"))
-        .mut_arg("max_total_tokenizer_input_bytes", |arg| arg.help("Bytes encoded across ONE complete original source/question preparation and reconstruction, including failed probes; safe-bpe-v1 only"))
-        .mut_arg("max_total_tokenizer_output_tokens", |arg| arg.help("Encoded tokens across ONE complete original source/question preparation and reconstruction; safe-bpe-v1 only"))
-        .mut_arg("max_total_tokenizer_pair_checks", |arg| arg.help("BPE pair checks across ONE complete original source/question preparation and reconstruction; safe-bpe-v1 only"))
-        .mut_arg("max_total_tokenizer_pair_bytes", |arg| arg.help("Examined BPE pair bytes across ONE complete original source/question preparation and reconstruction; safe-bpe-v1 only"))
+        .mut_arg("compute_threads", |arg| arg.help("One persistent INT8 projection team, 1..=64, across every record, discovery chunk and synthesis pass; composes with --prefill-rows"))
+        .mut_arg("max_total_tokenizer_input_bytes", |arg| arg.help("Bytes encoded across ONE complete original source/question operation, including preparation, reconstruction, failed probes and every synthesis pass; safe-bpe-v1 only"))
+        .mut_arg("max_total_tokenizer_output_tokens", |arg| arg.help("Encoded tokens across ONE complete original source/question operation, including every synthesis pass; safe-bpe-v1 only"))
+        .mut_arg("max_total_tokenizer_pair_checks", |arg| arg.help("BPE pair checks across ONE complete original source/question operation, including every synthesis pass; safe-bpe-v1 only"))
+        .mut_arg("max_total_tokenizer_pair_bytes", |arg| arg.help("Examined BPE pair bytes across ONE complete original source/question operation, including every synthesis pass; safe-bpe-v1 only"))
 }
 
 impl QuestionDocumentArgs {
@@ -111,6 +153,17 @@ impl QuestionDocumentArgs {
     pub(in crate::candidate_cli) fn admit(&self, input: PathBuf) -> Result<QuestionDocumentLimits, CandidateError> {
         let (mut common, mut shared) = self.host.common(input)?;
         let prefill = self.prefill.limits()?;
+        let hierarchy = self.hierarchy.limits(self.synthesize_answer)?;
+        if (!self.synthesize_answer
+            && (self.max_synthesis_passages.is_some() || self.max_answer_evidence_bytes.is_some()))
+            || self.max_synthesis_passages.is_some_and(|n| !(1..=1024).contains(&n))
+            || self.max_answer_evidence_bytes.is_some_and(|n| !(1..=MAX_INPUT_BYTES).contains(&n)) {
+            return Err(CandidateError::Arguments);
+        }
+        let synthesis = self.synthesize_answer.then(|| QuestionSynthesisLimits {
+            max_evidence_passages: self.max_synthesis_passages.unwrap_or(source::MAX_PASSAGES),
+            max_evidence_bytes: self.max_answer_evidence_bytes.unwrap_or(16_384).min(self.host.max_input_bytes),
+        });
         common.compute = self.compute;
         shared.compute = self.compute.admit_prefill(prefill)?;
         if self.options.as_ref().is_some_and(|p| p.as_os_str().is_empty() || p.as_os_str() == "-")
@@ -131,6 +184,7 @@ impl QuestionDocumentArgs {
         }
         let task = self.host.task_budget(shared);
         let mut planning = self.host.planning();
+        if let Some(synthesis) = synthesis { planning.max_passages = synthesis.max_evidence_passages; }
         // Native per-prompt bytes include question and passage manifest. The
         // complete source envelope remains independently bounded by chunks.
         planning.max_input_bytes = planning.max_input_bytes.max(self.max_question_bytes
@@ -163,9 +217,13 @@ impl QuestionDocumentArgs {
             || !(1..=1_000_000_000_000).contains(&verification.max_scan_steps) {
             return Err(CandidateError::Arguments);
         }
-        let per_call_bytes = chunk_bytes.checked_add(self.max_question_bytes)
-            .and_then(|bytes| bytes.checked_add(4096)).ok_or(CandidateError::Arguments)?
-            .min(planning.max_input_bytes);
+        // Continuation prompts include collected quotations and the original
+        // question, so their encoder cannot inherit a discovery-chunk byte cap.
+        let per_call_bytes = if synthesis.is_some() { planning.max_input_bytes } else {
+            chunk_bytes.checked_add(self.max_question_bytes)
+                .and_then(|bytes| bytes.checked_add(4096)).ok_or(CandidateError::Arguments)?
+                .min(planning.max_input_bytes)
+        };
         let encoding = self.encoding.policy(per_call_bytes, per_call_bytes)?;
         let encoding_work = self.encoding_work.for_document(&encoding).map_err(|_| CandidateError::Arguments)?;
         let encoding_workspace = match (&encoding, encoding_work) {
@@ -187,7 +245,7 @@ impl QuestionDocumentArgs {
         let reduction_reserve_bytes = self.reduction_reserve_mib.checked_mul(MIB)
             .filter(|&bytes| bytes != 0 && bytes <= shared.memory_bytes).ok_or(CandidateError::Arguments)?;
         if shared.preparation_bytes < floor { return Err(CandidateError::Arguments); }
-        Ok(QuestionDocumentLimits { common, shared, task, planning, mapping, verification,
+        Ok(QuestionDocumentLimits { common, shared, task, planning, mapping, verification, synthesis, hierarchy,
             max_question_bytes: self.max_question_bytes, encoding, encoding_work, prefill, reduction_reserve_bytes })
     }
 
@@ -198,7 +256,7 @@ impl QuestionDocumentArgs {
         validate_work(max_model_work)?;
         let config = Int8QuestionDocumentBatchConfig { options, budget: limits.task, planning: limits.planning,
             mapping: limits.mapping, verification: limits.verification,
-            synthesis: None, hierarchy: None, max_question_bytes: limits.max_question_bytes,
+            synthesis: limits.synthesis, hierarchy: limits.hierarchy, max_question_bytes: limits.max_question_bytes,
             max_model_work, max_mask_visits, max_verification };
         config.validate().map_err(|_| CandidateError::Arguments)?;
         Ok(config)
@@ -269,7 +327,7 @@ pub(in crate::candidate_cli) fn definition() -> clap::Command {
         .about("Answer each record's question across its complete original source on resident INT8")
         .arg(clap::Arg::new("input").default_value("-").value_parser(clap::value_parser!(PathBuf))
             .help("NDJSON file or '-' for stdin; strict {id,text,task_args:{question}} records"))))
-        .long_about("Stream complete original documents with an exact private question on each record through one resident INT8 model. Input is strict {id,text,task_args:{question}} NDJSON; task_args contains only question. Exact {\"flush\":true} controls reset duplicate-ID tracking only. Every nonblank source chunk sees that record's unchanged question. Results retain all independent passage answers, abstentions and whitespace ranges, with byte/scalar citations in the original document. All native chunks and complete output are admitted before inference. A failed chunk emits no partial document result. --options fixes AnswerOptions for the population. --max-document-* limits each complete document; the five --max-* native work flags and --max-run-* mask/QA verification flags bound the entire invocation, including failed attempts. Compact input shares one tokenizer ledger across a record's question, sizing probes, complete preparation and exact reconstruction; the next independent record receives the same fixed per-document allowance. --prefill-rows and --compute-threads compose on one process-owned native engine; terminal completion follows physical worker join. Earlier completed item frames remain valid after later failure. Require run_complete and exit 0 for whole-stream success. Exact citations establish source membership; answers remain uncalibrated and are not merged into a synthesized global answer.")
+        .long_about("Stream complete original documents with an exact private question on each record through one resident INT8 model. Input is strict {id,text,task_args:{question}} NDJSON; task_args contains only question. Exact {\"flush\":true} controls reset duplicate-ID tracking only. Every nonblank source chunk sees that record's unchanged question. Results retain all independent passage answers, abstentions and whitespace ranges, with byte/scalar citations in the original document. All native chunks and complete output are admitted before inference. A failed chunk emits no partial document result. --options fixes AnswerOptions for the population. --max-document-* limits each complete document; the five --max-* native work flags and --max-run-* mask/QA verification flags bound the entire invocation, including failed attempts. Compact input shares one tokenizer ledger across a record's question, sizing probes, complete preparation, exact reconstruction and all synthesis passes; the next independent record receives the same fixed per-document allowance. --prefill-rows and --compute-threads compose on one process-owned native engine; terminal completion follows physical worker join. Earlier completed item frames remain valid after later failure. Require run_complete and exit 0 for whole-stream success. Independent passage answers are the default. --synthesize-answer adds a final answer over verified original-source quotations; --hierarchical-answer first selects quotations through bounded levels. Every level sees the unchanged question. Evidence limits, --answer-max-levels and --answer-max-passes are fixed for the population; every permitted continuation is reserved before discovery and shares document/run native, mask, verification and tokenizer ceilings. Selection can omit evidence, and no failed synthesis falls back to an independent-only success. Exact citations establish source membership; answers remain uncalibrated.")
 }
 
 impl QuestionCorpusCommand {
@@ -338,7 +396,10 @@ impl QuestionCorpusCommand {
 
 pub(in crate::candidate_cli) fn validate_peak(admitted: &Admitted) -> Result<u64, CandidateError> {
     let d = &admitted.document; let m = admitted.memory;
-    if d.shared.compute != d.common.compute.admit_prefill(d.prefill)? { return Err(CandidateError::Arguments); }
+    if d.shared.compute != d.common.compute.admit_prefill(d.prefill)?
+        || d.synthesis != admitted.config.synthesis || d.hierarchy != admitted.config.hierarchy {
+        return Err(CandidateError::Arguments);
+    }
     let prefill = d.prefill.map(Int8PrefillLimits::validate).transpose()
         .map_err(|_| CandidateError::Arguments)?.unwrap_or(0);
     let loading = sum(&[d.shared.weight_bytes, 192 * MIB, 64 * 1024, 65_536])?;

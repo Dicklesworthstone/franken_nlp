@@ -95,6 +95,7 @@ fn public_provenance_names_per_document_encoding_without_private_request_authori
     let provenance = Provenance { protocol: "fnlp-candidate-int8-answer-corpus-v1", schema_version: 1,
         scope: "real-artifact-current-candidate", evidence: "non_authoritative", task: "answer",
         source_mode: "complete_document", question_source: "per_record", answer_mode: "independent_passage_answers",
+        answer_synthesis: None, answer_hierarchy: None,
         model_id: "fixture", source_revision: "fixture", source_root_sha256: "public-artifact",
         logical_model_sha256: "public-model", quant_recipe: "fixture",
         input_encoding: input_encoding::reported_policy(&document.encoding),
@@ -105,5 +106,77 @@ fn public_provenance_names_per_document_encoding_without_private_request_authori
     assert!(value.get("document_encoding_work_limits").is_some());
     for key in ["invocation_encoding_work_limits", "question", "source", "text", "prompt_digest", "taskir_digest", "recipe_fingerprint"] {
         assert!(value.get(key).is_none(), "{key}");
+    }
+}
+
+#[test]
+fn synthesis_and_hierarchy_quotes_include_all_retained_owners_with_compact_team_prefill() {
+    for hierarchy in [false, true] {
+        for encoding in ["byte-fallback", "safe-bpe-v1"] {
+            let mut flags = vec!["--synthesize-answer", "--input-encoding", encoding,
+                "--compute-threads", "4", "--prefill-rows", "7"];
+            if hierarchy { flags.extend(["--hierarchical-answer", "--answer-max-passes", "6"]); }
+            let selected = admitted(&flags);
+            assert_eq!(admit(&selected).unwrap(), command::validate_peak(&selected).unwrap());
+            let d = &selected.document;
+            let quoted = int8_question_document_corpus_requirements(selected.config,
+                corpus_limits(&selected, Duration::from_secs(1)), d.reduction_reserve_bytes,
+                d.prefill, Some(4)).unwrap();
+            let tokens = if hierarchy { 6 * u64::from(selected.config.budget.max_output_tokens) } else { 0 };
+            assert_eq!(quoted.document.max_output_tokens, tokens);
+            assert_eq!(quoted.document.document_workspace_bytes, selected.memory.document_workspace_bytes);
+            assert_eq!(quoted.document.output_reservation_bytes, selected.memory.output_reservation_bytes);
+            for owner in 0..3 {
+                let mut short = admitted(&flags);
+                match owner {
+                    0 => short.memory.document_workspace_bytes -= 1,
+                    1 => short.memory.output_reservation_bytes -= 1,
+                    _ => short.memory.max_output_tokens = tokens + 1,
+                }
+                assert_eq!(admit(&short), Err(CandidateError::Arguments), "owner {owner}");
+            }
+        }
+    }
+}
+
+#[test]
+fn mode_provenance_reports_only_explicit_synthesis_policy_and_preserves_independent_shape() {
+    for mode in 0..3 {
+        let flags = match mode {
+            0 => vec![],
+            1 => vec!["--synthesize-answer"],
+            _ => vec!["--synthesize-answer", "--hierarchical-answer", "--answer-max-passes", "4"],
+        };
+        let selected = admitted(&flags); let d = &selected.document;
+        let provenance = Provenance {
+            protocol: "fnlp-candidate-int8-answer-corpus-v1", schema_version: 1,
+            scope: "real-artifact-current-candidate", evidence: "non_authoritative", task: "answer",
+            source_mode: "complete_document", question_source: "per_record", answer_mode: d.answer_mode(),
+            answer_synthesis: d.synthesis, answer_hierarchy: d.hierarchy,
+            model_id: "fixture", source_revision: "fixture", source_root_sha256: "public-artifact",
+            logical_model_sha256: "public-model", quant_recipe: "fixture",
+            input_encoding: None, document_encoding_work_limits: None, prefill_rows: None, compute_threads: None,
+        };
+        let value = serde_json::to_value(provenance).unwrap();
+        assert_eq!(value["answer_mode"], d.answer_mode());
+        assert_eq!(value.get("answer_synthesis").is_some(), mode > 0);
+        assert_eq!(value.get("answer_hierarchy").is_some(), mode == 2);
+        if mode == 2 { assert_eq!(value["answer_hierarchy"]["max_passes"], 4); }
+        for key in ["question", "text", "source", "prompt_digest", "taskir_digest", "recipe_fingerprint"] {
+            assert!(value.get(key).is_none(), "{key}");
+        }
+    }
+}
+
+#[test]
+fn same_geometry_hierarchy_policy_drift_cannot_reach_execution_or_provenance() {
+    let flags = ["--synthesize-answer", "--hierarchical-answer", "--answer-max-passes", "6"];
+    for owner in [false, true] {
+        let mut selected = admitted(&flags);
+        let memory = selected.memory;
+        if owner { selected.document.hierarchy.as_mut().unwrap().max_tokenizer_calls -= 1; }
+        else { selected.config.hierarchy.as_mut().unwrap().max_tokenizer_calls -= 1; }
+        assert_eq!(selected.memory, memory);
+        assert_eq!(admit(&selected), Err(CandidateError::Arguments));
     }
 }
