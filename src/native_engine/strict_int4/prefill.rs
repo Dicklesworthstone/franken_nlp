@@ -4,8 +4,9 @@
 //! ONE token's K/V before attending to precisely that prefix. Both loop passes
 //! and post-pass norms use LoopRunner; no cache is prefilled with future rows.
 //! Limits declare additional workspace, not a host memory permit or speed claim.
-//! Per-row norms and attention reuse the engine's admitted rails; batch
-//! projection outputs retain their separately admitted workspace.
+//! Per-row norms and attention reuse the engine's admitted rails. Prompt hidden
+//! rows and batch projection outputs are admitted once and reused across all
+//! layers and morsels, without changing the grouped reduction order.
 use super::*;
 use crate::native_engine::{attention::eager_gqa_attention_in_place_prefix_with_scratch,
     layer::NANBEIGE_Q_PROJECTION_SIZE as Q,
@@ -27,6 +28,9 @@ impl Int4PrefillLimits {
         // Conservative bound for simultaneously live BF16 rails, activation
         // bytes, descriptors and finite projection tiles. Allocator slack,
         // model, KV, RoPE and attention scratch remain separately priced.
+        // Retained projection/hidden BF16 payload per row is
+        // 2 * (Q + 2*K + 2*H + 2*I), plus I activation bytes and descriptors.
+        // All rails now coexist, still strictly inside this existing bound.
         (rows as u64).checked_mul((32 * I * std::mem::size_of::<f32>() + 4096) as u64)
             .ok_or(StrictInt4Error::Memory)
     }
@@ -35,6 +39,45 @@ impl Int4PrefillLimits {
         if bytes > self.max_extra_scratch_bytes { return Err(StrictInt4Error::Memory); }
         Ok(bytes)
     }
+}
+
+/// Q/K/V and gate/up remain distinct until their consumers finish. Only the
+/// attention-output and down rails share storage, after residual consumption.
+/// A short morsel borrows exact active prefixes; stale tail rows stay private.
+struct PrefillProjectionWorkspace {
+    query: Vec<Bf16>, key: Vec<Bf16>, value: Vec<Bf16>,
+    update: Vec<Bf16>, gate: Vec<Bf16>, up: Vec<Bf16>,
+    capacity: usize,
+}
+struct PrefillProjectionRows<'a> {
+    query: &'a mut [Bf16], key: &'a mut [Bf16], value: &'a mut [Bf16],
+    update: &'a mut [Bf16], gate: &'a mut [Bf16], up: &'a mut [Bf16],
+}
+impl PrefillProjectionWorkspace {
+    fn try_new(capacity: usize) -> Result<Self, StrictInt4Error> {
+        if capacity == 0 || capacity > MAX_INT4_BATCH_ROWS { return Err(StrictInt4Error::Memory); }
+        let rail = |width: usize| {
+            let length = capacity.checked_mul(width).ok_or(StrictInt4Error::Memory)?;
+            filled(length, Bf16::from_bits(0))
+        };
+        Ok(Self { query: rail(Q)?, key: rail(K)?, value: rail(K)?,
+            update: rail(H)?, gate: rail(I)?, up: rail(I)?, capacity })
+    }
+    fn active(&mut self, rows: usize) -> Result<PrefillProjectionRows<'_>, StrictInt4Error> {
+        if rows == 0 || rows > self.capacity { return Err(StrictInt4Error::Boundary); }
+        Ok(PrefillProjectionRows { query: &mut self.query[..rows * Q],
+            key: &mut self.key[..rows * K], value: &mut self.value[..rows * K],
+            update: &mut self.update[..rows * H], gate: &mut self.gate[..rows * I],
+            up: &mut self.up[..rows * I] })
+    }
+}
+
+fn hidden_workspace(capacity: usize) -> Result<Vec<Vec<Bf16>>, StrictInt4Error> {
+    if capacity == 0 || capacity > MAX_INT4_BATCH_ROWS { return Err(StrictInt4Error::Memory); }
+    let mut hidden = Vec::new();
+    hidden.try_reserve_exact(capacity).map_err(|_| StrictInt4Error::Allocation)?;
+    for _ in 0..capacity { hidden.push(filled(H, Bf16::from_bits(0))?); }
+    Ok(hidden)
 }
 
 impl<C: DecodeStepControl> Int4Session<'_, '_, C> {
@@ -54,6 +97,8 @@ impl<C: DecodeStepControl> Int4Session<'_, '_, C> {
         let mut activations = Vec::new();
         activations.try_reserve_exact(capacity).map_err(|_| StrictInt4Error::Allocation)?;
         for _ in 0..capacity { activations.push(ActivationBuffer::try_new(I)?); }
+        let mut projected = PrefillProjectionWorkspace::try_new(capacity)?;
+        let mut hidden = hidden_workspace(capacity)?;
         for chunk in tokens.chunks(limits.max_batch_rows) {
             let start = self.position()?;
             let bound = self.preflight(chunk.len(), 0)?;
@@ -62,19 +107,17 @@ impl<C: DecodeStepControl> Int4Session<'_, '_, C> {
             self.engine.state.poisoned = true;
             self.hidden = None;
             poll(self.control)?;
-            let mut hidden = Vec::new();
-            hidden.try_reserve_exact(chunk.len()).map_err(|_| StrictInt4Error::Allocation)?;
-            for &token in chunk {
+            for (&token, row) in chunk.iter().zip(&mut hidden) {
                 poll(self.control)?;
                 let source = self.engine.weights.embeddings.row(token as usize).map_err(|_| StrictInt4Error::Input)?;
-                let mut row = filled(H, Bf16::from_bits(0))?;
-                row.copy_from_slice(source); finite(&row)?; hidden.push(row);
+                row.copy_from_slice(source); finite(row)?;
             }
             let runner = LoopRunner::from_layer_weights(&self.engine.weights.layers);
             let mut executor = PrefillExecutor {
                 final_norm: &self.engine.weights.final_norm, rope: &self.engine.rope,
                 cache: &mut self.engine.cache, activations: &mut activations[..chunk.len()],
-                workspace: &mut self.engine.workspace, unpack: &mut self.engine.unpack, kernel: self.engine.kernel,
+                workspace: &mut self.engine.workspace, projected: &mut projected,
+                unpack: &mut self.engine.unpack, kernel: self.engine.kernel,
                 projection: self.engine.projection.get_mut().map_err(|_| StrictInt4Error::ProjectionExecutor)?,
                 ledger: &mut self.ledger, control: &mut *self.control,
                 start, rows: chunk.len(), completed: 0, norms: 0,
@@ -82,13 +125,15 @@ impl<C: DecodeStepControl> Int4Session<'_, '_, C> {
             runner.run_group(&mut executor, &mut hidden)?;
             if executor.completed != KV_SLOT_COUNT || executor.norms != 2 { return Err(StrictInt4Error::Boundary); }
             if !executor.cache.all_slots_have_len(start + chunk.len()) { return Err(StrictInt4Error::Cache); }
-            let last = hidden.pop().ok_or(StrictInt4Error::EmptyHidden)?;
-            finite(&last)?; poll(self.control)?;
-            self.hidden = Some(last);
+            let last = hidden.get(chunk.len() - 1).ok_or(StrictInt4Error::EmptyHidden)?;
+            finite(last)?; poll(self.control)?;
             self.work.forward_positions = self.work.forward_positions.checked_add(bound.forward_positions).ok_or(StrictInt4Error::Work)?;
             self.work.attention_pairs = self.work.attention_pairs.checked_add(bound.attention_pairs).ok_or(StrictInt4Error::Work)?;
             self.engine.state.poisoned = false;
         }
+        // Transfer the final active row's existing allocation into decode;
+        // inactive tail rows and all intermediate states remain private.
+        self.hidden = Some(hidden.swap_remove((tokens.len() - 1) % limits.max_batch_rows));
         Ok(())
     }
     /// Project only the final prompt position, including at morsel boundaries.
@@ -109,6 +154,7 @@ fn check_tokens(tokens: &[u32]) -> Result<(), StrictInt4Error> {
 struct PrefillExecutor<'a, 'executor, C> {
     final_norm: &'a [Bf16], rope: &'a RopeTablesF32, cache: &'a mut KvCache,
     activations: &'a mut [ActivationBuffer], workspace: &'a mut DecoderWorkspace,
+    projected: &'a mut PrefillProjectionWorkspace,
     unpack: &'a mut [i8], kernel: PackedInt4Kernel,
     projection: &'a mut Option<&'executor mut (dyn Int4ProjectionExecutor + 'executor)>,
     ledger: &'a mut ProjectionLedger, control: &'a mut C,
@@ -120,36 +166,42 @@ impl<C: DecodeStepControl> GroupLayerExecutor<Int4Layer> for PrefillExecutor<'_,
     fn layer_group(&mut self, binding: &LayerBinding<'_, Int4Layer>, hidden: &mut Self::HiddenGroup)
         -> Result<(), Self::Error> {
         if slot_for(binding.loop_index(), binding.layer_index()) != Some(binding.kv_slot())
-            || binding.kv_slot() != self.completed || hidden.len() != self.rows
-            || hidden.iter().any(|row| row.len() != H) { return Err(StrictInt4Error::Boundary); }
+            || binding.kv_slot() != self.completed { return Err(StrictInt4Error::Boundary); }
+        let hidden = hidden.get_mut(..self.rows).ok_or(StrictInt4Error::Boundary)?;
+        if hidden.iter().any(|row| row.len() != H) { return Err(StrictInt4Error::Boundary); }
         let layer = binding.weights();
         let projection = |kind| Int4ProjectionOp::Layer { layer: binding.layer_index(), kind };
         encode_norms(hidden, &layer.norm1, self.activations, &mut self.workspace.normalized, self.control)?;
-        let mut query = self.project(projection(Int4ProjectionKind::Query), &layer.q)?;
-        let mut key = self.project(projection(Int4ProjectionKind::Key), &layer.k)?;
-        let value = self.project(projection(Int4ProjectionKind::Value), &layer.v)?;
-        attend_rows(&mut query, &mut key, &value, self.rows, self.start,
+        let rails = self.projected.active(self.rows)?;
+        projection::project_batch_bf16(self.projection, projection(Int4ProjectionKind::Query), &layer.q,
+            self.activations, LinearRows::All, rails.query, self.unpack, self.kernel, self.ledger, self.control)?;
+        projection::project_batch_bf16(self.projection, projection(Int4ProjectionKind::Key), &layer.k,
+            self.activations, LinearRows::All, rails.key, self.unpack, self.kernel, self.ledger, self.control)?;
+        projection::project_batch_bf16(self.projection, projection(Int4ProjectionKind::Value), &layer.v,
+            self.activations, LinearRows::All, rails.value, self.unpack, self.kernel, self.ledger, self.control)?;
+        attend_rows(rails.query, rails.key, rails.value, self.rows, self.start,
             binding.kv_slot(), self.rope, self.cache, &mut self.workspace.attention, self.control)?;
-        drop(key); drop(value);
-        for (input, row) in self.activations.iter_mut().zip(query.chunks_exact(Q)) { input.encode_bf16(row)?; }
-        let update = self.project(projection(Int4ProjectionKind::AttentionOutput), &layer.o)?;
-        for (row, update) in hidden.iter_mut().zip(update.chunks_exact(H)) {
+        for (input, row) in self.activations.iter_mut().zip(rails.query.chunks_exact(Q)) { input.encode_bf16(row)?; }
+        projection::project_batch_bf16(self.projection, projection(Int4ProjectionKind::AttentionOutput), &layer.o,
+            self.activations, LinearRows::All, rails.update, self.unpack, self.kernel, self.ledger, self.control)?;
+        for (row, update) in hidden.iter_mut().zip(rails.update.chunks_exact(H)) {
             poll(self.control)?;
             residual_add_f32_cast_back_in_place(row, update).map_err(|_| StrictInt4Error::Primitive)?;
             finite(row)?;
         }
-        drop(query); drop(update);
         encode_norms(hidden, &layer.norm2, self.activations, &mut self.workspace.normalized, self.control)?;
-        let mut gate = self.project(projection(Int4ProjectionKind::Gate), &layer.gate)?;
-        let up = self.project(projection(Int4ProjectionKind::Up), &layer.up)?;
-        for ((input, gate), up) in self.activations.iter_mut().zip(gate.chunks_exact_mut(I)).zip(up.chunks_exact(I)) {
+        projection::project_batch_bf16(self.projection, projection(Int4ProjectionKind::Gate), &layer.gate,
+            self.activations, LinearRows::All, rails.gate, self.unpack, self.kernel, self.ledger, self.control)?;
+        projection::project_batch_bf16(self.projection, projection(Int4ProjectionKind::Up), &layer.up,
+            self.activations, LinearRows::All, rails.up, self.unpack, self.kernel, self.ledger, self.control)?;
+        for ((input, gate), up) in self.activations.iter_mut().zip(rails.gate.chunks_exact_mut(I)).zip(rails.up.chunks_exact(I)) {
             poll(self.control)?;
             swiglu_f32_cast_back_in_place(gate, up).map_err(|_| StrictInt4Error::Primitive)?;
             input.encode_bf16(gate)?;
         }
-        drop(gate); drop(up);
-        let update = self.project(projection(Int4ProjectionKind::Down), &layer.down)?;
-        for (row, update) in hidden.iter_mut().zip(update.chunks_exact(H)) {
+        projection::project_batch_bf16(self.projection, projection(Int4ProjectionKind::Down), &layer.down,
+            self.activations, LinearRows::All, rails.update, self.unpack, self.kernel, self.ledger, self.control)?;
+        for (row, update) in hidden.iter_mut().zip(rails.update.chunks_exact(H)) {
             poll(self.control)?;
             residual_add_f32_cast_back_in_place(row, update).map_err(|_| StrictInt4Error::Primitive)?;
             finite(row)?;
@@ -157,24 +209,16 @@ impl<C: DecodeStepControl> GroupLayerExecutor<Int4Layer> for PrefillExecutor<'_,
         self.completed += 1; Ok(())
     }
     fn final_norm_group(&mut self, hidden: &mut Self::HiddenGroup) -> Result<(), Self::Error> {
-        if self.norms >= 2 || self.completed != (self.norms + 1) * PHYSICAL_LAYER_COUNT || hidden.len() != self.rows {
+        if self.norms >= 2 || self.completed != (self.norms + 1) * PHYSICAL_LAYER_COUNT {
             return Err(StrictInt4Error::Boundary);
         }
+        let hidden = hidden.get_mut(..self.rows).ok_or(StrictInt4Error::Boundary)?;
         for row in hidden {
             poll(self.control)?;
             norm_into(row, self.final_norm, &mut self.workspace.normalized)?;
             row.copy_from_slice(&self.workspace.normalized);
         }
         self.norms += 1; Ok(())
-    }
-}
-impl<C: DecodeStepControl> PrefillExecutor<'_, '_, C> {
-    fn project(&mut self, op: Int4ProjectionOp, matrix: &GroupedInt4Matrix) -> Result<Vec<Bf16>, StrictInt4Error> {
-        let length = matrix.rows().checked_mul(self.activations.len()).ok_or(StrictInt4Error::Memory)?;
-        let mut output = filled(length, Bf16::from_bits(0))?;
-        projection::project_batch_bf16(self.projection, op, matrix, self.activations, LinearRows::All,
-            &mut output, self.unpack, self.kernel, self.ledger, self.control)?;
-        Ok(output)
     }
 }
 fn encode_norms<C: DecodeStepControl>(hidden: &[Vec<Bf16>], scale: &[Bf16],

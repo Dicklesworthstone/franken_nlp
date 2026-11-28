@@ -39,17 +39,27 @@ fn attention_case(start: usize, slot: usize) {
         let key = vec![0; K]; let value = vec![Bf16::from_f32((pos + 1) as f32).to_bits(); K];
         grouped.append(slot, pos, &key, &value).unwrap(); serial.append(slot, pos, &key, &value).unwrap();
     }
-    let mut query: Vec<_> = (0..rows * Q).map(|i| Bf16::from_f32(((i * 3) % 11) as f32 * 0.03125)).collect();
-    let mut key: Vec<_> = (0..rows * K).map(|i| Bf16::from_f32(((i * 7) % 13) as f32 * 0.0625)).collect();
+    let query: Vec<_> = (0..rows * Q).map(|i| Bf16::from_f32(((i * 3) % 11) as f32 * 0.03125)).collect();
+    let key: Vec<_> = (0..rows * K).map(|i| Bf16::from_f32(((i * 7) % 13) as f32 * 0.0625)).collect();
     let values: Vec<_> = [1.0, 3.0, 9.0].into_iter().flat_map(|x| vec![Bf16::from_f32(x); K]).collect();
     let original_query = query.clone(); let original_key = key.clone();
+    let mut projected = PrefillProjectionWorkspace::try_new(rows + 2).unwrap();
+    projected.query.fill(Bf16::from_bits(0x7fc1));
+    projected.key.fill(Bf16::from_bits(0x7fc1));
+    projected.value.fill(Bf16::from_bits(0x7fc1));
+    let rails = projected.active(rows).unwrap();
+    rails.query.copy_from_slice(&query); rails.key.copy_from_slice(&key);
+    rails.value.copy_from_slice(&values);
     let mut scratch = vec![f32::from_bits(0x7fc0_1234); capacity + 7];
     let pointer = scratch.as_ptr();
-    attend_rows(&mut query, &mut key, &values, rows, start, slot, &rope, &mut grouped,
+    attend_rows(rails.query, rails.key, rails.value, rows, start, slot, &rope, &mut grouped,
         &mut scratch, &mut Control::default()).unwrap();
     assert_eq!(scratch.as_ptr(), pointer);
     assert!(scratch[capacity..].iter().all(|value| value.to_bits() == 0x7fc0_1234));
-    let output = query;
+    let output = &projected.query[..rows * Q];
+    assert!(projected.query[rows * Q..].iter().all(|v| v.to_bits() == 0x7fc1));
+    assert!(projected.key[rows * K..].iter().all(|v| v.to_bits() == 0x7fc1));
+    assert!(projected.value[rows * K..].iter().all(|v| v.to_bits() == 0x7fc1));
     let mut reference = Vec::new();
     for i in 0..rows {
         let mut q = original_query[i * Q..(i + 1) * Q].to_vec();
@@ -62,6 +72,7 @@ fn attention_case(start: usize, slot: usize) {
         reference.extend(eager_gqa_attention_from_cache(&q, &serial, slot).unwrap());
     }
     assert_eq!(output.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), reference.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    assert_eq!(grouped, serial);
     assert_eq!(grouped.len_for_slot(slot).unwrap(), capacity);
     if start == 0 { assert!(output[..Q].iter().all(|v| v.to_f32() == 1.0)); }
 }
@@ -176,10 +187,11 @@ fn both_prompt_loop_norms_keep_each_hidden_row_in_its_own_allocation() {
     let mut cache = KvCache::try_with_capacity(1).unwrap();
     let mut activations: Vec<_> = (0..3).map(|_| ActivationBuffer::try_new(I).unwrap()).collect();
     let mut workspace = DecoderWorkspace::try_new(1).unwrap();
+    let mut projected = PrefillProjectionWorkspace::try_new(3).unwrap();
     let mut ledger = ProjectionLedger::new(ProjectionWork::default());
     let mut control = Control::default(); let mut projection = None; let mut unpack = [0; 32];
     let mut executor = PrefillExecutor { final_norm: &scale, rope: &rope, cache: &mut cache,
-        activations: &mut activations, workspace: &mut workspace, ledger: &mut ledger,
+        activations: &mut activations, workspace: &mut workspace, projected: &mut projected, ledger: &mut ledger,
         control: &mut control, projection: &mut projection, unpack: &mut unpack,
         kernel: PackedInt4Kernel::scalar(), start: 0, rows: 3,
         completed: PHYSICAL_LAYER_COUNT, norms: 0 };
@@ -193,6 +205,144 @@ fn both_prompt_loop_norms_keep_each_hidden_row_in_its_own_allocation() {
     }
     assert_eq!(executor.final_norm_group(&mut hidden), Err(StrictInt4Error::Boundary));
     assert_eq!(executor.control.polls, 6);
+}
+
+fn projection_pointers(workspace: &PrefillProjectionWorkspace) -> [(*const Bf16, usize); 6] {
+    [&workspace.query, &workspace.key, &workspace.value, &workspace.update,
+        &workspace.gate, &workspace.up].map(|rail| (rail.as_ptr(), rail.capacity()))
+}
+
+#[test]
+fn projection_and_hidden_payloads_fit_the_unchanged_prefill_admission() {
+    for rows in [1, 3, MAX_INT4_BATCH_ROWS] {
+        let workspace = PrefillProjectionWorkspace::try_new(rows).unwrap();
+        let hidden = hidden_workspace(rows).unwrap();
+        let projection_elements = [&workspace.query, &workspace.key, &workspace.value,
+            &workspace.update, &workspace.gate, &workspace.up].iter().map(|rail| rail.len()).sum::<usize>();
+        assert_eq!(projection_elements, rows * (Q + 2 * K + H + 2 * I));
+        assert!(hidden.iter().all(|row| row.len() == H));
+        let payload = (projection_elements + rows * H) * size_of::<Bf16>() + rows * I
+            + rows * (size_of::<Vec<Bf16>>() + size_of::<ActivationBuffer>())
+            + size_of::<PrefillProjectionWorkspace>() + 2 * size_of::<Vec<Bf16>>();
+        assert!(payload as u64 <= Int4PrefillLimits::required_extra_scratch_bytes(rows).unwrap());
+    }
+    for rows in [0, MAX_INT4_BATCH_ROWS + 1, usize::MAX] {
+        assert!(PrefillProjectionWorkspace::try_new(rows).is_err());
+        assert!(hidden_workspace(rows).is_err());
+    }
+}
+
+#[test]
+fn retained_projection_rails_isolate_short_morsel_tails_without_reallocating() {
+    let mut workspace = PrefillProjectionWorkspace::try_new(5).unwrap();
+    let pointers = projection_pointers(&workspace);
+    let sentinel = Bf16::from_bits(0x7fc1);
+    for rows in [5, 1, 4, 2, 5] {
+        for rail in [&mut workspace.query, &mut workspace.key, &mut workspace.value,
+            &mut workspace.update, &mut workspace.gate, &mut workspace.up] { rail.fill(sentinel); }
+        {
+            let active = workspace.active(rows).unwrap();
+            for (index, rail) in [active.query, active.key, active.value,
+                active.update, active.gate, active.up].into_iter().enumerate() {
+                rail.fill(Bf16::from_f32((index + 1) as f32));
+            }
+        }
+        for (index, (rail, width)) in [&workspace.query, &workspace.key, &workspace.value,
+            &workspace.update, &workspace.gate, &workspace.up].into_iter().zip([Q, K, K, H, I, I]).enumerate() {
+            assert!(rail[..rows * width].iter().all(|&value| value == Bf16::from_f32((index + 1) as f32)));
+            assert!(rail[rows * width..].iter().all(|&value| value == sentinel));
+        }
+        assert_eq!(projection_pointers(&workspace), pointers);
+    }
+    assert!(workspace.active(0).is_err());
+    assert!(workspace.active(6).is_err());
+    assert_eq!(projection_pointers(&workspace), pointers);
+}
+
+#[test]
+fn reused_grouped_projection_matches_scalar_rows_and_keeps_group_work_after_cancel() {
+    use crate::native_engine::portable_int8::int4::convert::{Int4ConversionBudget, Int4ConversionRequirement};
+    let columns = 33;
+    let source: Vec<_> = (0..K * columns).map(|i|
+        Bf16::from_f32(((i * 53 + 128) % 256) as f32 * 0.03125 - 4.0)).collect();
+    let mut workspace = PrefillProjectionWorkspace::try_new(5).unwrap();
+    let pointers = projection_pointers(&workspace);
+    let inputs: Vec<_> = (0..5).map(|row| {
+        let mut input = ActivationBuffer::try_new(I).unwrap();
+        let values: Vec<_> = (0..columns).map(|column| ((row * 19 + column * 13) % 255) as f32 - 127.0).collect();
+        input.encode_f32(&values).unwrap(); input
+    }).collect();
+    for group_width in [1, 3, 32] {
+        let need = Int4ConversionRequirement::for_shape(K, columns, group_width).unwrap();
+        let matrix = GroupedInt4Matrix::from_bf16(K, columns, group_width, &source,
+            Int4ConversionBudget { max_payload_bytes: need.peak_payload_bytes().unwrap(),
+                max_source_values: need.source_values, max_groups: need.groups }, &mut Control::default()).unwrap();
+        let one = matrix.as_linear().planned_work(LinearRows::All).unwrap();
+        let mut unpack = vec![0; group_width];
+        for rows in [5, 1, 3, 5] {
+            let sentinel = Bf16::from_bits(0x7fc1); workspace.key.fill(sentinel);
+            let work = ProjectionWork { dot_products: one.dot_products * rows as u64,
+                multiply_accumulates: one.multiply_accumulates * rows as u64 };
+            let mut expected = vec![Bf16::default(); rows * K];
+            let mut scalar = ProjectionLedger::new(work);
+            for (input, output) in inputs[..rows].iter().zip(expected.chunks_exact_mut(K)) {
+                matrix.as_linear().project_bf16_into(input, LinearRows::All, output,
+                    &mut unpack, &mut scalar, &mut Control::default()).unwrap();
+            }
+            let mut actual = ProjectionLedger::new(work);
+            projection::project_batch_bf16(&mut None,
+                Int4ProjectionOp::Layer { layer: 21, kind: Int4ProjectionKind::Key }, &matrix,
+                &inputs[..rows], LinearRows::All, workspace.active(rows).unwrap().key,
+                &mut unpack, PackedInt4Kernel::scalar(), &mut actual, &mut Control::default()).unwrap();
+            assert_eq!(&workspace.key[..rows * K], expected.as_slice());
+            assert!(workspace.key[rows * K..].iter().all(|&value| value == sentinel));
+            assert_eq!(actual.reserved(), scalar.reserved()); assert_eq!(actual.reserved(), work);
+            assert_eq!(projection_pointers(&workspace), pointers);
+        }
+        let work = ProjectionWork { dot_products: one.dot_products * 3,
+            multiply_accumulates: one.multiply_accumulates * 3 };
+        let mut ledger = ProjectionLedger::new(work);
+        assert_eq!(projection::project_batch_bf16(&mut None,
+            Int4ProjectionOp::Layer { layer: 0, kind: Int4ProjectionKind::Key }, &matrix,
+            &inputs[..3], LinearRows::All, workspace.active(3).unwrap().key,
+            &mut unpack, PackedInt4Kernel::scalar(), &mut ledger,
+            &mut Control { polls: 0, cancel: Some(2) }),
+            Err(StrictInt4Error::Cancelled(DecodeCancellationKind::User)));
+        assert_eq!(ledger.reserved(), work);
+        assert_eq!(projection_pointers(&workspace), pointers);
+    }
+}
+
+#[test]
+fn final_norm_touches_only_active_hidden_rows_and_preserves_reusable_allocations() {
+    let scale = vec![Bf16::from_f32(1.125); H];
+    let mut hidden = hidden_workspace(5).unwrap();
+    for (row, values) in hidden.iter_mut().enumerate() {
+        for (index, value) in values.iter_mut().enumerate() {
+            *value = Bf16::from_f32(((index + row * 7) % 31) as f32 * 0.125 - 1.0);
+        }
+    }
+    let pointers: Vec<_> = hidden.iter().map(|row| row.as_ptr()).collect();
+    let mut expected = hidden.clone(); let rope = RopeTablesF32::nanbeige(1).unwrap();
+    let mut cache = KvCache::try_with_capacity(1).unwrap();
+    let mut activations = vec![ActivationBuffer::try_new(I).unwrap()];
+    let mut workspace = DecoderWorkspace::try_new(1).unwrap();
+    let mut projected = PrefillProjectionWorkspace::try_new(5).unwrap();
+    let mut ledger = ProjectionLedger::new(ProjectionWork::default());
+    let mut control = Control::default(); let mut projection = None; let mut unpack = [0; 32];
+    let mut executor = PrefillExecutor { final_norm: &scale, rope: &rope, cache: &mut cache,
+        activations: &mut activations, workspace: &mut workspace, projected: &mut projected,
+        ledger: &mut ledger, control: &mut control, projection: &mut projection,
+        unpack: &mut unpack, kernel: PackedInt4Kernel::scalar(),
+        start: 0, rows: 1, completed: PHYSICAL_LAYER_COUNT, norms: 0 };
+    for pass in 1..=2 {
+        expected[0] = norm(&expected[0], &scale).unwrap();
+        executor.completed = pass * PHYSICAL_LAYER_COUNT;
+        executor.final_norm_group(&mut hidden).unwrap();
+        assert_eq!(hidden, expected);
+        assert_eq!(hidden.iter().map(|row| row.as_ptr()).collect::<Vec<_>>(), pointers);
+    }
+    assert_eq!(executor.control.polls, 2);
 }
 
 #[test]
