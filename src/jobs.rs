@@ -15,6 +15,7 @@ mod retained;
 mod memory;
 pub mod population;
 pub mod question_document;
+pub mod summary_document;
 pub use commitment::{Commitment, JobId, JobSecret};
 pub use manifest::{FrozenManifest, JobContract, JobInput, JobLimits, JobWork};
 pub use retained::{InputRetentionLimits, RetainedInputReport};

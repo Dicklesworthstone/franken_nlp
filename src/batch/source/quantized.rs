@@ -4,6 +4,8 @@
 
 /// Complete original documents with one exact private question per record.
 pub mod question;
+/// Complete original documents with exact or evidence-based cited summaries.
+pub mod summary;
 
 use super::*;
 use crate::{
