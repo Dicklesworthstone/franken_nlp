@@ -8,6 +8,8 @@ pub mod question;
 pub mod summary;
 /// Complete original NER/keyphrase documents and exact optional reducers.
 pub mod document;
+/// Resident cited summaries and passage answers with complete-source review.
+pub mod semantic;
 
 use super::*;
 use crate::{

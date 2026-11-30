@@ -117,9 +117,32 @@ impl AnswerContext {
     pub fn encode_with_control<F: FnMut() -> Option<DecodeCancellationKind>>(
         encoder: &SourceDocumentEncoder, question: &str, passages: &[AnswerPassage],
         limits: AnswerInputLimits, checkpoint: &mut F) -> Result<Self, AnswerError> {
+        Self::encode_inner(encoder, question, passages, limits, None, checkpoint)
+    }
+
+    /// Population admission narrows one complete request's remaining work,
+    /// while the successful source keeps the originally declared policy.
+    /// Question, passage manifest and source share the same actual counter.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_with_encoding_budget<F: FnMut() -> Option<DecodeCancellationKind>>(
+        encoder: &SourceDocumentEncoder, question: &str, passages: &[AnswerPassage],
+        limits: AnswerInputLimits, effective: &UntrustedEncoding,
+        work: &mut crate::tokenizer::untrusted::SafeBpeWork, checkpoint: &mut F)
+        -> Result<Self, AnswerError> {
+        if encoder.cumulative_encoding_limits().is_some() {
+            return Err(AnswerError::InvalidInput);
+        }
+        Self::encode_inner(encoder, question, passages, limits, Some((effective, work)), checkpoint)
+    }
+
+    fn encode_inner<F: FnMut() -> Option<DecodeCancellationKind>>(
+        encoder: &SourceDocumentEncoder, question: &str, passages: &[AnswerPassage],
+        limits: AnswerInputLimits,
+        encoding: Option<(&UntrustedEncoding, &mut crate::tokenizer::untrusted::SafeBpeWork)>,
+        checkpoint: &mut F) -> Result<Self, AnswerError> {
         answer_encoding_checkpoint(checkpoint)?;
         limits.validate()?;
-        let byte_limit = match encoder.document_encoding() {
+        let byte_limit = match encoding.as_ref().map(|(policy, _)| *policy).unwrap_or_else(|| encoder.document_encoding()) {
             UntrustedEncoding::ByteFallback => limits.max_input_bytes.min(limits.max_input_tokens),
             UntrustedEncoding::SafeBpeV1(policy) => limits.max_input_bytes.min(policy.max_input_bytes),
         };
@@ -164,8 +187,12 @@ impl AnswerContext {
         let total = source.len().checked_add(question.len()).and_then(|n| n.checked_add(manifest.len()))
             .ok_or(AnswerError::InputBudgetExceeded)?;
         if total > byte_limit { return Err(AnswerError::InputBudgetExceeded); }
-        let document = encoder.encode_with_context_and_control(&source, &[question, &manifest],
-            limits.max_input_bytes, limits.max_input_tokens, checkpoint)?;
+        let document = match encoding {
+            None => encoder.encode_with_context_and_control(&source, &[question, &manifest],
+                limits.max_input_bytes, limits.max_input_tokens, checkpoint),
+            Some((policy, work)) => encoder.encode_with_context_budget(&source, &[question, &manifest],
+                limits.max_input_bytes, limits.max_input_tokens, policy, work, checkpoint),
+        }?;
         Ok(Self { document, passages: layout })
     }
     /// Construct TaskIR Document segments from context_token_ids(), then

@@ -15,6 +15,7 @@ use crate::{
         mapreduce::count_scalars_with_checkpoints,
         summarize::{CitationGuarantee, SummarySemanticSupport}},
     validation::grounded_fields::VerifiedSourceSpan,
+    tokenizer::untrusted::SafeBpeWorkLimits,
 };
 
 // These declarative scope/layout/diagnostic types have no numerical backend.
@@ -233,20 +234,38 @@ impl PreparedInt8SourceSemantic {
     pub fn execute_with_control<C: DecodeStepControl>(self, engine: &mut StrictInt8Engine<'_>,
         vocabulary: &ExtractionVocabulary, masks: MaskWorkLimits, mask_visits: u64, control: &mut C)
         -> Result<Int8SourceSemanticRun, Int8SourceSemanticError> {
-        let result = self.execute_with_prefill(engine, vocabulary, masks, mask_visits, None, control);
+        let result = self.execute_with_prefill(engine, vocabulary, masks, mask_visits, None, None, control);
         terminal_result(result, control)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn execute_layer_major_with_control<C: DecodeStepControl>(self, engine: &mut StrictInt8Engine<'_>,
         vocabulary: &ExtractionVocabulary, masks: MaskWorkLimits, mask_visits: u64,
         prefill: Int8PrefillLimits, control: &mut C) -> Result<Int8SourceSemanticRun, Int8SourceSemanticError> {
-        let result = self.execute_with_prefill(engine, vocabulary, masks, mask_visits, Some(prefill), control);
+        let result = self.execute_with_prefill(engine, vocabulary, masks, mask_visits, Some(prefill), None, control);
+        terminal_result(result, control)
+    }
+    /// A population owns one actual tokenizer ledger across original source
+    /// preparation, every second-reader plan, failed records and flushes.
+    /// Source preparation already paid its initial work; add only review work.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_with_invocation_encoding_work<C: DecodeStepControl>(self,
+        engine: &mut StrictInt8Engine<'_>, vocabulary: &ExtractionVocabulary,
+        masks: MaskWorkLimits, mask_visits: u64, prefill: Option<Int8PrefillLimits>,
+        used: &mut SafeBpeWork, total: Option<SafeBpeWorkLimits>, control: &mut C)
+        -> Result<Int8SourceSemanticRun, Int8SourceSemanticError> {
+        let result = (|| {
+            poll(control)?;
+            let invocation = InvocationEncoding::new(self.input_encoding(),
+                self.input_encoding_work().unwrap_or_default(), used, total)?;
+            self.execute_with_prefill(engine, vocabulary, masks, mask_visits, prefill, invocation, control)
+        })();
         terminal_result(result, control)
     }
     #[allow(clippy::too_many_arguments)]
     fn execute_with_prefill<C: DecodeStepControl>(self, engine: &mut StrictInt8Engine<'_>,
         vocabulary: &ExtractionVocabulary, masks: MaskWorkLimits, mask_visits: u64,
-        prefill: Option<Int8PrefillLimits>, control: &mut C) -> Result<Int8SourceSemanticRun, Int8SourceSemanticError> {
+        prefill: Option<Int8PrefillLimits>, invocation: Option<InvocationEncoding<'_>>,
+        control: &mut C) -> Result<Int8SourceSemanticRun, Int8SourceSemanticError> {
         poll(control)?;
         if let Some(limits) = prefill { limits.validate().map_err(Int8JudgeError::from)?; }
         if masks.max_trie_node_visits == 0 || masks.checkpoint_interval_nodes == 0 || mask_visits == 0 {
@@ -263,7 +282,10 @@ impl PreparedInt8SourceSemantic {
                 vocabulary, budget, prefill, control),
         }?;
         self.check_capacity(engine)?;
-        let review = self.prepare_review(source_task, control)?;
+        let review = match invocation {
+            None => self.prepare_review(source_task, control),
+            Some(invocation) => self.prepare_review_inner(source_task, Some(invocation), control),
+        }?;
         // Every dynamic claim and evidence head must be admitted before the
         // first second-reader forward. Never return a partially reviewed value.
         for plan in &review.judges {
@@ -305,6 +327,11 @@ impl PreparedInt8SourceSemantic {
     }
     fn prepare_review<C: DecodeStepControl>(&self, source_task: Int8SourceTaskRun, control: &mut C)
         -> Result<Review, Int8SourceSemanticError> {
+        self.prepare_review_inner(source_task, None, control)
+    }
+    fn prepare_review_inner<C: DecodeStepControl>(&self, source_task: Int8SourceTaskRun,
+        mut invocation: Option<InvocationEncoding<'_>>, control: &mut C)
+        -> Result<Review, Int8SourceSemanticError> {
         let statements = prepare_statements(&self.source_task, &self.evidence, &source_task, self.options.limits, control)?;
         let count = statements.iter().filter(|s| s.claim.is_some()).count();
         let mut judges = vector(count)?;
@@ -323,7 +350,20 @@ impl PreparedInt8SourceSemantic {
                 ..self.judge_limits };
             let request = JudgeRequest::Faithfulness { source: copy(&self.evidence.source)?, claim: copy(claim)?,
                 policy: self.options.judge_policy, budget: self.options.judge_budget };
-            let plan = self.judge.plan_int8_with_encoding_work(&request, &context, limits, control, &mut encoding_work)?;
+            let plan = match invocation.as_mut() {
+                None => self.judge.plan_int8_with_encoding_work(&request, &context, limits,
+                    control, &mut encoding_work),
+                Some(invocation) => {
+                    let effective = invocation.remaining_policy(self.input_encoding(), encoding_work)?;
+                    let mut delta = SafeBpeWork::default();
+                    let result = self.judge.plan_int8_with_encoding_budget(&request, &context,
+                        limits, control, &effective, &mut delta);
+                    // Refused or cancelled claim preparation still consumes
+                    // every completed encoding unit before its error escapes.
+                    invocation.debit(&mut encoding_work, delta)?;
+                    result
+                }
+            }?;
             same_model(self.execution_identity(), plan.execution_identity())?;
             logits_left = logits_left.checked_sub(plan.planned_work().projected_logits).ok_or(Int8SourceSemanticError::WorkBudget)?;
             work = plus(work, plan.planned_work())?;
@@ -406,6 +446,53 @@ struct Statement { target: SourceSemanticTarget, claim: Option<String>, not_chec
 struct Review {
     source_task: Int8SourceTaskRun, statements: Vec<Statement>, judges: Vec<PreparedInt8Judge>,
     work: Int8Work, encoding_work: SafeBpeWork,
+}
+
+/// Borrow only while one sealed document executes. A processor remains the
+/// sole owner of this invocation counter between records and numbered epochs.
+struct InvocationEncoding<'a> {
+    used: &'a mut SafeBpeWork,
+    limits: SafeBpeWorkLimits,
+}
+impl<'a> InvocationEncoding<'a> {
+    fn new(policy: &UntrustedEncoding, initial: SafeBpeWork, used: &'a mut SafeBpeWork,
+        limits: Option<SafeBpeWorkLimits>) -> Result<Option<Self>, Int8SourceSemanticError> {
+        Int8SemanticEncoding::from_work(policy, initial).map_err(|_| Int8SourceSemanticError::Accounting)?;
+        match (policy, limits) {
+            (UntrustedEncoding::ByteFallback, None) if *used == SafeBpeWork::default() => Ok(None),
+            (UntrustedEncoding::SafeBpeV1(_), Some(limits)) => {
+                limits.validate().map_err(|_| Int8SourceSemanticError::Contract)?;
+                if used.checked_sub(initial).is_none() { return Err(Int8SourceSemanticError::Accounting); }
+                if !encoding_fits(*used, limits) { return Err(Int8SourceSemanticError::WorkBudget); }
+                Ok(Some(Self { used, limits }))
+            }
+            _ => Err(Int8SourceSemanticError::Contract),
+        }
+    }
+    fn remaining_policy(&self, policy: &UntrustedEncoding, document: SafeBpeWork)
+        -> Result<UntrustedEncoding, Int8SourceSemanticError> {
+        let UntrustedEncoding::SafeBpeV1(call) = policy else { return Err(Int8SourceSemanticError::Contract); };
+        let document_limits = SafeBpeWorkLimits {
+            max_input_bytes: call.max_input_bytes as u64, max_output_tokens: call.max_output_tokens as u64,
+            max_pair_checks: call.max_pair_checks, max_pair_bytes: call.max_pair_bytes,
+        };
+        let left = document_limits.remaining_call(document, *call).map_err(|_| Int8SourceSemanticError::WorkBudget)?;
+        self.limits.remaining_call(*self.used, left).map(UntrustedEncoding::SafeBpeV1)
+            .map_err(|_| Int8SourceSemanticError::WorkBudget)
+    }
+    fn debit(&mut self, document: &mut SafeBpeWork, delta: SafeBpeWork)
+        -> Result<(), Int8SourceSemanticError> {
+        let next_document = document.checked_add(delta).ok_or(Int8SourceSemanticError::Accounting)?;
+        let next_invocation = self.used.checked_add(delta).ok_or(Int8SourceSemanticError::Accounting)?;
+        if !encoding_fits(next_invocation, self.limits) { return Err(Int8SourceSemanticError::Accounting); }
+        *document = next_document;
+        *self.used = next_invocation;
+        Ok(())
+    }
+}
+fn encoding_fits(work: SafeBpeWork, limits: SafeBpeWorkLimits) -> bool {
+    work.input_bytes() as u64 <= limits.max_input_bytes && work.output_tokens() as u64 <= limits.max_output_tokens
+        && work.pair_checks() <= limits.max_pair_checks && work.pair_bytes() <= limits.max_pair_bytes
 }
 
 impl Int8SourceSemanticRun {

@@ -4,6 +4,7 @@
 use super::*;
 mod scored;
 pub mod semantic;
+pub mod source_semantic;
 mod sentiment;
 pub use sentiment::SentimentCorpusConfig;
 mod sampled_sentiment;

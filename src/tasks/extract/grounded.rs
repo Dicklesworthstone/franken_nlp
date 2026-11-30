@@ -265,11 +265,22 @@ impl SourceDocumentEncoder {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_with_context_budget<F: FnMut() -> Option<DecodeCancellationKind>>(&self,
+    pub(crate) fn encode_with_context_budget<F: FnMut() -> Option<DecodeCancellationKind>>(&self,
         text: &str, contexts: &[&str], max_bytes: usize, max_tokens: usize,
         policy: &UntrustedEncoding, work: &mut SafeBpeWork, checkpoint: &mut F)
         -> Result<SourceDocument, ExtractError> {
         encoding_checkpoint(checkpoint)?;
+        self.encoding.validate().and_then(|()| policy.validate())
+            .map_err(|_| ExtractError::Contract("invalid source context encoding policy"))?;
+        match (&self.encoding, policy) {
+            (UntrustedEncoding::ByteFallback, UntrustedEncoding::ByteFallback) => {},
+            (UntrustedEncoding::SafeBpeV1(declared), UntrustedEncoding::SafeBpeV1(allowed))
+                if allowed.max_input_bytes <= declared.max_input_bytes
+                    && allowed.max_output_tokens <= declared.max_output_tokens
+                    && allowed.max_pair_checks <= declared.max_pair_checks
+                    && allowed.max_pair_bytes <= declared.max_pair_bytes => {},
+            _ => return Err(ExtractError::Contract("source context encoding allowance widened")),
+        }
         if contexts.len() > 16 { return Err(ExtractError::Contract("too many source context segments")); }
         let total = contexts.iter().try_fold(text.len(), |sum, part| sum.checked_add(part.len()))
             .ok_or(ExtractError::AllocationRefused)?;

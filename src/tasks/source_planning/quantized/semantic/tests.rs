@@ -447,3 +447,89 @@ fn terminal_checkpoint_keeps_first_cancellation_from_non_latching_controls() {
         assert_eq!(error.cancellation(), Some(DecodeCancellationKind::Shutdown));
     }
 }
+
+fn invocation_limits() -> SafeBpeWorkLimits {
+    SafeBpeWorkLimits { max_input_bytes: 1 << 24, max_output_tokens: 1 << 24,
+        max_pair_checks: 1 << 32, max_pair_bytes: 1 << 36 }
+}
+
+#[test]
+fn resident_review_adds_only_actual_new_work_to_original_source_and_prior_records() {
+    let request = summary("Alice stayed. Bob left.");
+    let prepared = compact_prepared(&request, &compact_policy());
+    let initial = prepared.input_encoding_work().unwrap();
+    let source = summary_run(&prepared, &request, &["Alice stayed."]);
+    let baseline = prepared.prepare_review(source.clone(), &mut Continue).unwrap();
+    // The invocation has paid for a previous source and this source already.
+    let mut used = initial.checked_add(initial).unwrap();
+    let invocation = InvocationEncoding::new(prepared.input_encoding(), initial,
+        &mut used, Some(invocation_limits())).unwrap();
+    let review = prepared.prepare_review_inner(source, invocation, &mut Continue).unwrap();
+    assert_eq!(review.encoding_work, baseline.encoding_work);
+    assert_eq!(review.work, baseline.work);
+    assert_eq!(used, initial.checked_add(baseline.encoding_work).unwrap());
+    assert!(used.input_bytes() > initial.input_bytes() * 2);
+    for judge in &review.judges { assert_eq!(judge.input_encoding(), prepared.input_encoding()); }
+}
+
+#[test]
+fn resident_review_keeps_tokenizer_work_when_native_reservation_refuses_claim() {
+    let request = summary("Alice stayed. Bob left.");
+    let mut prepared = compact_prepared(&request, &compact_policy());
+    // A claim can be encoded successfully and then exceed native review work.
+    prepared.options.max_model_work = prepared.source_reserved_work();
+    let source = summary_run(&prepared, &request, &["Alice stayed."]);
+    let initial = prepared.input_encoding_work().unwrap();
+    let mut used = initial;
+    let invocation = InvocationEncoding::new(prepared.input_encoding(), initial,
+        &mut used, Some(invocation_limits())).unwrap();
+    assert!(matches!(prepared.prepare_review_inner(source, invocation, &mut Continue),
+        Err(Int8SourceSemanticError::WorkBudget)));
+    assert!(used.input_bytes() > initial.input_bytes());
+    assert!(used.output_tokens() > initial.output_tokens());
+    assert!(used.checked_sub(initial).is_some());
+}
+
+#[test]
+fn every_invocation_tokenizer_axis_refuses_review_without_refunding_source() {
+    let request = summary("Alice stayed in 上海. Bob left.");
+    let prepared = compact_prepared(&request, &compact_policy());
+    let source = summary_run(&prepared, &request, &["Alice stayed in 上海."]);
+    let initial = prepared.input_encoding_work().unwrap();
+    let full = prepared.prepare_review(source.clone(), &mut Continue).unwrap().encoding_work;
+    let exact = SafeBpeWorkLimits { max_input_bytes: full.input_bytes() as u64,
+        max_output_tokens: full.output_tokens() as u64,
+        max_pair_checks: full.pair_checks(), max_pair_bytes: full.pair_bytes() };
+    for axis in 0..4 {
+        let mut limits = exact;
+        match axis { 0 => limits.max_input_bytes -= 1, 1 => limits.max_output_tokens -= 1,
+            2 => limits.max_pair_checks -= 1, _ => limits.max_pair_bytes -= 1 }
+        let mut used = initial;
+        let invocation = InvocationEncoding::new(prepared.input_encoding(), initial,
+            &mut used, Some(limits)).unwrap();
+        assert!(prepared.prepare_review_inner(source.clone(), invocation, &mut Continue).is_err(), "axis {axis}");
+        assert!(used.checked_sub(initial).is_some(), "axis {axis}");
+        assert!(encoding_fits(used, limits), "axis {axis}");
+    }
+}
+
+#[test]
+fn cancellation_after_review_encoding_keeps_all_completed_invocation_work() {
+    let request = summary("Alice stayed in 上海. Bob left.");
+    let prepared = compact_prepared(&request, &compact_policy());
+    let source = summary_run(&prepared, &request, &["Alice stayed in 上海."]);
+    let initial = prepared.input_encoding_work().unwrap();
+    let mut baseline = initial;
+    let invocation = InvocationEncoding::new(prepared.input_encoding(), initial,
+        &mut baseline, Some(invocation_limits())).unwrap();
+    let mut count = Count::default();
+    prepared.prepare_review_inner(source.clone(), invocation, &mut count).unwrap();
+    let mut used = initial;
+    let invocation = InvocationEncoding::new(prepared.input_encoding(), initial,
+        &mut used, Some(invocation_limits())).unwrap();
+    let error = prepared.prepare_review_inner(source, invocation,
+        &mut Stop { calls: 0, at: count.calls, cause: DecodeCancellationKind::Deadline }).err().unwrap();
+    assert_eq!(error.cancellation(), Some(DecodeCancellationKind::Deadline));
+    assert_eq!(used, baseline);
+    assert!(used.input_bytes() > initial.input_bytes());
+}

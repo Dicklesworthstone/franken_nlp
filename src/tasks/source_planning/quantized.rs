@@ -121,6 +121,24 @@ impl SourceTaskPlanner {
     pub fn plan_int8_with_control<C: DecodeStepControl>(&self, request: &SourceTaskRequest,
         context: &PlanContext<'_>, limits: SourcePlanningLimits, control: &mut C)
         -> Result<PreparedInt8SourceTask, Int8SourceError> {
+        self.plan_int8_inner(request, context, limits, None, &mut SafeBpeWork::default(), control)
+    }
+    /// The resident source adapter owns this counter. A narrower invocation
+    /// allowance governs actual work without replacing the source policy or
+    /// changing successful prompt/task identities. Failed work stays charged.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_int8_with_encoding_budget<C: DecodeStepControl>(&self,
+        request: &SourceTaskRequest, context: &PlanContext<'_>, limits: SourcePlanningLimits,
+        effective: &UntrustedEncoding, work: &mut SafeBpeWork, control: &mut C)
+        -> Result<PreparedInt8SourceTask, Int8SourceError> {
+        if self.map_document_encoding_limits().is_some() {
+            return Err(SourcePlanningError::Contract("source invocation cannot bypass an admitted map ledger").into());
+        }
+        self.plan_int8_inner(request, context, limits, Some(effective), work, control)
+    }
+    fn plan_int8_inner<C: DecodeStepControl>(&self, request: &SourceTaskRequest,
+        context: &PlanContext<'_>, limits: SourcePlanningLimits, effective: Option<&UntrustedEncoding>,
+        work: &mut SafeBpeWork, control: &mut C) -> Result<PreparedInt8SourceTask, Int8SourceError> {
         checkpoint(control)?;
         constrained_int8::check_profile(context.execution_identity())?;
         let kind = request.task(); let budget = request.budget();
@@ -130,8 +148,12 @@ impl SourceTaskPlanner {
             BuiltInTask::Summarize => SUMMARIZE_TASK_VERSION, BuiltInTask::Answer => ANSWER_TASK_VERSION,
             _ => return Err(SourcePlanningError::Contract("unsupported int8 source task").into()),
         };
-        let encode = |text: &str, control: &mut C| self.encoder.encode_with_control(text,
-            limits.max_input_bytes, budget.max_input_tokens as usize, &mut || control.prefill_checkpoint(0));
+        let encode = |text: &str, work: &mut SafeBpeWork, control: &mut C| match effective {
+            None => self.encoder.encode_with_control(text, limits.max_input_bytes,
+                budget.max_input_tokens as usize, &mut || control.prefill_checkpoint(0)),
+            Some(policy) => self.encoder.encode_with_context_budget(text, &[], limits.max_input_bytes,
+                budget.max_input_tokens as usize, policy, work, &mut || control.prefill_checkpoint(0)),
+        };
         let compile = |document: &SourceDocument, schema: &str, control: &mut C|
             -> Result<(Int8ExtractPlan, UntrustedEncoding, Option<SafeBpeWork>), Int8SourceError> {
             checkpoint(control)?;
@@ -149,23 +171,29 @@ impl SourceTaskPlanner {
         };
         let ((extraction, input_encoding, input_encoding_work), finalizer) = match request {
             SourceTaskRequest::Ner { document, options, .. } => {
-                let schema = options.schema_source()?; let source = encode(document, control)?;
+                let schema = options.schema_source()?; let source = encode(document, work, control)?;
                 (compile(&source, &schema, control)?, Finalizer::Ner(options.clone()))
             }
             SourceTaskRequest::Keyphrases { document, options, .. } => {
-                let schema = options.schema_source()?; let source = encode(document, control)?;
+                let schema = options.schema_source()?; let source = encode(document, work, control)?;
                 (compile(&source, &schema, control)?, Finalizer::Keyphrases(*options))
             }
             SourceTaskRequest::Summarize { document, options, .. } => {
-                let schema = options.schema_source()?; let source = encode(document, control)?;
+                let schema = options.schema_source()?; let source = encode(document, work, control)?;
                 (compile(&source, &schema, control)?, Finalizer::Summarize(*options))
             }
             SourceTaskRequest::Answer { question, passages, options, .. } => {
                 let schema = options.schema_source()?;
-                let answer = AnswerContext::encode_with_control(&self.encoder, question, passages, AnswerInputLimits {
+                let input = AnswerInputLimits {
                     max_passages: limits.max_passages, max_input_bytes: limits.max_input_bytes,
                     max_input_tokens: budget.max_input_tokens as usize,
-                }, &mut || control.prefill_checkpoint(0))?;
+                };
+                let answer = match effective {
+                    None => AnswerContext::encode_with_control(&self.encoder, question, passages,
+                        input, &mut || control.prefill_checkpoint(0)),
+                    Some(policy) => AnswerContext::encode_with_encoding_budget(&self.encoder,
+                        question, passages, input, policy, work, &mut || control.prefill_checkpoint(0)),
+                }?;
                 let extraction = compile(answer.document(), &schema, control)?;
                 (extraction, Finalizer::Answer(answer.into_int8_finalizer(), *options))
             }
