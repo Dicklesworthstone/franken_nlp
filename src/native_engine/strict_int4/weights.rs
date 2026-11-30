@@ -4,7 +4,7 @@
 use std::{error::Error, fmt};
 use sha2::{Digest, Sha256};
 use crate::artifact::{
-    converter::{ConverterError, PreparedConversionInput, PINNED_REVISION, validate_nanbeige42_census},
+    converter::{ConverterError, PanelPlan, PreparedConversionInput, PINNED_REVISION, validate_nanbeige42_census},
     safetensors::{RowPanel, PINNED_SHARD_BYTES},
 };
 use crate::native_engine::{
@@ -20,6 +20,9 @@ use crate::native_engine::{
     weights::Bf16Matrix,
 };
 use super::STRICT_INT4_PROFILE;
+
+// Shared heap ceiling for a raw source window and one decoded converter row.
+const SOURCE_SCRATCH_BYTES: usize = 4 * MAX_MODEL_K;
 
 pub(super) const PROJECTION_SHAPES: [(usize, usize); 7] =
     [(Q, H), (K, H), (K, H), (H, Q), (I, H), (I, H), (H, I)];
@@ -62,8 +65,8 @@ impl Int4ModelLoadRequirement {
     pub fn for_group_width(width: usize) -> Result<Self, Int4ModelError> {
         let mut result = Self {
             weight_payload_bytes: ((V * H + (2 * PHYSICAL_LAYER_COUNT + 1) * H) as u64) * 2,
-            // One raw byte row coexists with the converter's BF16 scratch row.
-            scratch_payload_bytes: 4 * MAX_MODEL_K as u64,
+            // A bounded raw window coexists with at most one BF16 converter row.
+            scratch_payload_bytes: SOURCE_SCRATCH_BYTES as u64,
             source_values: (V * H + (2 * PHYSICAL_LAYER_COUNT + 1) * H) as u64,
             groups: 0,
             // The sealed retained handles are checked before AND after loading.
@@ -143,30 +146,31 @@ impl Int4ModelWeights {
     pub fn from_prepared<C: DecodeStepControl>(source: &PreparedConversionInput, group_width: usize,
         budget: Int4ModelLoadBudget, control: &mut C) -> Result<Self, Int4ModelError> {
         Int4ModelLoadRequirement::for_group_width(group_width)?.check(budget)?;
-        let (census, _, _) = source.checked_plan_parts().map_err(|_| Int4ModelError::Contract)?;
+        let (census, _, plans) = source.checked_plan_parts().map_err(|_| Int4ModelError::Contract)?;
         validate_nanbeige42_census(census).map_err(|_| Int4ModelError::Contract)?;
         checkpoint(control)?;
         source.revalidate_retained_shards_with_checkpoint(|| control.prefill_checkpoint(0))
             .map_err(source_error)?;
         checkpoint(control)?;
-        let embeddings = Bf16Matrix::new(V, H, read_bf16(source, "model.embed_tokens.weight", V, H, false, control)?)
+        let input = SourceRows { source, plans };
+        let embeddings = Bf16Matrix::new(V, H, read_bf16(&input, "model.embed_tokens.weight", V, H, false, control)?)
             .map_err(|_| Int4ModelError::Contract)?;
-        let final_norm = read_bf16(source, "model.norm.weight", 1, H, true, control)?;
-        let head = read_linear(source, "lm_head.weight", V, H, group_width, control)?;
+        let final_norm = read_bf16(&input, "model.norm.weight", 1, H, true, control)?;
+        let head = read_linear(&input, "lm_head.weight", V, H, group_width, control)?;
         let mut layers = Vec::new();
         layers.try_reserve_exact(PHYSICAL_LAYER_COUNT).map_err(|_| Int4ModelError::Allocation)?;
         for index in 0..PHYSICAL_LAYER_COUNT {
             let prefix = format!("model.layers.{index}");
             layers.push(Int4Layer {
-                norm1: read_bf16(source, &format!("{prefix}.input_layernorm.weight"), 1, H, true, control)?,
-                norm2: read_bf16(source, &format!("{prefix}.post_attention_layernorm.weight"), 1, H, true, control)?,
-                q: read_linear(source, &format!("{prefix}.self_attn.q_proj.weight"), Q, H, group_width, control)?,
-                k: read_linear(source, &format!("{prefix}.self_attn.k_proj.weight"), K, H, group_width, control)?,
-                v: read_linear(source, &format!("{prefix}.self_attn.v_proj.weight"), K, H, group_width, control)?,
-                o: read_linear(source, &format!("{prefix}.self_attn.o_proj.weight"), H, Q, group_width, control)?,
-                gate: read_linear(source, &format!("{prefix}.mlp.gate_proj.weight"), I, H, group_width, control)?,
-                up: read_linear(source, &format!("{prefix}.mlp.up_proj.weight"), I, H, group_width, control)?,
-                down: read_linear(source, &format!("{prefix}.mlp.down_proj.weight"), H, I, group_width, control)?,
+                norm1: read_bf16(&input, &format!("{prefix}.input_layernorm.weight"), 1, H, true, control)?,
+                norm2: read_bf16(&input, &format!("{prefix}.post_attention_layernorm.weight"), 1, H, true, control)?,
+                q: read_linear(&input, &format!("{prefix}.self_attn.q_proj.weight"), Q, H, group_width, control)?,
+                k: read_linear(&input, &format!("{prefix}.self_attn.k_proj.weight"), K, H, group_width, control)?,
+                v: read_linear(&input, &format!("{prefix}.self_attn.v_proj.weight"), K, H, group_width, control)?,
+                o: read_linear(&input, &format!("{prefix}.self_attn.o_proj.weight"), H, Q, group_width, control)?,
+                gate: read_linear(&input, &format!("{prefix}.mlp.gate_proj.weight"), I, H, group_width, control)?,
+                up: read_linear(&input, &format!("{prefix}.mlp.up_proj.weight"), I, H, group_width, control)?,
+                down: read_linear(&input, &format!("{prefix}.mlp.down_proj.weight"), H, I, group_width, control)?,
             });
         }
         let mut model = Self { embeddings, final_norm, head,
@@ -257,15 +261,67 @@ fn hash_matrix<C: DecodeStepControl>(hash: &mut Sha256, matrix: &GroupedInt4Matr
     }
     Ok(())
 }
-fn read_linear<C: DecodeStepControl>(source: &PreparedConversionInput, name: &str, rows: usize,
+struct SourceRows<'a> {
+    source: &'a PreparedConversionInput,
+    plans: &'a [PanelPlan],
+}
+
+impl SourceRows<'_> {
+    fn window(&self, name: &str, rows: usize, columns: usize) -> Result<RowWindow, Int4ModelError> {
+        let plan = self.plans.iter().find(|plan| plan.tensor == name).ok_or(Int4ModelError::Contract)?;
+        RowWindow::new(rows, columns, plan.largest_source_panel_bytes)
+    }
+
+    fn panel(&self, name: &str, panel: RowPanel) -> Result<Vec<u8>, Int4ModelError> {
+        self.source.read_verified_panel(name, panel).map_err(source_error)
+    }
+}
+
+// Each retained-handle range covers whole rows and fits both the prepared
+// tensor's panel cap and the original INT4 loader scratch admission.
+struct RowWindow {
+    rows: usize,
+    row_bytes: usize,
+    per_panel: usize,
+    start: usize,
+    bytes: Vec<u8>,
+}
+
+impl RowWindow {
+    fn new(rows: usize, columns: usize, prepared_bytes: u64) -> Result<Self, Int4ModelError> {
+        if rows == 0 || columns == 0 || columns > MAX_MODEL_K { return Err(Int4ModelError::Contract); }
+        let row_bytes = columns * 2;
+        let available = prepared_bytes.min((SOURCE_SCRATCH_BYTES - row_bytes) as u64);
+        let per_panel = available as usize / row_bytes;
+        if per_panel == 0 { return Err(Int4ModelError::Budget); }
+        Ok(Self { rows, row_bytes, per_panel, start: 0, bytes: Vec::new() })
+    }
+
+    fn decode(&mut self, row: usize, output: &mut [Bf16],
+        read: impl FnOnce(RowPanel) -> Result<Vec<u8>, Int4ModelError>) -> Result<(), Int4ModelError> {
+        if row >= self.rows || output.len() != self.row_bytes / 2 { return Err(Int4ModelError::Contract); }
+        if !(self.start..self.start + self.bytes.len() / self.row_bytes).contains(&row) {
+            // Release the old window before the next range read allocates.
+            self.bytes = Vec::new();
+            let count = self.per_panel.min(self.rows - row);
+            let bytes = read(RowPanel::Rows { start_row: row as u64, row_count: count as u64 })?;
+            if bytes.len() != count * self.row_bytes { return Err(Int4ModelError::Contract); }
+            self.bytes = bytes;
+            self.start = row;
+        }
+        let offset = (row - self.start) * self.row_bytes;
+        decode_row(&self.bytes[offset..offset + self.row_bytes], output)
+    }
+}
+
+fn read_linear<C: DecodeStepControl>(source: &SourceRows<'_>, name: &str, rows: usize,
     columns: usize, width: usize, control: &mut C) -> Result<GroupedInt4Matrix, Int4ModelError> {
     let need = Int4ConversionRequirement::for_shape(rows, columns, width)?;
     let budget = Int4ConversionBudget { max_payload_bytes: need.peak_payload_bytes().ok_or(Int4ModelError::Budget)?,
         max_source_values: need.source_values, max_groups: need.groups };
+    let mut window = source.window(name, rows, columns)?;
     GroupedInt4Matrix::from_bf16_rows(rows, columns, width, budget, control, |row, output| {
-        let bytes = source.read_verified_panel(name, RowPanel::Rows { start_row: row as u64, row_count: 1 })
-            .map_err(|_| Int4ModelError::Source)?;
-        decode_row(&bytes, output)
+        window.decode(row, output, |panel| source.panel(name, panel))
     }).map_err(|error| match error {
         Int4ConversionError::Contract(error) => Int4ModelError::Quantization(error),
         Int4ConversionError::Budget => Int4ModelError::Budget,
@@ -275,19 +331,28 @@ fn read_linear<C: DecodeStepControl>(source: &PreparedConversionInput, name: &st
         Int4ConversionError::Cancelled(cause) => Int4ModelError::Cancelled(cause),
     })
 }
-fn read_bf16<C: DecodeStepControl>(source: &PreparedConversionInput, name: &str, rows: usize,
+fn read_bf16<C: DecodeStepControl>(source: &SourceRows<'_>, name: &str, rows: usize,
     columns: usize, vector: bool, control: &mut C) -> Result<Vec<Bf16>, Int4ModelError> {
     let length = rows.checked_mul(columns).ok_or(Int4ModelError::Contract)?;
     let mut values = Vec::new();
     values.try_reserve_exact(length).map_err(|_| Int4ModelError::Allocation)?;
-    values.resize(length, Bf16::from_bits(0));
-    for row in 0..rows {
+    if vector {
         checkpoint(control)?;
-        let panel = if vector { RowPanel::WholeTensor }
-            else { RowPanel::Rows { start_row: row as u64, row_count: 1 } };
-        let bytes = source.read_verified_panel(name, panel).map_err(|_| Int4ModelError::Source)?;
+        values.resize(length, Bf16::from_bits(0));
+        let result = source.panel(name, RowPanel::WholeTensor);
         checkpoint(control)?;
-        decode_row(&bytes, &mut values[row * columns..(row + 1) * columns])?;
+        decode_row(&result?, &mut values)?;
+    } else {
+        let mut window = source.window(name, rows, columns)?;
+        for row in 0..rows {
+            checkpoint(control)?;
+            // Initialize only the pending output row between cancellation checks.
+            let start = values.len();
+            values.resize(start + columns, Bf16::from_bits(0));
+            let result = window.decode(row, &mut values[start..], |panel| source.panel(name, panel));
+            checkpoint(control)?;
+            result?;
+        }
     }
     Ok(values)
 }
@@ -400,6 +465,43 @@ mod tests {
             assert!(decode_row(bytes, &mut [Bf16::from_bits(0)]).is_err());
         }
     }
+    #[test]
+    fn source_windows_obey_both_budgets_and_preserve_all_rows_including_the_tail() {
+        for columns in [1, H, Q, MAX_MODEL_K] {
+            for prepared_rows in [1, 2, 11] {
+                let rows = 17;
+                let cap = (prepared_rows * columns * 2) as u64;
+                let mut window = RowWindow::new(rows, columns, cap).unwrap();
+                let mut calls = 0;
+                let mut next = 0;
+                let mut output = vec![Bf16::from_bits(0); columns];
+                for row in 0..rows {
+                    window.decode(row, &mut output, |panel| {
+                        let RowPanel::Rows { start_row, row_count } = panel else { panic!("expected row range") };
+                        assert_eq!(start_row as usize, next);
+                        let count = row_count as usize;
+                        next += count;
+                        calls += 1;
+                        assert!(count * columns * 2 <= cap as usize);
+                        assert!((count + 1) * columns * 2 <= SOURCE_SCRATCH_BYTES);
+                        Ok((start_row as u16..next as u16).flat_map(|r|
+                            (0..columns).flat_map(move |k| (r + k as u16).to_le_bytes())).collect())
+                    }).unwrap();
+                    assert!(output.iter().enumerate().all(|(k, v)| v.to_bits() == (row + k) as u16));
+                }
+                assert_eq!(next, rows);
+                assert_eq!(calls, rows.div_ceil(window.per_panel));
+            }
+        }
+        assert!(RowWindow::new(1, H, (H * 2 - 1) as u64).is_err());
+        let mut window = RowWindow::new(2, 1, 4).unwrap();
+        let mut output = [Bf16::from_bits(0)];
+        assert!(window.decode(0, &mut output, |_| Ok(vec![1, 2])).is_err());
+        assert!(window.decode(0, &mut output, |_| Ok(vec![0, 0, 0x80, 0x7f])).is_ok());
+        assert!(matches!(window.decode(1, &mut output, |_| panic!("cached row")),
+            Err(Int4ModelError::NonFinite)));
+    }
+
     #[test]
     fn blocked_model_hash_preserves_scalar_framing_and_every_storage_bit() {
         let values = (0..=u16::MAX).map(Bf16::from_bits).collect::<Vec<_>>();
