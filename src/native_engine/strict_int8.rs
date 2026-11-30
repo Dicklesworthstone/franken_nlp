@@ -17,16 +17,15 @@ use serde::{Deserialize, Serialize};
 use super::{
     artifact_bridge::{ArtifactBridgeError, ArtifactIdentity, ArtifactLoadBudget, ArtifactLoadReceipt,
         CurrentCandidateArtifactSource, LoadedArtifactWeights},
-    attention::{AttentionError, QUERY_HEAD_COUNT, eager_gqa_attention_in_place_with_control,
-        eager_gqa_attention_in_place_with_scratch},
+    attention::{AttentionError, QUERY_HEAD_COUNT, eager_gqa_attention_in_place_with_scratch},
     decode::{DecodeCancellationKind, DecodeStepControl},
     kv::{KV_BYTES_PER_TOKEN, KV_SLOT_COUNT, PHYSICAL_LAYER_COUNT, KvCache, slot_for},
     layer::{NANBEIGE_HIDDEN_SIZE as H, NANBEIGE_INTERMEDIATE_SIZE as I,
         NANBEIGE_Q_PROJECTION_SIZE as Q, NANBEIGE_KV_PROJECTION_SIZE as K},
     lmhead::NANBEIGE_VOCAB_SIZE as V,
     looprun::{LayerBinding, LayerExecutor, LoopRunner, PositionContext},
-    nn::{RMS_NORM_EPSILON, DecoderWorkspace, residual_add_f32_cast_back, rms_norm_f32_reduce_cast_back,
-        swiglu_f32_cast_back, residual_add_f32_cast_back_in_place, rms_norm_f32_reduce_cast_back_into,
+    nn::{RMS_NORM_EPSILON, DecoderWorkspace,
+        residual_add_f32_cast_back_in_place, rms_norm_f32_reduce_cast_back_into,
         swiglu_f32_cast_back_in_place},
     portable_int8::{ActivationBuffer, LinearError, LinearRows, ProjectionLedger, ProjectionWork, QuantizedLinear},
     rope::{DEFAULT_ADMITTED_CONTEXT_CAP, NANBEIGE_HEAD_DIM, RopeTablesF32},
@@ -40,7 +39,7 @@ use weights::Int8Layer;
 use projection::{Int8ProjectionExecutor, Int8ProjectionKind, Int8ProjectionOp};
 use crate::tokenizer::embedded::{EmbeddedTokenizer, EmbeddedTokenizerError};
 #[cfg(test)]
-use super::attention::eager_gqa_attention_from_cache;
+use super::{attention::eager_gqa_attention_from_cache, nn::rms_norm_f32_reduce_cast_back};
 
 pub const STRICT_INT8_PROFILE: &str = "strict-quantized-v1";
 pub const STRICT_INT8_EXECUTION: &str = "portable-int8-bf16-rails-eager-gqa-v1";
@@ -539,6 +538,7 @@ impl<'w, C: DecodeStepControl> LayerExecutor<Int8Layer<'w>> for Executor<'_, '_,
         self.norms += 1; Ok(())
     }
 }
+#[cfg(test)]
 fn norm(input: &[Bf16], scale: &[Bf16]) -> Result<Vec<Bf16>, StrictInt8Error> {
     finite(input)?;
     // The reference primitive does not itself reject variance overflow. Do not

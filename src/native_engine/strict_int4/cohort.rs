@@ -4,6 +4,9 @@
 //! projections share packed groups, never attention contexts. One caller-owned
 //! controller governs this finite batch; any execution failure poisons ALL
 //! rows. No dynamic membership, runtime, worker spawn or model-quality claim.
+//! Constructor-admitted projection, normalization and attention rails survive
+//! every layer and grouped step; per-step hidden rows, work metadata and head
+//! output retain their separately bounded allocations.
 use super::*;
 use crate::native_engine::portable_int8::int4::batch::MAX_INT4_BATCH_ROWS;
 mod execution;
@@ -54,6 +57,7 @@ pub struct Int4CohortEngine<'weights> {
     weights: &'weights Int4ModelWeights, rope: RopeTablesF32,
     sequences: Vec<Sequence>, activations: Vec<ActivationBuffer>, unpack: Vec<i8>,
     kernel: PackedInt4Kernel, state: RunState,
+    normalized: Vec<Bf16>, attention: Vec<f32>, projected: prefill::PrefillProjectionWorkspace,
 }
 impl<'weights> Int4CohortEngine<'weights> {
     pub fn new(weights: &'weights Int4ModelWeights, contexts: &[usize], budget: Int4MemoryBudget)
@@ -68,7 +72,9 @@ impl<'weights> Int4CohortEngine<'weights> {
         let longest = contexts.iter().copied().max().ok_or(StrictInt4Error::Context)?;
         Ok(Self { weights, rope: RopeTablesF32::nanbeige(longest).map_err(|_| StrictInt4Error::Rope)?,
             sequences, activations, unpack: filled(weights.group_width(), 0_i8)?,
-            kernel: PackedInt4Kernel::scalar(), state: RunState::default() })
+            kernel: PackedInt4Kernel::scalar(), state: RunState::default(),
+            normalized: filled(H, Bf16::from_bits(0))?, attention: filled(longest, 0.0_f32)?,
+            projected: prefill::PrefillProjectionWorkspace::try_new(contexts.len())? })
     }
     /// Only an already hardware-checked executable is accepted; no dispatch.
     pub fn with_kernel(mut self, kernel: PackedInt4Kernel) -> Self { self.kernel = kernel; self }
@@ -180,6 +186,7 @@ impl<C: DecodeStepControl> Int4CohortSession<'_, '_, C> {
         let runner = LoopRunner::from_layer_weights(&engine.weights.layers);
         let mut executor = execution::Executor { final_norm: &engine.weights.final_norm, rope: &engine.rope,
             sequences: &mut engine.sequences, activations: &mut engine.activations[..steps.len()],
+            normalized: &mut engine.normalized, attention: &mut engine.attention, projected: &mut engine.projected,
             unpack: &mut engine.unpack, kernel: engine.kernel, steps, positions: &positions,
             ledger: &mut self.ledger, control: &mut *self.control, completed: 0, norms: 0 };
         runner.run_group(&mut executor, &mut hidden)?;

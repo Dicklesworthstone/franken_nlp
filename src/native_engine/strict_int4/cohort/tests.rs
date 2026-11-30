@@ -120,8 +120,12 @@ fn ragged_attention_matches_independent_replay_and_leaves_inactive_documents_unt
             reference[step.sequence].cache.append(slot, positions[lane], &bits(&k), &bits(&value[lane * K..(lane + 1) * K])).unwrap();
             expected.extend(eager_gqa_attention_from_cache(&q, &reference[step.sequence].cache, slot).unwrap());
         }
+        let mut scratch = vec![f32::from_bits(0x7fc0_1234); 7];
+        let scratch_pointer = scratch.as_ptr();
         execution::attend_sequences(&mut query, &mut key, &value, &steps, &positions, slot,
-            &rope, &mut sequences, &mut Control::default()).unwrap();
+            &rope, &mut sequences, &mut scratch, &mut Control::default()).unwrap();
+        assert_eq!(scratch.as_ptr(), scratch_pointer);
+        assert!(scratch[4..].iter().all(|value| value.to_bits() == 0x7fc0_1234));
         let actual = query;
         assert_eq!(bits(&actual), bits(&expected));
         assert!(actual[..Q].iter().all(|v| v.to_f32() == 5.0));
@@ -141,7 +145,7 @@ fn late_address_or_geometry_refusal_does_not_mutate_earlier_caches_or_poll() {
         let mut k = vec![Bf16::from_bits(0); 2 * K]; let v = k.clone();
         let positions = if bad_geometry { [0, 1] } else { [0, 0] };
         assert!(execution::attend_sequences(&mut q, &mut k, &v, &steps, &positions, 22, &rope,
-            &mut sequences, &mut control).is_err());
+            &mut sequences, &mut [0.0; 2], &mut control).is_err());
         assert_eq!(control.polls, 0);
         assert_eq!(sequences[0].cache.len_for_slot(22).unwrap(), 0);
         assert_eq!(sequences[1].cache.len_for_slot(22).unwrap(), 1);
@@ -154,7 +158,7 @@ fn partial_epoch_cancellation_clears_every_row_and_keeps_the_cohort_poisoned() {
     let mut sequences = fixture(&[0, 0], 0);
     let mut q = vec![Bf16::from_bits(0); 2 * Q]; let mut k = vec![Bf16::from_bits(0); 2 * K]; let v = k.clone();
     assert!(matches!(execution::attend_sequences(&mut q, &mut k, &v, &steps, &[0, 0], 0, &rope,
-        &mut sequences, &mut Control { polls: 0, cancel: Some(3) }),
+        &mut sequences, &mut [0.0; 1], &mut Control { polls: 0, cancel: Some(3) }),
         Err(StrictInt4Error::Cancelled(DecodeCancellationKind::User))));
     assert_eq!(sequences[0].cache.len_for_slot(0).unwrap(), 1);
     assert_eq!(sequences[1].cache.len_for_slot(0).unwrap(), 0);
@@ -163,4 +167,48 @@ fn partial_epoch_cancellation_clears_every_row_and_keeps_the_cohort_poisoned() {
     clear(&mut sequences, &mut state);
     assert!(sequences.iter().all(|row| row.hidden.is_none() && row.cache.all_slots_have_len(0)));
     assert!(!state.active); assert!(state.poisoned); assert!(state.open().is_err());
+}
+
+#[test]
+fn short_shared_attention_scratch_refuses_before_rotary_or_any_cache_mutation() {
+    let mut rows = fixture(&[0, 3], 22);
+    let rope = RopeTablesF32::nanbeige(4).unwrap();
+    let steps = [Int4CohortToken { sequence: 0, token: 1 }, Int4CohortToken { sequence: 1, token: 2 }];
+    let mut q = vec![Bf16::from_f32(0.25); 2 * Q];
+    let mut k = vec![Bf16::from_f32(0.5); 2 * K]; let v = k.clone();
+    let before_q = q.clone(); let before_k = k.clone();
+    let mut scratch = [f32::from_bits(0x7fc0_1234); 3];
+    let mut control = Control::default();
+    assert_eq!(execution::attend_sequences(&mut q, &mut k, &v, &steps, &[0, 3], 22,
+        &rope, &mut rows, &mut scratch, &mut control), Err(StrictInt4Error::Memory));
+    assert_eq!(q, before_q); assert_eq!(k, before_k); assert_eq!(control.polls, 0);
+    assert_eq!(rows[0].cache.len_for_slot(22).unwrap(), 0);
+    assert_eq!(rows[1].cache.len_for_slot(22).unwrap(), 3);
+    assert!(scratch.iter().all(|v| v.to_bits() == 0x7fc0_1234));
+}
+
+#[test]
+fn resident_and_packed_projection_rails_have_separate_admitted_payloads() {
+    use std::mem::size_of;
+    for rows in [1, 3, MAX_INT4_SEQUENCES] {
+        let mut workspace = prefill::PrefillProjectionWorkspace::try_new(rows).unwrap();
+        let rails = workspace.active(rows).unwrap();
+        let rail_values = rails.query.len() + rails.key.len() + rails.value.len()
+            + rails.update.len() + rails.gate.len() + rails.up.len();
+        let projected = rail_values * size_of::<Bf16>();
+        let per_pack = projected + rows * (H * size_of::<Bf16>() + I
+            + size_of::<ActivationBuffer>() + size_of::<Vec<Bf16>>())
+            + size_of::<prefill::PrefillProjectionWorkspace>();
+        let extra = prefill::Int4PrefillLimits::required_extra_scratch_bytes(rows).unwrap();
+        assert!((per_pack as u64) < extra);
+        for context in [1, DEFAULT_ADMITTED_CONTEXT_CAP] {
+            let width = MAX_MODEL_K;
+            let base = Int4MemoryRequirement::for_context(context, width).unwrap();
+            let scalar = H * size_of::<Bf16>() + context * size_of::<f32>() + width;
+            assert!((scalar as u64) < base.scratch_payload_bound);
+            let cohort = Int4MemoryRequirement::for_cohort(&vec![context; rows], width).unwrap();
+            let simultaneous = 2 * per_pack + scalar + rows * V * size_of::<f32>();
+            assert!((simultaneous as u64) < cohort.scratch_payload_bound + extra);
+        }
+    }
 }

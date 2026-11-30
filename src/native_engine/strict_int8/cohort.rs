@@ -4,6 +4,9 @@
 //! all 44 KV slots and its own position, hidden state and work ceiling. The
 //! fixed cohort uses one caller-owned controller; any native/task failure is
 //! fatal to the cohort. There is no partial-success retry or dynamic admission.
+//! Projection, normalization and attention rails are admitted at construction
+//! and reused across all layers and grouped steps. Per-step hidden rows, work
+//! metadata and returned logits still allocate within the existing envelope.
 //! Source implementation only; model parity and performance remain unqualified.
 use super::*;
 use crate::native_engine::portable_int8::batch::MAX_BATCH_ROWS;
@@ -44,6 +47,7 @@ struct Sequence { cache: KvCache, hidden: Option<Vec<Bf16>> }
 pub struct Int8CohortEngine<'weights> {
     weights: Int8WeightView<'weights>, rope: RopeTablesF32,
     sequences: Vec<Sequence>, activations: Vec<ActivationBuffer>, state: RunState,
+    normalized: Vec<Bf16>, attention: Vec<f32>, projected: prefill::PrefillProjectionWorkspace,
 }
 impl<'weights> Int8CohortEngine<'weights> {
     pub fn new(weights: Int8WeightView<'weights>, contexts: &[usize], memory: Int8MemoryBudget)
@@ -58,7 +62,9 @@ impl<'weights> Int8CohortEngine<'weights> {
         }
         let longest = contexts.iter().copied().max().ok_or(StrictInt8Error::Context)?;
         Ok(Self { weights, rope: RopeTablesF32::nanbeige(longest).map_err(|_| StrictInt8Error::Rope)?,
-            sequences, activations, state: RunState::default() })
+            sequences, activations, state: RunState::default(),
+            normalized: filled(H, Bf16::from_bits(0))?, attention: filled(longest, 0.0_f32)?,
+            projected: prefill::PrefillProjectionWorkspace::try_new(contexts.len())? })
     }
     pub fn artifact_identity(&self) -> &ArtifactIdentity { self.weights.identity }
     pub fn sequence_count(&self) -> usize { self.sequences.len() }
@@ -178,6 +184,7 @@ impl<C: DecodeStepControl> Int8CohortSession<'_, '_, C> {
         let runner = LoopRunner::from_layer_weights(&engine.weights.layers);
         let mut executor = execution::Executor { final_norm: engine.weights.final_norm, rope: &engine.rope,
             sequences: &mut engine.sequences, activations: &mut engine.activations[..steps.len()],
+            normalized: &mut engine.normalized, attention: &mut engine.attention, projected: &mut engine.projected,
             steps, positions: &positions, ledger: &mut self.ledger, control: &mut *self.control, completed: 0, norms: 0 };
         runner.run_group(&mut executor, &mut hidden)?;
         if executor.completed != KV_SLOT_COUNT || executor.norms != 2 { return Err(StrictInt8Error::Boundary); }

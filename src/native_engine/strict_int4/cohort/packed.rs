@@ -44,6 +44,9 @@ impl<C: DecodeStepControl> Int4CohortSession<'_, '_, C> {
         // rails. It is bounded by the explicit extra workspace, not by KV count.
         let mut activations = reserve(count)?;
         for _ in 0..count { activations.push(ActivationBuffer::try_new(I)?); }
+        // Token-count projection rails persist through both loops; the
+        // resident cohort supplies shared normalization and attention scratch.
+        let mut projected = prefill::PrefillProjectionWorkspace::try_new(count)?;
         let mut hidden = reserve(count)?;
         self.engine.state.poisoned = true;
         poll(self.control)?;
@@ -60,6 +63,7 @@ impl<C: DecodeStepControl> Int4CohortSession<'_, '_, C> {
         let mut executor = execution::Executor {
             final_norm: &engine.weights.final_norm, rope: &engine.rope,
             sequences: &mut engine.sequences, activations: &mut activations,
+            normalized: &mut engine.normalized, attention: &mut engine.attention, projected: &mut projected,
             unpack: &mut engine.unpack, kernel: engine.kernel,
             steps: &steps, positions: &positions, ledger: &mut self.ledger,
             control: &mut *self.control, completed: 0, norms: 0,

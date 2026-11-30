@@ -43,6 +43,9 @@ impl<C: DecodeStepControl> Int8CohortSession<'_, '_, C> {
         // storage. Its complete modeled payload was explicitly admitted above.
         let mut activations = reserve(count)?;
         for _ in 0..count { activations.push(ActivationBuffer::try_new(I)?); }
+        // Keep these token-count rails for all 44 layers. Normalization and
+        // attention reuse the resident cohort's scalar/context workspace.
+        let mut projected = prefill::PrefillProjectionWorkspace::try_new(count)?;
         let mut hidden = reserve(count)?;
         self.engine.state.poisoned = true;
         poll(self.control)?;
@@ -59,6 +62,7 @@ impl<C: DecodeStepControl> Int8CohortSession<'_, '_, C> {
         let mut executor = execution::Executor {
             final_norm: engine.weights.final_norm, rope: &engine.rope,
             sequences: &mut engine.sequences, activations: &mut activations,
+            normalized: &mut engine.normalized, attention: &mut engine.attention, projected: &mut projected,
             steps: &steps, positions: &positions, ledger: &mut self.ledger,
             control: &mut *self.control, completed: 0, norms: 0,
         };

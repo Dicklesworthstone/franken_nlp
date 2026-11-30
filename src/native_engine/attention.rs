@@ -368,6 +368,7 @@ pub fn eager_gqa_attention_from_cache_prefix_with_control<C: DecodeStepControl +
 /// Overwrites an engine-private Q rail with its attention output. A query
 /// head is read to completion before its first lane is overwritten. On error
 /// the owning forward discards the entire rail, including any completed heads.
+#[cfg(test)]
 pub(crate) fn eager_gqa_attention_in_place_with_control<C: DecodeStepControl + ?Sized>(
     query: &mut [Bf16],
     cache: &KvCache,

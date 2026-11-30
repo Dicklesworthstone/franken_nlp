@@ -44,17 +44,17 @@ impl Int4PrefillLimits {
 /// Q/K/V and gate/up remain distinct until their consumers finish. Only the
 /// attention-output and down rails share storage, after residual consumption.
 /// A short morsel borrows exact active prefixes; stale tail rows stay private.
-struct PrefillProjectionWorkspace {
+pub(super) struct PrefillProjectionWorkspace {
     query: Vec<Bf16>, key: Vec<Bf16>, value: Vec<Bf16>,
     update: Vec<Bf16>, gate: Vec<Bf16>, up: Vec<Bf16>,
     capacity: usize,
 }
-struct PrefillProjectionRows<'a> {
-    query: &'a mut [Bf16], key: &'a mut [Bf16], value: &'a mut [Bf16],
-    update: &'a mut [Bf16], gate: &'a mut [Bf16], up: &'a mut [Bf16],
+pub(super) struct PrefillProjectionRows<'a> {
+    pub(super) query: &'a mut [Bf16], pub(super) key: &'a mut [Bf16], pub(super) value: &'a mut [Bf16],
+    pub(super) update: &'a mut [Bf16], pub(super) gate: &'a mut [Bf16], pub(super) up: &'a mut [Bf16],
 }
 impl PrefillProjectionWorkspace {
-    fn try_new(capacity: usize) -> Result<Self, StrictInt4Error> {
+    pub(super) fn try_new(capacity: usize) -> Result<Self, StrictInt4Error> {
         if capacity == 0 || capacity > MAX_INT4_BATCH_ROWS { return Err(StrictInt4Error::Memory); }
         let rail = |width: usize| {
             let length = capacity.checked_mul(width).ok_or(StrictInt4Error::Memory)?;
@@ -63,7 +63,7 @@ impl PrefillProjectionWorkspace {
         Ok(Self { query: rail(Q)?, key: rail(K)?, value: rail(K)?,
             update: rail(H)?, gate: rail(I)?, up: rail(I)?, capacity })
     }
-    fn active(&mut self, rows: usize) -> Result<PrefillProjectionRows<'_>, StrictInt4Error> {
+    pub(super) fn active(&mut self, rows: usize) -> Result<PrefillProjectionRows<'_>, StrictInt4Error> {
         if rows == 0 || rows > self.capacity { return Err(StrictInt4Error::Boundary); }
         Ok(PrefillProjectionRows { query: &mut self.query[..rows * Q],
             key: &mut self.key[..rows * K], value: &mut self.value[..rows * K],

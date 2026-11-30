@@ -65,8 +65,13 @@ fn causal_case(slot: usize, starts: [usize; 2]) {
     let v: Vec<_> = [1.0, 3.0, 9.0, -20.0, -50.0].into_iter()
         .flat_map(|value| vec![Bf16::from_f32(value); K]).collect();
     let original_q = q.clone(); let original_k = k.clone();
+    let mut scratch = vec![f32::from_bits(0x7fc0_1234); 11];
+    let scratch_pointer = scratch.as_ptr();
     execution::attend_sequences(&mut q, &mut k, &v, &steps, &positions,
-        slot, &rope, &mut packed, &mut Control::default()).unwrap();
+        slot, &rope, &mut packed, &mut scratch, &mut Control::default()).unwrap();
+    assert_eq!(scratch.as_ptr(), scratch_pointer);
+    let longest = starts.iter().zip(counts).map(|(&start, count)| start + count).max().unwrap();
+    assert!(scratch[longest..].iter().all(|value| value.to_bits() == 0x7fc0_1234));
     let actual = q;
     for (row, (step, &position)) in steps.iter().zip(&positions).enumerate() {
         let mut q = original_q[row * Q..(row + 1) * Q].to_vec();
@@ -99,7 +104,7 @@ fn late_bad_address_refuses_before_any_token_is_appended() {
         let mut sequences = caches(&[0, 0], &[2, 1], 0);
         assert!(execution::attend_sequences(&mut vec![Bf16::from_bits(0); 3 * Q],
             &mut vec![Bf16::from_bits(0); 3 * K], &vec![Bf16::from_bits(0); 3 * K],
-            &steps, &positions, 0, &rope, &mut sequences, &mut Control::default()).is_err());
+            &steps, &positions, 0, &rope, &mut sequences, &mut [0.0; 4], &mut Control::default()).is_err());
         assert!(sequences.iter().all(|row| row.cache.all_slots_have_len(0)));
     }
 }
@@ -109,7 +114,7 @@ fn cancellation_between_same_document_tokens_preserves_partial_boundary() {
     let steps = [CohortToken { sequence: 0, token: 1 }, CohortToken { sequence: 0, token: 2 }];
     let error = execution::attend_sequences(&mut vec![Bf16::from_bits(0); 2 * Q],
         &mut vec![Bf16::from_bits(0); 2 * K], &vec![Bf16::from_bits(0); 2 * K],
-        &steps, &[0, 1], 0, &rope, &mut sequences, &mut Control { polls: 0, cancel: Some(3) }).unwrap_err();
+        &steps, &[0, 1], 0, &rope, &mut sequences, &mut [0.0; 2], &mut Control { polls: 0, cancel: Some(3) }).unwrap_err();
     assert!(matches!(error, StrictInt8Error::Cancelled(DecodeCancellationKind::User)));
     assert_eq!(sequences[0].cache.len_for_slot(0).unwrap(), 1);
     let mut state = RunState { active: true, poisoned: true };

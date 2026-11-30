@@ -79,8 +79,12 @@ fn consecutive_positions_replay_exact_causal_attention_across_both_loop_slots() 
             cache.append(slot, positions[index], &bits(&kr), &bits(&v[index * K..(index + 1) * K])).unwrap();
             expected.extend(eager_gqa_attention_from_cache(&qr, cache, slot).unwrap());
         }
+        let mut scratch = vec![f32::from_bits(0x7fc0_1234); 7];
+        let scratch_pointer = scratch.as_ptr();
         execution::attend_sequences(&mut q, &mut k, &v, &steps, &positions, slot,
-            &rope, &mut actual, &mut Control::default()).unwrap();
+            &rope, &mut actual, &mut scratch, &mut Control::default()).unwrap();
+        assert_eq!(scratch.as_ptr(), scratch_pointer);
+        assert!(scratch[2..].iter().all(|value| value.to_bits() == 0x7fc0_1234));
         let result = q;
         assert_eq!(bits(&result), bits(&expected));
         assert_eq!(actual[0].cache.len_for_slot(slot).unwrap(), 2);
@@ -98,7 +102,7 @@ fn future_tokens_and_other_documents_cannot_change_earlier_attention() {
         let mut q = pattern(3 * Q, salt); let mut k = pattern(3 * K, salt); let mut v = pattern(3 * K, salt);
         q[..Q].fill(Bf16::from_f32(0.25)); k[..K].fill(Bf16::from_f32(0.5)); v[..K].fill(Bf16::from_f32(3.0));
         execution::attend_sequences(&mut q, &mut k, &v, &steps, &[0, 1, 0], 22,
-            &rope, &mut sequences(), &mut Control::default()).unwrap();
+            &rope, &mut sequences(), &mut [0.0; 4], &mut Control::default()).unwrap();
         let output = q;
         let first = bits(&output[..Q]);
         if let Some(expected) = &baseline { assert_eq!(&first, expected); } else { baseline = Some(first); }
@@ -114,7 +118,7 @@ fn late_duplicate_gap_and_descending_address_refuse_before_cache_or_rotary_mutat
         let before_q = bits(&q); let before_k = bits(&k);
         let mut caches = sequences(); let mut control = Control::default();
         assert!(execution::attend_sequences(&mut q, &mut k, &v, &steps, &positions, 0,
-            &rope, &mut caches, &mut control).is_err());
+            &rope, &mut caches, &mut [0.0; 4], &mut control).is_err());
         assert_eq!(control.polls, 0); assert_eq!(bits(&q), before_q); assert_eq!(bits(&k), before_k);
         assert!(caches.iter().all(|s| s.cache.all_slots_have_len(0)));
     }
@@ -125,7 +129,7 @@ fn cancellation_between_tokens_uses_the_existing_whole_cohort_cleanup() {
     let mut q = pattern(2 * Q, 1); let mut k = pattern(2 * K, 2); let v = pattern(2 * K, 3);
     let mut caches = sequences(); let mut control = Control { polls: 0, cancel: Some(3) };
     let result = execution::attend_sequences(&mut q, &mut k, &v, &steps, &[0, 1], 43,
-        &RopeTablesF32::nanbeige(4).unwrap(), &mut caches, &mut control);
+        &RopeTablesF32::nanbeige(4).unwrap(), &mut caches, &mut [0.0; 4], &mut control);
     assert!(matches!(result, Err(StrictInt4Error::Cancelled(DecodeCancellationKind::User))));
     assert_eq!(caches[0].cache.len_for_slot(43).unwrap(), 1);
     let mut state = RunState { active: true, poisoned: true };

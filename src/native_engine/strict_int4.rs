@@ -5,16 +5,15 @@
 use std::{error::Error, fmt, sync::Mutex};
 use serde::{Deserialize, Serialize};
 use super::{
-    attention::{AttentionError, QUERY_HEAD_COUNT, eager_gqa_attention_in_place_with_control,
-        eager_gqa_attention_in_place_with_scratch},
+    attention::{AttentionError, QUERY_HEAD_COUNT, eager_gqa_attention_in_place_with_scratch},
     decode::{DecodeCancellationKind, DecodeStepControl},
     int4::PackedInt4Kernel,
     kv::{KV_BYTES_PER_TOKEN, KV_SLOT_COUNT, PHYSICAL_LAYER_COUNT, KvCache, slot_for},
     layer::{NANBEIGE_HIDDEN_SIZE as H, NANBEIGE_INTERMEDIATE_SIZE as I, NANBEIGE_KV_PROJECTION_SIZE as K},
     lmhead::NANBEIGE_VOCAB_SIZE as V,
     looprun::{LayerBinding, LayerExecutor, LoopRunner, PositionContext},
-    nn::{RMS_NORM_EPSILON, DecoderWorkspace, residual_add_f32_cast_back, rms_norm_f32_reduce_cast_back,
-        swiglu_f32_cast_back, residual_add_f32_cast_back_in_place, rms_norm_f32_reduce_cast_back_into,
+    nn::{RMS_NORM_EPSILON, DecoderWorkspace,
+        residual_add_f32_cast_back_in_place, rms_norm_f32_reduce_cast_back_into,
         swiglu_f32_cast_back_in_place},
     portable_int8::{ActivationBuffer, LinearError, LinearRows, ProjectionLedger, ProjectionWork,
         int4::{GroupedInt4Error, convert::GroupedInt4Matrix}},
@@ -34,7 +33,7 @@ pub use weights::{Int4ModelError, Int4ModelIdentity, Int4ModelLoadBudget,
 use weights::{Int4Layer, PROJECTION_SHAPES};
 use projection::{Int4ProjectionExecutor, Int4ProjectionKind, Int4ProjectionOp};
 #[cfg(test)]
-use super::attention::eager_gqa_attention_from_cache;
+use super::{attention::eager_gqa_attention_from_cache, nn::rms_norm_f32_reduce_cast_back};
 
 // Version 1 remains the existing INT8 program. Version 2 names this distinct
 // grouped-INT4 candidate in the central ExecutionIdentity profile namespace.
@@ -419,6 +418,7 @@ impl<C: DecodeStepControl> LayerExecutor<Int4Layer> for Executor<'_, '_, C> {
         self.norms += 1; Ok(())
     }
 }
+#[cfg(test)]
 fn norm(input: &[Bf16], scale: &[Bf16]) -> Result<Vec<Bf16>, StrictInt4Error> {
     finite(input)?;
     let sum = input.iter().map(|v| v.to_f32() * v.to_f32()).sum::<f32>();

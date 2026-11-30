@@ -5,6 +5,8 @@ use crate::native_engine::{layer::NANBEIGE_Q_PROJECTION_SIZE as Q, looprun::Grou
 pub(super) struct Executor<'a, C> {
     pub(super) final_norm: &'a [Bf16], pub(super) rope: &'a RopeTablesF32,
     pub(super) sequences: &'a mut [Sequence], pub(super) activations: &'a mut [ActivationBuffer],
+    pub(super) normalized: &'a mut [Bf16], pub(super) attention: &'a mut [f32],
+    pub(super) projected: &'a mut prefill::PrefillProjectionWorkspace,
     pub(super) unpack: &'a mut [i8], pub(super) kernel: PackedInt4Kernel,
     pub(super) steps: &'a [Int4CohortToken], pub(super) positions: &'a [usize],
     pub(super) ledger: &'a mut ProjectionLedger, pub(super) control: &'a mut C,
@@ -19,58 +21,62 @@ impl<C: DecodeStepControl> GroupLayerExecutor<Int4Layer> for Executor<'_, C> {
             || binding.kv_slot() != self.completed || hidden.len() != self.steps.len()
             || hidden.iter().any(|row| row.len() != H) { return Err(StrictInt4Error::Boundary); }
         let layer = binding.weights();
-        encode_norms(hidden, &layer.norm1, self.activations, self.control)?;
-        let mut query = self.project(&layer.q)?;
-        let mut key = self.project(&layer.k)?;
-        let value = self.project(&layer.v)?;
-        attend_sequences(&mut query, &mut key, &value, self.steps, self.positions,
-            binding.kv_slot(), self.rope, self.sequences, self.control)?;
-        drop(key); drop(value);
-        for (input, row) in self.activations.iter_mut().zip(query.chunks_exact(Q)) { input.encode_bf16(row)?; }
-        let update = self.project(&layer.o)?;
-        add_rows(hidden, &update, self.control)?;
-        drop(query); drop(update);
-        encode_norms(hidden, &layer.norm2, self.activations, self.control)?;
-        let gate = self.project(&layer.gate)?;
-        let up = self.project(&layer.up)?;
-        for ((input, gate), up) in self.activations.iter_mut().zip(gate.chunks_exact(I)).zip(up.chunks_exact(I)) {
+        let rails = self.projected.active(self.steps.len())?;
+        encode_norms(hidden, &layer.norm1, self.activations, self.normalized, self.control)?;
+        project_group(&layer.q, self.kernel, self.activations, rails.query, self.unpack, self.ledger, self.control)?;
+        project_group(&layer.k, self.kernel, self.activations, rails.key, self.unpack, self.ledger, self.control)?;
+        project_group(&layer.v, self.kernel, self.activations, rails.value, self.unpack, self.ledger, self.control)?;
+        attend_sequences(rails.query, rails.key, rails.value, self.steps, self.positions,
+            binding.kv_slot(), self.rope, self.sequences, self.attention, self.control)?;
+        for (input, row) in self.activations.iter_mut().zip(rails.query.chunks_exact(Q)) { input.encode_bf16(row)?; }
+        project_group(&layer.o, self.kernel, self.activations, rails.update, self.unpack, self.ledger, self.control)?;
+        add_rows(hidden, rails.update, self.control)?;
+        encode_norms(hidden, &layer.norm2, self.activations, self.normalized, self.control)?;
+        project_group(&layer.gate, self.kernel, self.activations, rails.gate, self.unpack, self.ledger, self.control)?;
+        project_group(&layer.up, self.kernel, self.activations, rails.up, self.unpack, self.ledger, self.control)?;
+        for ((input, gate), up) in self.activations.iter_mut().zip(rails.gate.chunks_exact_mut(I)).zip(rails.up.chunks_exact(I)) {
             poll(self.control)?;
-            input.encode_bf16(&swiglu_f32_cast_back(gate, up).map_err(|_| StrictInt4Error::Primitive)?)?;
+            swiglu_f32_cast_back_in_place(gate, up).map_err(|_| StrictInt4Error::Primitive)?;
+            input.encode_bf16(gate)?;
         }
-        drop(gate); drop(up);
-        let update = self.project(&layer.down)?;
-        add_rows(hidden, &update, self.control)?;
+        project_group(&layer.down, self.kernel, self.activations, rails.update, self.unpack, self.ledger, self.control)?;
+        add_rows(hidden, rails.update, self.control)?;
         self.completed += 1; Ok(())
     }
     fn final_norm_group(&mut self, hidden: &mut Self::HiddenGroup) -> Result<(), Self::Error> {
         if self.norms >= 2 || self.completed != (self.norms + 1) * PHYSICAL_LAYER_COUNT
             || hidden.len() != self.steps.len() { return Err(StrictInt4Error::Boundary); }
-        for row in hidden { poll(self.control)?; *row = norm(row, self.final_norm)?; }
+        for row in hidden {
+            poll(self.control)?;
+            norm_into(row, self.final_norm, self.normalized)?;
+            row.copy_from_slice(self.normalized);
+        }
         self.norms += 1; Ok(())
     }
 }
-impl<C: DecodeStepControl> Executor<'_, C> {
-    fn project(&mut self, matrix: &GroupedInt4Matrix) -> Result<Vec<Bf16>, StrictInt4Error> {
-        let length = matrix.rows().checked_mul(self.activations.len()).ok_or(StrictInt4Error::Memory)?;
-        let mut output = filled(length, Bf16::from_bits(0))?;
-        matrix.as_linear().with_kernel(self.kernel).project_batch_bf16_into(self.activations, LinearRows::All,
-            &mut output, self.unpack, self.ledger, self.control)?;
-        Ok(output)
-    }
+fn project_group<C: DecodeStepControl>(matrix: &GroupedInt4Matrix, kernel: PackedInt4Kernel,
+    activations: &[ActivationBuffer], output: &mut [Bf16], unpack: &mut [i8],
+    ledger: &mut ProjectionLedger, control: &mut C) -> Result<(), StrictInt4Error> {
+    matrix.as_linear().with_kernel(kernel).project_batch_bf16_into(activations, LinearRows::All,
+        output, unpack, ledger, control)?;
+    Ok(())
 }
 fn add_rows<C: DecodeStepControl>(hidden: &mut [Vec<Bf16>], update: &[Bf16], control: &mut C)
     -> Result<(), StrictInt4Error> {
     if update.len() != hidden.len() * H { return Err(StrictInt4Error::Boundary); }
     for (row, update) in hidden.iter_mut().zip(update.chunks_exact(H)) {
-        poll(control)?; *row = residual_add_f32_cast_back(row, update).map_err(|_| StrictInt4Error::Primitive)?;
+        poll(control)?;
+        residual_add_f32_cast_back_in_place(row, update).map_err(|_| StrictInt4Error::Primitive)?;
         finite(row)?;
     }
     Ok(())
 }
 fn encode_norms<C: DecodeStepControl>(hidden: &[Vec<Bf16>], scale: &[Bf16],
-    activations: &mut [ActivationBuffer], control: &mut C) -> Result<(), StrictInt4Error> {
+    activations: &mut [ActivationBuffer], normalized: &mut [Bf16], control: &mut C) -> Result<(), StrictInt4Error> {
     if hidden.len() != activations.len() { return Err(StrictInt4Error::Boundary); }
-    for (row, input) in hidden.iter().zip(activations) { poll(control)?; input.encode_bf16(&norm(row, scale)?)?; }
+    for (row, input) in hidden.iter().zip(activations) {
+        poll(control)?; norm_into(row, scale, normalized)?; input.encode_bf16(normalized)?;
+    }
     Ok(())
 }
 /// Validate the COMPLETE pack before cache mutation. A repeated sequence is
@@ -102,10 +108,11 @@ fn check_addresses(steps: &[Int4CohortToken], positions: &[usize], slot: usize,
 #[allow(clippy::too_many_arguments)]
 pub(super) fn attend_sequences<C: DecodeStepControl>(query: &mut [Bf16], key: &mut [Bf16], value: &[Bf16],
     steps: &[Int4CohortToken], positions: &[usize], slot: usize, rope: &RopeTablesF32,
-    sequences: &mut [Sequence], control: &mut C) -> Result<(), StrictInt4Error> {
+    sequences: &mut [Sequence], attention: &mut [f32], control: &mut C) -> Result<(), StrictInt4Error> {
     check_addresses(steps, positions, slot, sequences)?;
     if query.len() != steps.len() * Q || key.len() != steps.len() * K
         || value.len() != steps.len() * K { return Err(StrictInt4Error::Input); }
+    if positions.iter().any(|&position| position >= attention.len()) { return Err(StrictInt4Error::Memory); }
     for (index, (step, &position)) in steps.iter().zip(positions).enumerate() {
         poll(control)?;
         let q = &mut query[index * Q..(index + 1) * Q];
@@ -117,8 +124,71 @@ pub(super) fn attend_sequences<C: DecodeStepControl>(query: &mut [Bf16], key: &m
         let cache = &mut sequences[step.sequence].cache;
         cache.append_bf16(slot, position, k, v).map_err(|_| StrictInt4Error::Cache)?;
         poll(control)?;
-        eager_gqa_attention_in_place_with_control(q, cache, slot, control)?;
+        eager_gqa_attention_in_place_with_scratch(q, cache, slot, attention, control)?;
         finite(q)?;
     }
     poll(control)?; Ok(())
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+    struct Control;
+    impl DecodeStepControl for Control {
+        fn checkpoint(&mut self, _: usize) -> Option<DecodeCancellationKind> { None }
+    }
+    fn rows() -> Vec<Vec<Bf16>> {
+        (0..3).map(|row| (0..H).map(|column|
+            Bf16::from_f32(((column * 7 + row * 11) % 31) as f32 / 16.0 - 0.75)).collect()).collect()
+    }
+    #[test]
+    fn grouped_norm_encoding_and_residuals_keep_storage_and_reference_bits() {
+        let mut hidden = rows(); let original = hidden.clone();
+        let pointers: Vec<_> = hidden.iter().map(|row| row.as_ptr()).collect();
+        let scale = vec![Bf16::from_f32(0.75); H];
+        let mut normalized = vec![Bf16::from_bits(0x7fc1); H];
+        let pointer = normalized.as_ptr();
+        let mut inputs: Vec<_> = (0..hidden.len()).map(|_| ActivationBuffer::try_new(I).unwrap()).collect();
+        encode_norms(&hidden, &scale, &mut inputs, &mut normalized, &mut Control).unwrap();
+        assert_eq!(hidden, original); assert_eq!(normalized.as_ptr(), pointer);
+        for (row, input) in hidden.iter().zip(&inputs) {
+            let mut expected = ActivationBuffer::try_new(H).unwrap();
+            expected.encode_bf16(&norm(row, &scale).unwrap()).unwrap();
+            assert_eq!(input.values().unwrap(), expected.values().unwrap());
+            assert_eq!(input.scale().unwrap().to_bits(), expected.scale().unwrap().to_bits());
+        }
+        let update: Vec<_> = (0..3 * H).map(|i| Bf16::from_f32((i % 9) as f32 / 32.0)).collect();
+        let expected: Vec<_> = hidden.iter().zip(update.chunks_exact(H)).map(|(row, update)|
+            crate::native_engine::nn::residual_add_f32_cast_back(row, update).unwrap()).collect();
+        add_rows(&mut hidden, &update, &mut Control).unwrap();
+        assert_eq!(hidden, expected);
+        assert_eq!(hidden.iter().map(|row| row.as_ptr()).collect::<Vec<_>>(), pointers);
+    }
+    #[test]
+    fn both_grouped_loop_norms_keep_every_hidden_allocation_and_exact_order() {
+        let mut hidden = rows();
+        let pointers: Vec<_> = hidden.iter().map(|row| row.as_ptr()).collect();
+        let mut expected = hidden.clone();
+        let scale = vec![Bf16::from_f32(0.75); H];
+        let rope = RopeTablesF32::nanbeige(1).unwrap();
+        let steps: Vec<_> = (0..hidden.len()).map(|sequence| Int4CohortToken { sequence, token: 1 }).collect();
+        let mut normalized = vec![Bf16::from_bits(0x7fc1); H];
+        let mut projected = prefill::PrefillProjectionWorkspace::try_new(hidden.len()).unwrap();
+        let mut ledger = ProjectionLedger::new(ProjectionWork::default());
+        let mut executor = Executor { final_norm: &scale, rope: &rope,
+            sequences: &mut [], activations: &mut [], normalized: &mut normalized,
+            attention: &mut [], projected: &mut projected, unpack: &mut [], kernel: PackedInt4Kernel::scalar(),
+            steps: &steps, positions: &[], ledger: &mut ledger, control: &mut Control, completed: 0, norms: 0 };
+        assert_eq!(executor.final_norm_group(&mut hidden), Err(StrictInt4Error::Boundary));
+        assert_eq!(hidden, expected);
+        for pass in 1..=2 {
+            executor.completed = pass * PHYSICAL_LAYER_COUNT;
+            for row in &mut expected { *row = norm(row, &scale).unwrap(); }
+            executor.final_norm_group(&mut hidden).unwrap();
+            assert_eq!(hidden, expected);
+            assert_eq!(hidden.iter().map(|row| row.as_ptr()).collect::<Vec<_>>(), pointers);
+        }
+        assert_eq!(executor.final_norm_group(&mut hidden), Err(StrictInt4Error::Boundary));
+        assert_eq!(ledger.reserved(), ProjectionWork::default());
+    }
 }

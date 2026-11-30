@@ -46,17 +46,17 @@ impl Int8PrefillLimits {
 /// previous residual addition has completed. No output aliases an input.
 /// All rails keep their full admitted length; only the active morsel prefix
 /// is ever exposed to arithmetic, so a short tail cannot read stale rows.
-struct PrefillProjectionWorkspace {
+pub(super) struct PrefillProjectionWorkspace {
     query: Vec<Bf16>, key: Vec<Bf16>, value: Vec<Bf16>,
     update: Vec<Bf16>, gate: Vec<Bf16>, up: Vec<Bf16>,
     capacity: usize,
 }
-struct PrefillProjectionRows<'a> {
-    query: &'a mut [Bf16], key: &'a mut [Bf16], value: &'a mut [Bf16],
-    update: &'a mut [Bf16], gate: &'a mut [Bf16], up: &'a mut [Bf16],
+pub(super) struct PrefillProjectionRows<'a> {
+    pub(super) query: &'a mut [Bf16], pub(super) key: &'a mut [Bf16], pub(super) value: &'a mut [Bf16],
+    pub(super) update: &'a mut [Bf16], pub(super) gate: &'a mut [Bf16], pub(super) up: &'a mut [Bf16],
 }
 impl PrefillProjectionWorkspace {
-    fn try_new(capacity: usize) -> Result<Self, StrictInt8Error> {
+    pub(super) fn try_new(capacity: usize) -> Result<Self, StrictInt8Error> {
         if capacity == 0 || capacity > MAX_BATCH_ROWS { return Err(StrictInt8Error::Memory); }
         let rail = |width: usize| {
             let length = capacity.checked_mul(width).ok_or(StrictInt8Error::Memory)?;
@@ -65,7 +65,7 @@ impl PrefillProjectionWorkspace {
         Ok(Self { query: rail(Q)?, key: rail(K)?, value: rail(K)?,
             update: rail(H)?, gate: rail(I)?, up: rail(I)?, capacity })
     }
-    fn active(&mut self, rows: usize) -> Result<PrefillProjectionRows<'_>, StrictInt8Error> {
+    pub(super) fn active(&mut self, rows: usize) -> Result<PrefillProjectionRows<'_>, StrictInt8Error> {
         if rows == 0 || rows > self.capacity { return Err(StrictInt8Error::Boundary); }
         Ok(PrefillProjectionRows { query: &mut self.query[..rows * Q],
             key: &mut self.key[..rows * K], value: &mut self.value[..rows * K],
