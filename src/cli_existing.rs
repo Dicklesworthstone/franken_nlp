@@ -24,13 +24,17 @@ use crate::{
     artifact::fs_tx::open_ratified_model_root,
     artifact::package::{PackageRequest, package_model, verify_model_package},
     artifact::packing::{NativePackingTarget, TILE_TABLE_VERSION_V1},
-    artifact::pull::{LocalReconstructOptions, LocalReconstructRequest, PullError,
-        reconstruct_local_release_with_options, resume_local_release_from_staged_parts},
+    artifact::pull::{
+        LOCAL_RELEASE_WORKSPACE_RESERVE_BYTES, LocalReconstructOptions, LocalReconstructRequest,
+        PullError, reconstruct_local_release_with_options, resume_local_release_from_staged_parts,
+        verify_local_release_cache,
+    },
     artifact::quantize::{GenericPanelBytes, encode_generic_panel},
     artifact::reader::FnlpqRangeReader,
     artifact::safetensors::{RowPanel, TensorCensusEntry},
     error::ErrorCode,
     grammar::{CompileLimits, CompiledSchema, SchemaError, compile_json_schema},
+    native_engine::decode::{DecodeCancellationKind, DecodeStepControl},
     orchestrator::{AdmissionRequest, KvCacheQuantization, ResidencyAccounting,
         ResourceHostConfig, RuntimePreset, LeakResponsePolicy},
     robot::{self, RobotCommand, RobotConvertStageEvent},
@@ -38,11 +42,9 @@ use crate::{
 };
 #[cfg(feature = "asupersync-runtime")]
 use crate::{
-    artifact::pull::{LOCAL_RELEASE_WORKSPACE_RESERVE_BYTES, verify_local_release_cache},
     artifact::pull::http::{NetworkPartsOptions, NetworkPartsRequest, NetworkPullError},
     artifact::pull::http::direct::NetworkArtifactRequest,
     hosted::{HostedError, HostedNetworkPullError, NetworkPullHostOptions},
-    native_engine::decode::{DecodeCancellationKind, DecodeStepControl},
 };
 use clap::{CommandFactory, Parser, Subcommand};
 
@@ -133,6 +135,8 @@ struct ConvertCommand {
 
 #[derive(Subcommand)]
 enum ModelsSubcommand {
+    /// Verify a complete local Generic release artifact against an independently pinned manifest.
+    Verify(ModelsVerifyCommand),
     /// Reuse a fully verified local artifact, or acquire and reconstruct it; does not activate.
     Acquire(ModelsAcquireCommand),
     /// Acquire verified immutable release parts over pinned HTTPS; does not activate.
@@ -141,6 +145,31 @@ enum ModelsSubcommand {
     Reconstruct(ModelsReconstructCommand),
     /// Derive one target-specific native cache from an immutable Generic root.
     Derive(ModelsDeriveCommand),
+}
+
+#[derive(clap::Args)]
+struct ModelsVerifyCommand {
+    /// Rehash every artifact byte and authenticate the container and manifest-bound identities.
+    #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
+    full: bool,
+    /// Existing Generic .fnlpq in a caller-controlled directory, stable throughout verification.
+    #[arg(long)]
+    model: PathBuf,
+    /// Canonical release manifest for this artifact.
+    #[arg(long)]
+    manifest: PathBuf,
+    /// Independently trusted standard SHA-256 of the exact release manifest bytes.
+    #[arg(long)]
+    manifest_sha256: String,
+    /// Modeled local verification workspace ceiling in MiB.
+    #[arg(long, default_value_t = 128)]
+    memory_mib: u64,
+    /// Cooperative deadline for the whole scan, including the manifest and container checks.
+    #[arg(long, default_value_t = 3600, value_parser = clap::value_parser!(u64).range(1..))]
+    timeout_seconds: u64,
+    /// Emit one canonical JSON verification receipt.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(clap::Args)]
@@ -524,6 +553,7 @@ fn cli_main_with_reader_and_terminal(
 
 fn run_models_command(command: ModelsSubcommand) -> ExitCode {
     match command {
+        ModelsSubcommand::Verify(command) => run_models_verify(command),
         ModelsSubcommand::Acquire(command) => run_models_acquire(command),
         ModelsSubcommand::DownloadParts(command) => run_models_download_parts(command),
         ModelsSubcommand::Reconstruct(command) => run_models_reconstruct(command),
@@ -531,15 +561,12 @@ fn run_models_command(command: ModelsSubcommand) -> ExitCode {
     }
 }
 
-/// Created once before runtime or file work and borrowed by every acquisition
-/// stage. A relative per-mirror timeout never resets this invocation deadline.
-#[cfg(feature = "asupersync-runtime")]
+/// A single deadline for every local verification or network acquisition stage.
 struct ModelsPullControl {
     deadline: std::time::Instant,
     expired: bool,
 }
 
-#[cfg(feature = "asupersync-runtime")]
 impl ModelsPullControl {
     fn new(timeout_seconds: u64) -> Option<Self> {
         if timeout_seconds == 0 { return None; }
@@ -554,11 +581,66 @@ impl ModelsPullControl {
     }
 }
 
-#[cfg(feature = "asupersync-runtime")]
 impl DecodeStepControl for ModelsPullControl {
     fn checkpoint(&mut self, _: usize) -> Option<DecodeCancellationKind> {
         self.checkpoint_at(std::time::Instant::now())
     }
+}
+
+fn run_models_verify(command: ModelsVerifyCommand) -> ExitCode {
+    let Some(mut control) = ModelsPullControl::new(command.timeout_seconds) else {
+        eprintln!("MODELS_VERIFY RESULT=REFUSED reason=invalid-invocation-deadline");
+        return ErrorCode::Usage.as_process_exit();
+    };
+    let Some(memory_bytes) = command.memory_mib.checked_mul(1024 * 1024) else {
+        eprintln!("MODELS_VERIFY RESULT=REFUSED reason=invalid-memory-mib");
+        return ErrorCode::Usage.as_process_exit();
+    };
+    // This standalone read-only command has exactly one operation and no model
+    // or transport resident. Admit its fixed workspace before opening either input.
+    if memory_bytes < LOCAL_RELEASE_WORKSPACE_RESERVE_BYTES {
+        eprintln!("MODELS_VERIFY RESULT=REFUSED stage=local-memory required_bytes={LOCAL_RELEASE_WORKSPACE_RESERVE_BYTES}");
+        return ErrorCode::AdmissionOrResourceLimit.as_process_exit();
+    }
+    let report = match verify_local_release_cache(
+        &command.manifest, &command.manifest_sha256, &command.model, |_| control.checkpoint(0),
+    ) {
+        Ok(Some(report)) => report,
+        Ok(None) => {
+            eprintln!("MODELS_VERIFY RESULT=FAIL reason=model-not-found");
+            return ErrorCode::ModelNotFound.as_process_exit();
+        }
+        Err(error) => {
+            eprintln!("MODELS_VERIFY RESULT=FAIL reason={error}");
+            return match error {
+                PullError::InvalidExpectedManifestDigest | PullError::InvalidPath(_) => ErrorCode::Usage,
+                _ => reconstruct_error_code(&error),
+            }.as_process_exit();
+        }
+    };
+    let line = if command.json {
+        let receipt = serde_json::json!({
+            "schema_version": 1, "event": "model_verified", "artifact_bytes": report.artifact_bytes,
+            "artifact_sha256": report.artifact_sha256, "release_manifest_sha256": report.release_manifest_sha256,
+            "logical_model_sha256": report.logical_model_sha256, "activation_authority": report.activation_authority,
+        });
+        match crate::canonjson::canonical_bytes(&receipt) {
+            Ok(bytes) => bytes,
+            Err(_) => return ErrorCode::Generic.as_process_exit(),
+        }
+    } else {
+        format!("Verified {} bytes. Artifact SHA-256 {}", report.artifact_bytes, report.artifact_sha256).into_bytes()
+    };
+    if control.checkpoint(0).is_some() {
+        eprintln!("MODELS_VERIFY RESULT=FAIL reason=invocation-deadline");
+        return ErrorCode::BudgetOrTimeout.as_process_exit();
+    }
+    let mut stdout = io::stdout().lock();
+    if stdout.write_all(&line).and_then(|()| stdout.write_all(b"\n")).and_then(|()| stdout.flush()).is_err() {
+        eprintln!("MODELS_VERIFY RESULT=FAIL reason=output-write-failed");
+        return ErrorCode::Generic.as_process_exit();
+    }
+    ExitCode::SUCCESS
 }
 
 fn run_models_acquire(command: ModelsAcquireCommand) -> ExitCode {

@@ -398,6 +398,50 @@ fn final_cache_refuses_symlinks_and_observed_path_replacement() {
     assert_eq!(fs::read(source).unwrap(), fixture.artifact);
 }
 
+#[test]
+fn models_verify_full_authenticates_offline_and_distinguishes_missing_corrupt_and_untrusted() {
+    let fixture = Fixture::new("verify-full-cli");
+    let pin = digest(&fs::read(&fixture.manifest_path).unwrap());
+    let artifact = fixture.root.join(LOGICAL_NAME);
+    let missing = fixture.root.join("absent.fnlpq");
+    fs::rename(&fixture.parts_dir, fixture.root.join("unavailable-parts")).unwrap();
+    let invoke = |model: &std::path::Path, checksum: &str, memory: &str| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_fnlp"))
+            .args(["models", "verify", "--full", "--json", "--model"])
+            .arg(model).arg("--manifest").arg(&fixture.manifest_path)
+            .args(["--manifest-sha256", checksum, "--memory-mib", memory])
+            .output().expect("run offline artifact verifier")
+    };
+    let output = invoke(&artifact, &pin, "128");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let receipt: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["event"], "model_verified");
+    assert_eq!(receipt["artifact_bytes"], fixture.artifact.len());
+    assert_eq!(receipt["artifact_sha256"], digest(&fixture.artifact));
+    assert_eq!(receipt["logical_model_sha256"], fixture.manifest.digests.logical_model_sha256);
+    assert_eq!(receipt["release_manifest_sha256"], pin);
+    assert_eq!(receipt["activation_authority"], false);
+    assert_eq!(fs::read(&artifact).unwrap(), fixture.artifact);
+    for (checksum, memory, expected) in [
+        (pin.as_str(), "128", 3),
+        (&"0".repeat(64), "128", 7),
+        ("invalid-pin", "128", 2),
+        (pin.as_str(), "127", 9),
+    ] {
+        let refused = invoke(&missing, checksum, memory);
+        assert_eq!(refused.status.code(), Some(expected));
+        assert!(refused.stdout.is_empty());
+        assert!(!missing.exists());
+    }
+    let mut corrupt = fixture.artifact.clone();
+    *corrupt.last_mut().unwrap() ^= 0x40;
+    fs::write(&artifact, &corrupt).unwrap();
+    let refused = invoke(&artifact, &pin, "128");
+    assert_eq!(refused.status.code(), Some(7));
+    assert!(refused.stdout.is_empty());
+    assert_eq!(fs::read(&artifact).unwrap(), corrupt);
+}
+
 #[cfg(feature = "asupersync-runtime")]
 #[test]
 fn models_acquire_reuses_verified_final_after_local_admission_without_parts_or_copy_work() {
