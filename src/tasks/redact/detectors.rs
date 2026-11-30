@@ -21,9 +21,18 @@ impl Default for RuleSet {
     }
 }
 impl RuleSet {
+    /// Keep existing policy digests and retained-job recipes reproducible.
+    pub fn profile(&self) -> &'static str {
+        if self.enabled.contains(&PiiKind::UsSsn) {
+            "ascii-contact-ip-luhn-iso-date-us-ssn-v1"
+        } else {
+            RULE_PROFILE
+        }
+    }
+
     pub fn validate(&self) -> Result<(), RedactError> {
         if self.enabled.iter().any(|kind| !matches!(kind, PiiKind::Email | PiiKind::Phone
-            | PiiKind::Url | PiiKind::IpAddress | PiiKind::CreditCard | PiiKind::Date)) {
+            | PiiKind::Url | PiiKind::IpAddress | PiiKind::CreditCard | PiiKind::Date | PiiKind::UsSsn)) {
             return Err(RedactError::InvalidOptions);
         }
         Ok(())
@@ -62,6 +71,7 @@ pub fn detect(source: &str, rules: &RuleSet, budget: RuleBudget) -> Result<Vec<D
     if rules.enabled.contains(&PiiKind::IpAddress) { scan.ips()?; }
     if rules.enabled.contains(&PiiKind::Phone) || rules.enabled.contains(&PiiKind::CreditCard) { scan.numbers(rules)?; }
     if rules.enabled.contains(&PiiKind::Date) { scan.dates()?; }
+    if rules.enabled.contains(&PiiKind::UsSsn) { scan.us_ssns()?; }
     scan.finish()
 }
 
@@ -180,6 +190,30 @@ impl Scan<'_> {
         }
         Ok(())
     }
+    /// SSA's structurally possible area, group and serial ranges. Match only
+    /// the conventional hyphenated form, bounded outside ASCII identifiers.
+    fn us_ssns(&mut self) -> Result<(), RedactError> {
+        let bytes = self.source.as_bytes();
+        let attached = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
+        for (start, candidate) in bytes.windows(11).enumerate() {
+            if candidate[3] != b'-' || candidate[6] != b'-' { continue; }
+            let end = start + candidate.len();
+            if start > 0 && attached(bytes[start - 1]) || bytes.get(end).copied().is_some_and(attached) {
+                continue;
+            }
+            let area = &candidate[..3];
+            let group = &candidate[4..6];
+            let serial = &candidate[7..];
+            if area.iter().chain(group).chain(serial).all(u8::is_ascii_digit)
+                && area != b"000" && area != b"666" && area[0] != b'9'
+                && group != b"00" && serial != b"0000"
+            {
+                self.push(start, end, PiiKind::UsSsn, Detector::UsSsnDashedV1)?;
+            }
+        }
+        Ok(())
+    }
+
     fn dates(&mut self) -> Result<(), RedactError> {
         let b = self.source.as_bytes();
         for start in 0..b.len().saturating_sub(9) {
@@ -273,6 +307,22 @@ mod tests {
             assert_eq!(s.scalar_end, source[..s.byte_end].chars().count());
         }
     }
+    #[test]
+    fn ssn_rule_is_opt_in_and_excludes_impossible_or_attached_forms() {
+        let rules = RuleSet { enabled: [PiiKind::UsSsn].into_iter().collect() };
+        let source = "上海 (219-09-9999), 000-12-3456 666-12-3456 900-12-3456 123-00-4567 123-45-0000 219099999 id219-09-9999 219-09-9999_x 1-219-09-9999";
+        let hits = detect(source, &rules, RuleBudget::default()).unwrap();
+        assert_eq!(hits.len(), 1);
+        let hit = &hits[0];
+        assert_eq!(hit.kind, PiiKind::UsSsn);
+        assert_eq!(hit.detector, Detector::UsSsnDashedV1);
+        assert_eq!(&source[hit.span.byte_start..hit.span.byte_end], "219-09-9999");
+        assert_eq!((hit.span.scalar_start, hit.span.scalar_end), (4, 15));
+        assert_eq!(RuleSet::default().profile(), RULE_PROFILE);
+        assert_ne!(rules.profile(), RULE_PROFILE);
+        assert!(!RuleSet::default().enabled.contains(&PiiKind::UsSsn));
+    }
+
     #[test]
     fn calendar_dates_are_validated_and_opt_in() {
         let source = "2024-02-29 2023-02-29 1900-02-29 2000-02-29";

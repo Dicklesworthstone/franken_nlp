@@ -8,7 +8,7 @@ use crate::{
     tasks::{ir::TaskBudget, ner::NerOptions, mapreduce::{ChunkLimits, ExecutionLimits, CHUNK_PROFILE},
         source_planning::{SourcePlanningLimits, SOURCE_PROMPT_VERSION,
             quantized::long::{Int8SourceMapLimits, INT8_SOURCE_MAP_EXECUTION}},
-        redact::{actions::ACTION_POLICY_VERSION, detectors::RULE_PROFILE, union::OVERLAP_POLICY,
+        redact::{actions::ACTION_POLICY_VERSION, union::OVERLAP_POLICY,
             corpus::LongRedactionBatchConfig, long::{LongRedactionConfig, LONG_REDACTION_EXECUTION},
             pseudonym::{PseudonymIdentity, PseudonymEncoding}, quantized::{Int8RedactionConfig, INT8_REDACTION_EXECUTION}}},
 };
@@ -126,7 +126,7 @@ impl RedactionJobRecipe {
             .ok_or(HostedError::Limits("redaction job complete verification work"))?;
         let recipe = Self { version: 1, dependency_scope: "item-local", execution: INT8_REDACTION_EXECUTION,
             prompt_version: SOURCE_PROMPT_VERSION, source_runtime: SOURCE_JSON_RUNTIME_VERSION,
-            action_version: ACTION_POLICY_VERSION, rule_version: RULE_PROFILE, overlap_version: OVERLAP_POLICY,
+            action_version: ACTION_POLICY_VERSION, rule_version: config.request.rules.profile(), overlap_version: OVERLAP_POLICY,
             detector: DetectorRecipe::Short(ShortDetector { ner: ner.clone(), per_pass: *per_pass, planning: (*planning).into(),
                 max_model_work: *max_model_work, mask_limits: (*mask_limits).into(),
                 mask_visits_per_pass: *mask_visits_per_pass, max_mask_visits: *max_mask_visits, max_result_bytes: *max_result_bytes }),
@@ -147,7 +147,7 @@ impl RedactionJobRecipe {
         }
         let recipe = Self { version: 1, dependency_scope: "item-local", execution: LONG_REDACTION_EXECUTION,
             prompt_version: SOURCE_PROMPT_VERSION, source_runtime: SOURCE_JSON_RUNTIME_VERSION,
-            action_version: ACTION_POLICY_VERSION, rule_version: RULE_PROFILE, overlap_version: OVERLAP_POLICY,
+            action_version: ACTION_POLICY_VERSION, rule_version: config.request.rules.profile(), overlap_version: OVERLAP_POLICY,
             detector: DetectorRecipe::Long(LongDetector { ner: ner.clone(), per_chunk: *per_chunk,
                 planning: (*planning).into(), mapping: (*mapping).into(), max_result_bytes: *max_result_bytes }),
             request: config.request.clone(), max_model_work: config.max_model_work, max_mask_visits: config.max_mask_visits,

@@ -12,12 +12,12 @@ use source::{SourceHostArgs, prefill::SourcePrefillArgs};
 #[derive(Clone, Copy, Eq, PartialEq, ValueEnum)]
 pub(super) enum Action { Mask, Placeholder, Pseudonymize }
 #[derive(Clone, Copy, Eq, PartialEq, ValueEnum)]
-pub(super) enum Rule { Email, Phone, Url, IpAddress, CreditCard, Date }
+pub(super) enum Rule { Email, Phone, Url, IpAddress, CreditCard, Date, UsSsn }
 impl Rule {
     pub(super) fn kind(self) -> PiiKind {
         match self { Self::Email => PiiKind::Email, Self::Phone => PiiKind::Phone,
             Self::Url => PiiKind::Url, Self::IpAddress => PiiKind::IpAddress,
-            Self::CreditCard => PiiKind::CreditCard, Self::Date => PiiKind::Date }
+            Self::CreditCard => PiiKind::CreditCard, Self::UsSsn => PiiKind::UsSsn, Self::Date => PiiKind::Date }
     }
 }
 

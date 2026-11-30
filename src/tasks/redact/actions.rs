@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use crate::{canonjson, execution_identity::Sha256Digest, tasks::ner::EntityType};
-use super::{PiiKind, RedactError, detectors::{RuleSet, RULE_PROFILE},
+use super::{PiiKind, RedactError, detectors::RuleSet,
     pseudonym::{PseudonymIdentity, Pseudonyms}, union::{DetectedDocument, RedactionRegion, OVERLAP_POLICY}};
 
 pub const ACTION_POLICY_VERSION: &str = "redact-mask-placeholder-pseudonym-v1";
@@ -178,12 +178,12 @@ pub fn apply(document: &DetectedDocument<'_>, policy: &ActionPolicy, context: Op
         old = region.span.byte_end;
     }
     text.push_str(&document.source[old..]);
-    let binding = PolicyBinding { rule_profile: RULE_PROFILE, overlap_policy: OVERLAP_POLICY,
+    let binding = PolicyBinding { rule_profile: document.rule_set.profile(), overlap_policy: OVERLAP_POLICY,
         action_version: ACTION_POLICY_VERSION, policy, rules: &document.rule_set, model_types: &document.model_types,
         pseudonyms: context.map(Pseudonyms::identity), budget };
     let policy_digest = Sha256Digest::of_bytes(&canonjson::canonical_bytes(&binding).map_err(|_| RedactError::Serialization)?);
     let result = RedactionResult { schema_version: 1, task_spec_version: "redact-v1".to_owned(), text,
-        rule_profile: RULE_PROFILE.to_owned(), rules: document.rule_set.clone(), model_types: document.model_types.clone(),
+        rule_profile: document.rule_set.profile().to_owned(), rules: document.rule_set.clone(), model_types: document.model_types.clone(),
         overlap_policy: OVERLAP_POLICY.to_owned(), action_policy: ACTION_POLICY_VERSION.to_owned(), policy_digest,
         detection_count: document.detection_count, region_count: document.regions.len(),
         pseudonym_identity: context.map(|c| c.identity().clone()), edits, verification: VerificationStatus::NotRequested };

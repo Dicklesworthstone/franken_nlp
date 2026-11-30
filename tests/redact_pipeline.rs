@@ -67,3 +67,16 @@ fn original_and_output_map_coordinates_are_utf8_safe() {
         assert_eq!(result.text()[..edit.output_byte_end].chars().count(), edit.output_scalar_end);
     }
 }
+
+#[test]
+fn explicit_us_ssn_policy_verifies_and_reports_its_detector() {
+    let mut request = RedactionRequest::default();
+    request.rules.enabled = [PiiKind::UsSsn].into_iter().collect();
+    request.actions.include_map = true;
+    let result = redact_rules("ID (219-09-9999).", &request, None).unwrap();
+    assert_eq!(result.text(), "ID ([redacted:us_ssn]).");
+    assert_eq!(result.verification(), VerificationStatus::CleanDeclaredUnion);
+    assert!(result.edits()[0].original.detectors.contains(
+        &franken_nlp::tasks::redact::Detector::UsSsnDashedV1));
+    assert!(!canonjson::canonical_string(&result).unwrap().contains("219-09-9999"));
+}

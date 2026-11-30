@@ -18,6 +18,13 @@ people, organizations or locations. The default rules are email, phone, URL,
 IP address and Luhn-valid credit-card shapes. Dates are opt-in. The versioned
 rules do not normalize or universally catch Unicode obfuscations.
 
+Add `us-ssn` to `--rules` to recognize stand-alone ASCII `AAA-GG-SSSS`
+values. For example, `--rules email,us-ssn` selects both detectors. JSON rule
+sets use `us_ssn`. The detector excludes impossible area, group, and serial
+numbers. It leaves undashed identifiers outside its scope. A match describes
+the format and carries no evidence of issuance. See the [SSA assignment
+rules](https://www.ssa.gov/employer/randomizationfaqs.html).
+
 The default action is `placeholder`; `mask` and `pseudonymize` are also
 implemented. Verification reruns the selected rules on the transformed text by
 default; `--verify` makes that intent explicit. `--no-verify` is an explicit

@@ -21,7 +21,7 @@ use super::{Int4RedactionError, check_model,
     long::{Int4DocumentRedactor, Int4LongRedactionConfig, Int4LongRedactionError,
         Int4LongRedactionPreflight, Int4LongRedactionRun, Int4LongRedactionStage, INT4_LONG_REDACTION_EXECUTION}};
 use super::super::{RedactError, RedactionRequest,
-    actions::{VerificationStatus, ACTION_POLICY_VERSION}, detectors::RULE_PROFILE,
+    actions::{VerificationStatus, ACTION_POLICY_VERSION},
     pseudonym::Pseudonyms, union::OVERLAP_POLICY};
 pub use crate::batch::extract::grouped_int4::{
     Int4ExtractionAdmission as Int4RedactionAdmission,
@@ -346,7 +346,7 @@ fn validate_result(output: &Int4LongRedactionRun, original: Int4LongRedactionPre
             "clean_scan_and_pseudonyms_are_not_anonymization"]
         || output.original.preflight != original || output.verification.is_some() != config.request.verify
         || output.result.schema_version != 1 || output.result.task_spec_version != "redact-v1"
-        || output.result.rule_profile != RULE_PROFILE || output.result.rules != config.request.rules
+        || output.result.rule_profile != config.request.rules.profile() || output.result.rules != config.request.rules
         || output.result.overlap_policy != OVERLAP_POLICY || output.result.action_policy != ACTION_POLICY_VERSION
         || output.result.verification() != expected || output.result.region_count() > config.request.edit_budget.max_regions
         || output.result.text().len() > config.request.edit_budget.max_output_bytes

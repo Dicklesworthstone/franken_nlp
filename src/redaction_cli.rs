@@ -16,11 +16,11 @@ use crate::{canonjson, error::ErrorCode, tasks::redact::{
 #[derive(Clone, Copy, Eq, PartialEq, ValueEnum)]
 enum Action { Mask, Placeholder, Pseudonymize }
 #[derive(Clone, Copy, ValueEnum)]
-enum Rule { Email, Phone, Url, IpAddress, CreditCard, Date }
+enum Rule { Email, Phone, Url, IpAddress, CreditCard, Date, UsSsn }
 impl Rule {
     fn kind(self) -> PiiKind { match self {
         Self::Email => PiiKind::Email, Self::Phone => PiiKind::Phone, Self::Url => PiiKind::Url,
-        Self::IpAddress => PiiKind::IpAddress, Self::CreditCard => PiiKind::CreditCard, Self::Date => PiiKind::Date,
+        Self::IpAddress => PiiKind::IpAddress, Self::CreditCard => PiiKind::CreditCard, Self::UsSsn => PiiKind::UsSsn, Self::Date => PiiKind::Date,
     } }
 }
 
