@@ -1,7 +1,7 @@
 # Explicit grouped-INT4 prompt prefill
 
 `fnlp candidate source-int4 generate`, `chat`, `classify`, `sentiment`,
-`judge`, `extract`, `ner`, `keyphrases`, `summarize` and `answer` accept
+`judge`, `extract`, `ner`, `keyphrases`, `summarize`, `answer` and `redact` accept
 `--prefill-rows N` for bounded layer-major prompt execution. Each row is one
 prompt position within a single task; scored tasks group each independent
 head's prompt. The value is 1 through
@@ -125,11 +125,28 @@ and the CLI and host reserve the extra scratch once. See
 [structured cohort packing](int4-structured-cohorts.md#packed-prompt-and-feedback-passes)
 for the schedule, memory quote and ordered delivery contract.
 
-Maps, complete-document retained jobs, resolution, redaction and
-semantic extraction keep their existing prompt schedules and reject this option,
-including programmatically constructed requests. Their independent
-document/head/chunk cohort options remain separate. Generation/chat retain
-their existing packed batch and corpus interfaces.
+Complete `ner-map`, `keyphrases-map` (including exact global ranking), cited
+`summarize-map` and independent `answer-map` also accept bounded prompt rows,
+alone or with persistent workers. Both input encodings retain the original
+complete-document work and evidence contracts. See
+[complete-source prompt execution](source-int4-cli.md#bounded-prompt-rows-for-complete-source-documents)
+for supported modes, memory admission and native/hosted APIs.
+
+`redact`, `redact-document`, `redact-corpus` and `redact-job start|resume`
+accept bounded prompt rows with serial compute or persistent workers. The
+same policy applies to original detection and the fresh edited-source scan;
+changing an invocation's prompt rows or workers on authenticated resume does
+not renew spent work or alter its semantic recipe. See
+[document redaction](candidate-document-redaction.md),
+[redaction streams](candidate-redaction-corpus.md) and
+[retained redaction](candidate-redaction-jobs.md).
+
+Extraction maps, semantic extraction, resolution, dependent source synthesis,
+hierarchies, and general source corpora/complete-document retained source jobs
+keep their existing prompt schedules and reject this option, including
+programmatically constructed requests. Independent document/head/chunk cohort
+options retain their own admission rules. Generation/chat retain their existing
+packed batch and corpus interfaces.
 
 ### Independent extraction and source streams
 
@@ -397,6 +414,13 @@ The explicit alternatives are:
 - `NlpEngine::execute_int4_extract_layer_major` and
   `execute_int4_source_task_layer_major` admit the full declared extra prompt
   scratch with the original native allocation and guarded semantic output.
+- `PreparedInt4SourceMap` exposes layer-major map, exact keyphrase ranking and
+  cited-summary methods; `PreparedInt4Question` exposes the independent-answer
+  counterpart. Hosted `map_int4_source_layer_major`,
+  `reduce_int4_keyphrases_document_layer_major`,
+  `summarize_int4_source_layer_major` and `answer_int4_document_layer_major`
+  have matching `_layer_major_with_threads` variants. All retain complete-map
+  admission and one cumulative document work envelope.
 
 Lower-level limits describe payload ceilings; they are not a substitute for a
 resource-domain reservation. The hosted method shares one implementation with

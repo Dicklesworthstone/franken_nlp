@@ -23,6 +23,8 @@ impl<T: std::borrow::Borrow<SourceQuestion>> Int4SourceMapConfig<T> {
 struct QuestionAdmission {
     input: Charged<SourceMapInput<SourceQuestion>>,
     required: Int4MemoryRequirement,
+    scratch_bytes: u64,
+    prefill: Option<Int4PrefillLimits>,
     lease: EngineLease,
 }
 
@@ -45,6 +47,21 @@ impl NlpEngine {
             execute_question(admission, model.weights(), kernel, control, None)
         })
     }
+    /// Prefill every nonblank passage in bounded token rows while retaining
+    /// every independent answer, abstention and whitespace span in source order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn answer_int4_document_layer_major(&self, model: &ResidentInt4, source: String,
+        planner: Arc<SourceTaskPlanner>, vocabulary: Arc<ExtractionVocabulary>,
+        config: Int4SourceMapConfig<SourceQuestion>, kernel: PackedInt4Kernel,
+        prefill: Int4PrefillLimits, cancellation: CancellationToken)
+        -> Result<HostedOutput<Int4QuestionRun>, HostedError> {
+        let run = config.native.run;
+        let admission = admit_question_scheduled(self, model, source, planner, vocabulary, config, Some(prefill))?;
+        let model = model.clone();
+        dispatch::run(self, run, cancellation, move |control| {
+            execute_question(admission, model.weights(), kernel, control, None)
+        })
+    }
 
     /// Use one persistent numerical team across every nonblank document
     /// chunk. The same immutable question, exact source spans and complete
@@ -56,12 +73,32 @@ impl NlpEngine {
         config: Int4SourceMapConfig<SourceQuestion>, kernel: PackedInt4Kernel,
         compute_threads: usize, cancellation: CancellationToken)
         -> Result<HostedInt4TeamResult<Int4QuestionRun>, HostedError> {
+        self.answer_int4_document_scheduled_with_threads(model, source, planner, vocabulary,
+            config, kernel, compute_threads, None, cancellation)
+    }
+    /// One persistent batch-capable team serves prompt rows and decoding
+    /// across all passages under the original complete-document allowances.
+    #[allow(clippy::too_many_arguments)]
+    pub fn answer_int4_document_layer_major_with_threads(&self, model: &ResidentInt4, source: String,
+        planner: Arc<SourceTaskPlanner>, vocabulary: Arc<ExtractionVocabulary>,
+        config: Int4SourceMapConfig<SourceQuestion>, kernel: PackedInt4Kernel,
+        compute_threads: usize, prefill: Int4PrefillLimits, cancellation: CancellationToken)
+        -> Result<HostedInt4TeamResult<Int4QuestionRun>, HostedError> {
+        self.answer_int4_document_scheduled_with_threads(model, source, planner, vocabulary,
+            config, kernel, compute_threads, Some(prefill), cancellation)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn answer_int4_document_scheduled_with_threads(&self, model: &ResidentInt4, source: String,
+        planner: Arc<SourceTaskPlanner>, vocabulary: Arc<ExtractionVocabulary>,
+        config: Int4SourceMapConfig<SourceQuestion>, kernel: PackedInt4Kernel,
+        compute_threads: usize, prefill: Option<Int4PrefillLimits>, cancellation: CancellationToken)
+        -> Result<HostedInt4TeamResult<Int4QuestionRun>, HostedError> {
         dispatch::preflight_int4_team(self, config.native.run, compute_threads)?;
-        team::team_requirements(&config, model.model_identity().group_width(), compute_threads)?;
+        team::scheduled_team_requirements(&config, model.model_identity().group_width(), compute_threads, prefill)?;
         let run = config.native.run;
-        let admission = admit_question(self, model, source, planner, vocabulary, config)?;
-        dispatch::run_int4_team(self, run, cancellation, model.clone(), compute_threads,
-            kernel, move |weights, control, team| {
+        let admission = admit_question_scheduled(self, model, source, planner, vocabulary, config, prefill)?;
+        dispatch::run_int4_prefill_team(self, run, cancellation, model.clone(), compute_threads,
+            kernel, prefill.map_or(1, |limits| limits.max_batch_rows), move |weights, control, team| {
                 let output = execute_question(admission, weights, kernel, control, Some(&mut *team))?;
                 // The native engine has released its executor borrow. The
                 // dispatcher joins this same team before exposing the result.
@@ -74,23 +111,32 @@ impl NlpEngine {
 fn admit_question(host: &NlpEngine, model: &ResidentInt4, source: String,
     planner: Arc<SourceTaskPlanner>, vocabulary: Arc<ExtractionVocabulary>,
     config: Int4SourceMapConfig<SourceQuestion>) -> Result<QuestionAdmission, HostedError> {
+    admit_question_scheduled(host, model, source, planner, vocabulary, config, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn admit_question_scheduled(host: &NlpEngine, model: &ResidentInt4, source: String,
+    planner: Arc<SourceTaskPlanner>, vocabulary: Arc<ExtractionVocabulary>,
+    config: Int4SourceMapConfig<SourceQuestion>, prefill: Option<Int4PrefillLimits>)
+    -> Result<QuestionAdmission, HostedError> {
     dispatch::preflight(host, config.native.run)?;
     if !Arc::ptr_eq(host.resources(), model.resources()) { return Err(HostedError::ResourceDomain); }
     constrained_int4::check_model(&config.identity, model.model_identity())
         .map_err(|_| HostedError::ModelIdentity)?;
     let required = question_requirements(&config, source.len(), model.model_identity().group_width(), &planner)?;
+    let scratch_bytes = document_scratch_bytes(&config, required, prefill)?;
     let bytes = input_bytes(source.capacity(), &config)?;
     let lease = host.resources().acquire_lease();
     let input = allocate(Pending::reserve(&lease, MemoryClass::JobBuffers, bytes)?,
         || Ok(SourceMapInput { source, planner, vocabulary, config }))?;
-    Ok(QuestionAdmission { input, required, lease })
+    Ok(QuestionAdmission { input, required, scratch_bytes, prefill, lease })
 }
 
 fn execute_question<'weights>(admission: QuestionAdmission, weights: &'weights Int4ModelWeights,
     kernel: PackedInt4Kernel, control: &mut RunControl,
     team: Option<&'weights mut (dyn Int4ProjectionExecutor + 'weights)>)
     -> Result<HostedOutput<Int4QuestionRun>, HostedError> {
-    let QuestionAdmission { input, required, lease } = admission;
+    let QuestionAdmission { input, required, scratch_bytes, prefill, lease } = admission;
     let config = &input.value.config;
     let width = weights.group_width();
     checkpoint(control)?;
@@ -120,8 +166,7 @@ fn execute_question<'weights>(admission: QuestionAdmission, weights: &'weights I
         admitted.push(identity.clone());
     }
     let kv = Pending::reserve(&lease, MemoryClass::KvPages, required.kv_bytes)?;
-    let scratch = Pending::reserve(&lease, MemoryClass::ActivationScratch,
-        sum(&[required.rope_bytes, required.scratch_payload_bound, config.native.allocator_reserve_bytes])?)?;
+    let scratch = Pending::reserve(&lease, MemoryClass::ActivationScratch, scratch_bytes)?;
     let mut engine = allocate_native(kv, scratch, || {
         let engine = StrictInt4Engine::new(weights, config.native.context_tokens, Int4MemoryBudget {
             max_kv_bytes: required.kv_bytes, max_rope_bytes: required.rope_bytes,
@@ -133,8 +178,11 @@ fn execute_question<'weights>(admission: QuestionAdmission, weights: &'weights I
         }
     })?;
     let result = allocate(output, || {
-        let result = prepared.execute_with_control(&admitted,
-            &mut engine.value, &input.value.vocabulary, control).map_err(map_error)?;
+        let result = match prefill {
+            None => prepared.execute_with_control(&admitted, &mut engine.value, &input.value.vocabulary, control),
+            Some(prefill) => prepared.execute_layer_major_with_control(&admitted, &mut engine.value,
+                &input.value.vocabulary, prefill, control),
+        }.map_err(map_error)?;
         expected.verify_completed_with_control(&result, control).map_err(map_error)?;
         check_clean(&engine.value)?;
         checkpoint(control)?;

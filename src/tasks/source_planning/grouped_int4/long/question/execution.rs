@@ -1,6 +1,7 @@
 //! One real grouped-INT4 engine, complete admission and independently lifted evidence.
 use super::*;
-use super::super::execution::{SourceDriver, NativeDriver, check_run};
+use super::super::execution::{SourceDriver, NativeDriver, PrefillDriver, check_run};
+use crate::native_engine::strict_int4::prefill::Int4PrefillLimits;
 
 impl PreparedInt4Question<'_> {
     pub(super) fn check_plans(&self, admitted: &[ExecutionIdentity]) -> Result<(), Int4SourceMapError> {
@@ -47,6 +48,18 @@ impl PreparedInt4Question<'_> {
         checkpoint(control)?;
         let limits = self.mapping;
         self.execute_with_driver(admitted, NativeDriver { engine, vocabulary, control, limits })
+    }
+    /// Apply bounded prompt rows to every nonblank passage. Blank ranges,
+    /// independent answers and abstentions keep their original source order.
+    pub fn execute_layer_major_with_control<C: DecodeStepControl>(self, admitted: &[ExecutionIdentity],
+        engine: &mut StrictInt4Engine<'_>, vocabulary: &ExtractionVocabulary,
+        prefill: Int4PrefillLimits, control: &mut C) -> Result<Int4QuestionRun, Int4SourceMapError> {
+        checkpoint(control)?;
+        prefill.validate().map_err(Int4JsonError::from).map_err(Int4SourceError::from)?;
+        let limits = self.mapping;
+        self.execute_with_driver(admitted, PrefillDriver {
+            native: NativeDriver { engine, vocabulary, control, limits }, prefill,
+        })
     }
     // Private fixture seam. All public execution uses the native INT4 driver.
     pub(super) fn execute_with_driver<D: SourceDriver>(self, admitted: &[ExecutionIdentity], mut driver: D)

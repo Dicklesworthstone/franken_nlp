@@ -1,6 +1,7 @@
 use super::*;
 
 mod hierarchy_cohorts;
+mod prefill;
 
 pub(super) fn command(kind: Kind, extra: &[&str]) -> Int4Command {
     let name = match kind { Kind::Ner => "ner-map", Kind::Keyphrases => "keyphrases-map",
@@ -63,8 +64,11 @@ fn persistent_source_teams_price_one_workspace_without_changing_document_authori
                 assert_eq!(threaded.source.budget(&args, limits.common), serial.source.budget(&args, original.common));
                 assert!(limits.common.minimum_memory_bytes >= original.common.minimum_memory_bytes);
                 assert!(limits.common.minimum_memory_bytes <= original.common.minimum_memory_bytes + workspace);
-                assert!(threaded.validate_corpus(&args).is_err());
-                assert!(threaded.validate_document_job(&args, false).is_err());
+                for population in [threaded.validate_corpus(&args).unwrap(),
+                    threaded.validate_document_job(&args, false).unwrap()] {
+                    assert_eq!(population.common.compute, limits.common.compute);
+                    assert!(population.common.prefill.is_none());
+                }
                 args.memory_mib = limits.common.minimum_memory_bytes.saturating_sub(1) / MIB;
                 assert!(threaded.validate(&args).is_err());
                 args.memory_mib = limits.common.minimum_memory_bytes.div_ceil(MIB);
@@ -108,8 +112,11 @@ fn question_teams_keep_one_encoder_ledger_and_the_complete_private_request_autho
             assert_eq!(admitted.common.preparation_bytes, original.common.preparation_bytes);
             assert_eq!(admitted.encoding, original.encoding);
             if threads > 1 {
-                assert!(team.validate_corpus(&args).is_err());
-                assert!(team.validate_document_job(&args, false).is_err());
+                for population in [team.validate_corpus(&args).unwrap(),
+                    team.validate_document_job(&args, false).unwrap()] {
+                    assert_eq!(population.common.compute, admitted.common.compute);
+                    assert!(population.common.prefill.is_none());
+                }
             }
             args.memory_mib = admitted.common.minimum_memory_bytes.saturating_sub(1) / MIB;
             assert!(team.validate(&args).is_err());
@@ -166,8 +173,11 @@ fn neural_source_teams_reserve_one_workspace_across_discovery_and_all_evidence_p
                 assert!(admitted.common.minimum_memory_bytes >= original.common.minimum_memory_bytes);
                 assert!(admitted.common.minimum_memory_bytes <= original.common.minimum_memory_bytes + workspace);
                 if width > 1 {
-                    assert!(team.validate_corpus(&args).is_err());
-                    assert!(team.validate_document_job(&args, false).is_err());
+                    for population in [team.validate_corpus(&args).unwrap(),
+                        team.validate_document_job(&args, false).unwrap()] {
+                        assert_eq!(population.common.compute, admitted.common.compute);
+                        assert!(population.common.prefill.is_none());
+                    }
                 }
                 args.memory_mib = admitted.common.minimum_memory_bytes.saturating_sub(1) / MIB;
                 assert!(team.validate(&args).is_err());
@@ -708,7 +718,7 @@ fn explicit_group_width_remains_native_and_free_text_switches_cannot_leak() {
     args.group_width = 128; let large = map.validate(&args).unwrap();
     assert_eq!(small.mapping.max_model_work, large.mapping.max_model_work);
     assert!(small.common.load.groups > large.common.load.groups);
-    for flags in [vec!["--max-output-bytes", "65536"], vec!["--prefill-rows", "1"],
+    for flags in [vec!["--max-output-bytes", "65536"],
         vec!["--min-new-tokens", "0"], vec!["--logit-bias", "42=0"]] {
         let mut argv = vec!["candidate", "source-int4", "ner-map", "--source-dir", "source",
             "--source-manifest", "manifest", "--memory-mib", "8192"];

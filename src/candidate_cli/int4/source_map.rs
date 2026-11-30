@@ -105,6 +105,7 @@ pub(super) fn definitions() -> Vec<clap::Command> {
         let command = encoding::definition(command);
         let details = command.get_after_long_help().map(|help| help.to_string()).unwrap_or_default();
         compute::definition(command)
+            .mut_arg("prefill_rows", |arg| arg.hide(false).help("Bound prompt rows per source chunk, 1..=64; composes with persistent workers for maps, exact reducers and independent answers. Not available with synthesis, hierarchy, cohorts or document populations"))
             .mut_arg("compute_threads", |arg| arg.help("Coordinator plus persistent INT4 row workers, 1..=64; one team spans every source chunk and the complete reducer. Extra worker scratch is admitted before IO. Cannot combine with chunk or hierarchy-group cohorts; runtime threads are additional"))
             .after_long_help(format!("{details}\n\n--compute-threads N forms one persistent output-row team across the complete NER, keyphrase, cited-summary or question-answering document. The default width of 1 keeps serial execution. Widths 2..64 retain each chunk's independent causal context, original-source evidence, and the complete-document native, mask and verification budgets. Byte-fallback and safe-bpe-v1 share the same team path and complete invocation encoding ledger. Exact summary and keyphrase reducers run after every chunk completes; independent QA preserves every answer, abstention and whitespace span. Explicit neural summary/answer synthesis and hierarchies retain the same team across discovery and every dependent evidence pass, with one admitted scratch allocation and the original complete-document ceilings. Neural synthesis and every hierarchy level share that same nonrenewable tokenizer ledger. Actual projection counts appear only in the optional compute receipt; worker count does not change semantic identity. Chunk cohorts, hierarchy-group cohorts, corpora and durable jobs retain their separate schedules."))
     }).collect()
@@ -177,7 +178,7 @@ impl MapArgs {
         self.question.as_ref().map_or(planning, |question| question.planning(planning))
     }
     pub(super) fn from_matches(kind: Kind, matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
-        Ok(Self { kind, source: source::SourceArgs::from_matches(matches)?,
+        Ok(Self { kind, source: source::SourceArgs::from_matches_with_prefill(matches)?,
             mapping: MappingArgs::from_arg_matches(matches)?,
             cohort_chunks: matches.try_get_one::<usize>("cohort_chunks").ok().flatten().copied(),
             cohort_hierarchy_groups: matches.try_get_one::<usize>("cohort_hierarchy_groups").ok().flatten().copied(),
@@ -204,7 +205,15 @@ impl MapArgs {
     fn validate_mode(&self, args: &Int4Args, map_only: bool, document_job: bool) -> Result<MapLimits, CandidateError> {
         let m = self.mapping;
         let threaded = args.compute.threads() != 1;
+        let prefill = args.prefill()?;
         if threaded && (self.cohort_chunks.is_some() || self.cohort_hierarchy_groups.is_some()) {
+            return Err(CandidateError::Arguments);
+        }
+        // Population and cohort execution own distinct native schedules. A
+        // shared command parser must not silently enable prompt prefill there.
+        if self.source.selected_rows()?.is_some()
+            || (prefill.is_some() && (document_job || self.cohort_chunks.is_some()
+                || self.cohort_hierarchy_groups.is_some())) {
             return Err(CandidateError::Arguments);
         }
         // QA always admits its full question/manifest/source envelope below.
@@ -215,8 +224,9 @@ impl MapArgs {
         // workspace and the complete-invocation ledger below.
         let mut storage = args.clone();
         storage.input_encoding = input_encoding::InputEncodingArgs::default();
-        let mut common = if threaded {
-            if storage.prefill()?.is_some() { return Err(CandidateError::Arguments); }
+        let mut common = if prefill.is_some() {
+            self.source.validate_population_with_threaded_prefill(&storage)?
+        } else if threaded {
             self.source.validate_batch_with_prefill(&storage)?
         } else { self.source.validate(&storage)? };
         if (self.kind == Kind::Answer) != self.question.is_some()
@@ -237,6 +247,11 @@ impl MapArgs {
             Some(question) => question.synthesis_limits(self.planning(args))?,
             None => None,
         };
+        // Dependent evidence passes retain their existing schedules until all
+        // of those paths carry the same prompt policy and reservation.
+        if prefill.is_some() && (synthesis.is_some() || question_synthesis.is_some()) {
+            return Err(CandidateError::Arguments);
+        }
         let hierarchy = match self.summary {
             Some(summary) => summary.synthesis.hierarchy()?,
             None => None,

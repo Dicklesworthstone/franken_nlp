@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     native_engine::{constrained_int4, lmhead::NANBEIGE_VOCAB_SIZE,
-        strict_int4::projection::Int4ProjectionExecutor},
+        strict_int4::{prefill::Int4PrefillLimits, projection::Int4ProjectionExecutor}},
     tasks::{ir::{PlanContext, TaskBudget},
         source_planning::{SourcePlanningLimits, SourceTaskPlanner,
             grouped_int4::long::{Int4SourceMapError, Int4SourceMapLimits, Int4SourceMapRun,
@@ -60,6 +60,8 @@ struct SourceMapInput<T = SourceMapTask> {
 struct DocumentAdmission {
     input: Charged<SourceMapInput>,
     required: Int4MemoryRequirement,
+    scratch_bytes: u64,
+    prefill: Option<Int4PrefillLimits>,
     lease: EngineLease,
 }
 
@@ -73,7 +75,7 @@ trait DocumentOperation: Send + 'static {
         -> Result<DocumentAllocation, HostedError>;
     fn execute(self, prepared: PreparedInt4SourceMap<'_>, admitted: &[ExecutionIdentity],
         engine: &mut StrictInt4Engine<'_>, vocabulary: &ExtractionVocabulary,
-        control: &mut RunControl) -> Result<Self::Output, HostedError>;
+        prefill: Option<Int4PrefillLimits>, control: &mut RunControl) -> Result<Self::Output, HostedError>;
 }
 struct DocumentAllocation { workspace_bytes: u64, output_bytes: u64, output_tokens: u64 }
 struct MapOperation;
@@ -90,9 +92,12 @@ impl DocumentOperation for MapOperation {
     }
     fn execute(self, prepared: PreparedInt4SourceMap<'_>, admitted: &[ExecutionIdentity],
         engine: &mut StrictInt4Engine<'_>, vocabulary: &ExtractionVocabulary,
-        control: &mut RunControl) -> Result<Self::Output, HostedError> {
+        prefill: Option<Int4PrefillLimits>, control: &mut RunControl) -> Result<Self::Output, HostedError> {
         let expected = prepared.preflight_metadata();
-        let result = prepared.execute_with_control(admitted, engine, vocabulary, control).map_err(map_error)?;
+        let result = match prefill {
+            None => prepared.execute_with_control(admitted, engine, vocabulary, control),
+            Some(prefill) => prepared.execute_layer_major_with_control(admitted, engine, vocabulary, prefill, control),
+        }.map_err(map_error)?;
         expected.verify_completed(&result).map_err(map_error)?;
         Ok(result)
     }
@@ -114,23 +119,46 @@ impl NlpEngine {
             execute_document(admitted, model.weights(), kernel, control, None, MapOperation)
         })
     }
+    /// Bound each chunk's prompt rows while preserving the complete source
+    /// map, independent contexts and one nonrenewable document work envelope.
+    #[allow(clippy::too_many_arguments)]
+    pub fn map_int4_source_layer_major(&self, model: &ResidentInt4, source: String,
+        planner: Arc<SourceTaskPlanner>, vocabulary: Arc<ExtractionVocabulary>,
+        config: Int4SourceMapConfig, kernel: PackedInt4Kernel, prefill: Int4PrefillLimits,
+        cancellation: CancellationToken) -> Result<HostedOutput<Int4SourceMapRun>, HostedError> {
+        let run = config.native.run;
+        let admitted = admit_document_scheduled(self, model, source, planner, vocabulary,
+            config, Some(prefill), &MapOperation)?;
+        let model = model.clone();
+        dispatch::run(self, run, cancellation, move |control| {
+            execute_document(admitted, model.weights(), kernel, control, None, MapOperation)
+        })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn admit_document<O: DocumentOperation>(host: &NlpEngine, model: &ResidentInt4, source: String,
     planner: Arc<SourceTaskPlanner>, vocabulary: Arc<ExtractionVocabulary>, config: Int4SourceMapConfig,
     operation: &O) -> Result<DocumentAdmission, HostedError> {
+    admit_document_scheduled(host, model, source, planner, vocabulary, config, None, operation)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn admit_document_scheduled<O: DocumentOperation>(host: &NlpEngine, model: &ResidentInt4, source: String,
+    planner: Arc<SourceTaskPlanner>, vocabulary: Arc<ExtractionVocabulary>, config: Int4SourceMapConfig,
+    prefill: Option<Int4PrefillLimits>, operation: &O) -> Result<DocumentAdmission, HostedError> {
     dispatch::preflight(host, config.native.run)?;
     if !Arc::ptr_eq(host.resources(), model.resources()) { return Err(HostedError::ResourceDomain); }
     constrained_int4::check_model(&config.identity, model.model_identity())
         .map_err(|_| HostedError::ModelIdentity)?;
     let required = map_requirements(&config, source.len(), model.model_identity().group_width(), &planner)?;
+    let scratch_bytes = document_scratch_bytes(&config, required, prefill)?;
     operation.validate(&config)?;
     let bytes = sum(&[source.capacity() as u64, config.preparation_reserve_bytes])?;
     let lease = host.resources().acquire_lease();
     let input = allocate(Pending::reserve(&lease, MemoryClass::JobBuffers, bytes)?,
         || Ok(SourceMapInput { source, planner, vocabulary, config }))?;
-    Ok(DocumentAdmission { input, required, lease })
+    Ok(DocumentAdmission { input, required, scratch_bytes, prefill, lease })
 }
 
 /// Both schedules use identical planning, source seals, work ledgers and final
@@ -141,7 +169,7 @@ fn execute_document<'weights, O: DocumentOperation>(admission: DocumentAdmission
     weights: &'weights Int4ModelWeights, kernel: PackedInt4Kernel, control: &mut RunControl,
     team: Option<&'weights mut (dyn Int4ProjectionExecutor + 'weights)>, operation: O)
     -> Result<HostedOutput<O::Output>, HostedError> {
-    let DocumentAdmission { input, required, lease } = admission;
+    let DocumentAdmission { input, required, scratch_bytes, prefill, lease } = admission;
     let config = &input.value.config;
     let width = weights.group_width();
     checkpoint(control)?;
@@ -167,8 +195,7 @@ fn execute_document<'weights, O: DocumentOperation>(admission: DocumentAdmission
         admitted.push(identity.clone());
     }
     let kv = Pending::reserve(&lease, MemoryClass::KvPages, required.kv_bytes)?;
-    let scratch = Pending::reserve(&lease, MemoryClass::ActivationScratch,
-        sum(&[required.rope_bytes, required.scratch_payload_bound, config.native.allocator_reserve_bytes])?)?;
+    let scratch = Pending::reserve(&lease, MemoryClass::ActivationScratch, scratch_bytes)?;
     let mut engine = allocate_native(kv, scratch, || {
         let engine = StrictInt4Engine::new(weights, config.native.context_tokens, Int4MemoryBudget {
             max_kv_bytes: required.kv_bytes, max_rope_bytes: required.rope_bytes,
@@ -180,7 +207,7 @@ fn execute_document<'weights, O: DocumentOperation>(admission: DocumentAdmission
         }
     })?;
     let result = allocate(output, || {
-        let result = operation.execute(prepared, &admitted, &mut engine.value, &input.value.vocabulary, control)?;
+        let result = operation.execute(prepared, &admitted, &mut engine.value, &input.value.vocabulary, prefill, control)?;
         check_clean(&engine.value)?;
         checkpoint(control)?;
         Ok(result)
@@ -191,6 +218,15 @@ fn execute_document<'weights, O: DocumentOperation>(admission: DocumentAdmission
     drop(reduction);
     drop(lease);
     Ok(GuardedOutput::new(result.value, result._memory))
+}
+
+fn document_scratch_bytes<T>(config: &Int4SourceMapConfig<T>, required: Int4MemoryRequirement,
+    prefill: Option<Int4PrefillLimits>) -> Result<u64, HostedError> {
+    if prefill.is_some() && config.mapping.reduction.map_batch_chunks != 1 {
+        return Err(HostedError::Limits("INT4 source document prefill requires serial chunk scheduling"));
+    }
+    prefill::with_extra_workspace(sum(&[required.rope_bytes, required.scratch_payload_bound,
+        config.native.allocator_reserve_bytes])?, prefill)
 }
 
 fn map_requirements(config: &Int4SourceMapConfig, source_bytes: usize, width: usize,
@@ -240,3 +276,5 @@ fn check_clean(engine: &StrictInt4Engine<'_>) -> Result<(), HostedError> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod prefill_tests;

@@ -287,8 +287,42 @@ fn parsed_workflow(route: &[&str], flags: &[&str]) -> Result<Int4Command, clap::
         else { panic!("wrong structured workflow dispatcher"); };
     Ok(command)
 }
+fn workflow_limits(command: &Int4Command) -> Result<Int4Limits, CandidateError> {
+    match &command.task {
+        Int4Task::ExtractBatch(options) => options.validate(&command.args).map(|limits| limits.common),
+        Int4Task::SourceBatch(options) => options.validate(&command.args).map(|limits| limits.common),
+        Int4Task::ScoredBatch(options) => options.validate(&command.args).map(|limits| limits.common),
+        Int4Task::ExtractMap(options) => options.validate(&command.args).map(|limits| limits.common),
+        Int4Task::SourceMap(options) => options.validate(&command.args).map(|limits| limits.common),
+        Int4Task::Semantic(options) => options.validate(&command.args),
+        Int4Task::Redact(options) => options.validate(&command.args).map(|limits| limits.common),
+        _ => panic!("composed structured workflow required"),
+    }
+}
+fn admitted_workflow_prefill(command: &Int4Command, rows: usize) -> Int4Limits {
+    let limits = workflow_limits(command).unwrap();
+    let prefill = limits.prefill.unwrap();
+    assert_eq!(prefill.max_batch_rows, rows);
+    assert_eq!(prefill.validate().unwrap(), Int4PrefillLimits::required_extra_scratch_bytes(rows).unwrap());
+    assert!(super::matches(&command.args, limits).unwrap());
+    assert_eq!(limits.compute, command.args.compute.admit_with_prefill(command.args.group_width, Some(prefill)).unwrap());
+    limits
+}
+fn workflow_refuses_before_io(mut command: Int4Command) {
+    assert!(matches!(workflow_limits(&command), Err(CandidateError::Arguments)));
+    match command.task {
+        Int4Task::ExtractBatch(options) =>
+            assert_eq!(options.execute_owned(command.args, NoRead, NoWrite), Err(CandidateError::Arguments)),
+        Int4Task::SourceBatch(options) =>
+            assert_eq!(options.execute_owned(command.args, NoRead, NoWrite), Err(CandidateError::Arguments)),
+        task => {
+            command.task = task;
+            assert_eq!(command.execute(&mut NoRead, &mut NoWrite), Err(CandidateError::Arguments));
+        }
+    }
+}
 #[test]
-fn structured_batch_map_redaction_and_semantic_workflows_keep_strict_prefill_boundaries() {
+fn structured_workflows_admit_supported_prefill_and_refuse_unwired_compositions() {
     let mut workflows = vec![
         ("extract-batch", vec!["--schema", "schema.json"]),
         ("extract-map", vec!["--schema", "schema.json"]),
@@ -303,58 +337,68 @@ fn structured_batch_map_redaction_and_semantic_workflows_keep_strict_prefill_bou
             if cohort && matches!(task, "extract-semantic" | "redact") { continue; }
             let mut flags = flags.clone();
             if cohort { flags.extend([if task.ends_with("-batch") { "--cohort-documents" } else { "--cohort-chunks" }, "2"]); }
-            for width in ["1", "4", "64"] {
-                let mut rejected = flags.clone(); rejected.extend(["--prefill-rows", width]);
-                if cohort && task.ends_with("-batch") {
-                    let explicit = parsed_workflow(&[task], &rejected).unwrap();
-                    let limits = match &explicit.task {
-                        Int4Task::ExtractBatch(options) => options.validate(&explicit.args).unwrap().common,
-                        Int4Task::SourceBatch(options) => options.validate(&explicit.args).unwrap().common,
-                        _ => panic!("structured cohort batch required"),
-                    };
-                    assert_eq!(limits.prefill.unwrap().max_batch_rows.to_string(), width);
-                    let mut programmatic = parsed_workflow(&[task], &flags).unwrap();
-                    programmatic.args.policy = explicit.args.policy;
-                    let limits = match &programmatic.task {
-                        Int4Task::ExtractBatch(options) => options.validate(&programmatic.args).unwrap().common,
-                        Int4Task::SourceBatch(options) => options.validate(&programmatic.args).unwrap().common,
-                        _ => panic!("structured cohort batch required"),
-                    };
-                    assert_eq!(limits.prefill.unwrap().max_batch_rows.to_string(), width);
+            let baseline = workflow_limits(&parsed_workflow(&[task], &flags).unwrap()).unwrap();
+            assert!(baseline.prefill.is_none());
+            let supported = !matches!(task, "extract-map" | "extract-semantic")
+                && (!cohort || task.ends_with("-batch"));
+            for rows in [1, 4, 64] {
+                let width = rows.to_string();
+                let mut selected = flags.clone(); selected.extend(["--prefill-rows", &width]);
+                let mut programmatic = parsed_workflow(&[task], &flags).unwrap();
+                programmatic.args.policy = parsed("generate", &["--prefill-rows", &width]).unwrap().args.policy;
+                if supported {
+                    let explicit = parsed_workflow(&[task], &selected).unwrap();
+                    let limits = admitted_workflow_prefill(&explicit, rows);
+                    assert_eq!(limits.native, baseline.native);
+                    assert_eq!(admitted_workflow_prefill(&programmatic, rows).minimum_memory_bytes,
+                        limits.minimum_memory_bytes);
+                    selected.extend(["--compute-threads", "2"]);
+                    let threaded = parsed_workflow(&[task], &selected).unwrap();
+                    if cohort {
+                        workflow_refuses_before_io(threaded);
+                    } else {
+                        let threaded = admitted_workflow_prefill(&threaded, rows);
+                        assert_eq!(threaded.compute.threads, 2);
+                        assert_eq!(threaded.native, baseline.native);
+                    }
                     continue;
                 }
-                assert!(parsed_workflow(&[task], &rejected).is_err());
-                let mut command = parsed_workflow(&[task], &flags).unwrap();
-                match &command.task {
-                    Int4Task::ExtractBatch(options) => { options.validate(&command.args).unwrap(); }
-                    Int4Task::SourceBatch(options) => { options.validate(&command.args).unwrap(); }
-                    Int4Task::ExtractMap(options) => { options.validate(&command.args).unwrap(); }
-                    Int4Task::SourceMap(options) => { options.validate(&command.args).unwrap(); }
-                    Int4Task::Semantic(options) => { options.validate(&command.args).unwrap(); }
-                    Int4Task::Redact(options) => { options.validate(&command.args).unwrap(); }
-                    _ => panic!("composed structured workflow required"),
+                if matches!(task, "extract-map" | "extract-semantic") {
+                    assert!(parsed_workflow(&[task], &selected).is_err());
+                } else {
+                    // Shared map parsing accepts the flag, but independent
+                    // chunk cohorts retain their distinct native schedule.
+                    workflow_refuses_before_io(parsed_workflow(&[task], &selected).unwrap());
                 }
-                command.args.policy = parsed("generate", &["--prefill-rows", width]).unwrap().args.policy;
-                match command.task {
-                    Int4Task::ExtractBatch(options) =>
-                        assert_eq!(options.execute_owned(command.args, NoRead, NoWrite), Err(CandidateError::Arguments)),
-                    Int4Task::SourceBatch(options) =>
-                        assert_eq!(options.execute_owned(command.args, NoRead, NoWrite), Err(CandidateError::Arguments)),
-                    task => {
-                        command.task = task;
-                        assert_eq!(command.execute(&mut NoRead, &mut NoWrite), Err(CandidateError::Arguments));
-                    }
-                }
+                workflow_refuses_before_io(programmatic);
             }
         }
     }
 }
 #[test]
-fn packed_streams_refuse_one_off_selected_policy_even_for_programmatic_composition() {
+fn packed_streams_admit_their_selected_policy_and_refuse_one_off_policy_injection() {
     for task in STRUCTURED_TASKS {
         let name = format!("{task}-batch");
         let mut flags = vec!["--cohort-documents", "2", "--prefill-rows", "1"];
         if task == "extract" { flags.extend(["--schema", "schema.json"]); }
+        let mut supported = flags.clone(); supported.extend(["--max-selected-rows", "7"]);
+        let explicit = parsed_workflow(&[&name], &supported).unwrap();
+        admitted_workflow_prefill(&explicit, 1);
+        let selected_rows = match &explicit.task {
+            Int4Task::ExtractBatch(batch) => batch.validate(&explicit.args).unwrap().selected_rows,
+            Int4Task::SourceBatch(batch) => batch.validate(&explicit.args).unwrap().selected_rows,
+            _ => panic!("structured batch required"),
+        };
+        assert_eq!(selected_rows.unwrap().max_rows_per_step, 7);
+        for cap in ["0", "166145"] {
+            let mut invalid = flags.clone(); invalid.extend(["--max-selected-rows", cap]);
+            workflow_refuses_before_io(parsed_workflow(&[&name], &invalid).unwrap());
+        }
+        supported.extend(["--compute-threads", "2"]);
+        workflow_refuses_before_io(parsed_workflow(&[&name], &supported).unwrap());
+
+        // One-off and population projection policies have different owners.
+        // A valid stream flag must not authorize an injected one-off policy.
         let mut stream = parsed_workflow(&[&name], &flags).unwrap();
         let selected = parsed(task, &["--max-selected-rows", "7"]).unwrap();
         match (&mut stream.task, selected.task) {
@@ -370,34 +414,73 @@ fn packed_streams_refuse_one_off_selected_policy_even_for_programmatic_compositi
         }
     }
 }
+fn job_stops_before_io(command: Int4Command, code: &str) {
+    let mut diagnostics = Vec::new();
+    assert_ne!(command.run_owned(NoRead, NoWrite, &mut diagnostics), ExitCode::SUCCESS);
+    let report: serde_json::Value = serde_json::from_slice(&diagnostics).unwrap();
+    assert_eq!(report["code"], code);
+}
 #[test]
-fn retained_structured_jobs_refuse_prefill_before_key_schema_population_or_storage_io() {
+fn retained_structured_jobs_admit_prefill_while_document_jobs_keep_their_schedule() {
     let storage = ["--job-dir", "private/job", "--key-file", "private/key", "--limits", "limits.json",
-        "--job-id", "0123456789abcdef0123456789abcdef", "--store-results"];
+        "--job-id", "0123456789abcdef0123456789abcdef", "--store-results",
+        "--journal-memory-mib", "262145"];
+    // The deliberately excessive journal reservation is checked AFTER native
+    // prompt/worker admission, but before key/schema/population/storage IO.
+    // Its distinct error proves the actual owned route accepted the schedule.
     for operation in ["start", "resume"] {
-        let mut workflows = vec![
-            (vec!["extract-job", operation], vec!["--schema", "schema.json"]),
-            (vec!["extract-document-job", operation], vec!["--schema", "schema.json", "--cohort-chunks", "2"]),
-        ];
+        let mut workflows = vec![("extract-job", vec!["--schema", "schema.json"])];
         for task in ["ner-job", "keyphrases-job", "summarize-job", "answer-job"] {
-            workflows.push((vec![task, operation], vec![]));
+            workflows.push((task, vec![]));
         }
-        for task in ["ner", "keyphrases", "summarize", "answer"] {
-            let mut flags = vec!["--cohort-chunks", "2"];
-            if task == "answer" { flags.extend(["--question", "private-question.txt"]); }
-            workflows.push((vec!["document-job", operation, task], flags));
-        }
-        for (route, mut flags) in workflows {
+        for (task, mut flags) in workflows {
+            let route = [task, operation];
             flags.extend_from_slice(&storage);
-            for width in ["1", "4", "64"] {
-                let mut rejected = flags.clone(); rejected.extend(["--prefill-rows", width]);
-                assert!(parsed_workflow(&route, &rejected).is_err());
-                let mut command = parsed_workflow(&route, &flags).unwrap();
-                command.args.policy = parsed("generate", &["--prefill-rows", width]).unwrap().args.policy;
-                let mut diagnostics = Vec::new();
-                assert_ne!(command.run_owned(NoRead, NoWrite, &mut diagnostics), ExitCode::SUCCESS);
-                let report: serde_json::Value = serde_json::from_slice(&diagnostics).unwrap();
-                assert_eq!(report["code"], "invalid_job_options");
+            job_stops_before_io(parsed_workflow(&route, &flags).unwrap(), "job_memory_options");
+            for rows in [1, 4, 64] { for threads in ["1", "2"] {
+                let width = rows.to_string();
+                let mut selected = flags.clone(); selected.extend(["--compute-threads", threads]);
+                let mut programmatic = parsed_workflow(&route, &selected).unwrap();
+                selected.extend(["--prefill-rows", &width]);
+                let explicit = parsed_workflow(&route, &selected).unwrap();
+                assert_eq!(explicit.args.prefill().unwrap().unwrap().max_batch_rows, rows);
+                assert_eq!(explicit.args.compute.threads().to_string(), threads);
+                programmatic.args.policy = explicit.args.policy.clone();
+                job_stops_before_io(explicit, "job_memory_options");
+                job_stops_before_io(programmatic, "job_memory_options");
+            } }
+            for invalid in [["--prefill-rows", "0", "--compute-threads", "2"],
+                ["--prefill-rows", "65", "--compute-threads", "2"],
+                ["--prefill-rows", "4", "--compute-threads", "0"],
+                ["--prefill-rows", "4", "--compute-threads", "65"]] {
+                let mut rejected = flags.clone(); rejected.extend(invalid);
+                job_stops_before_io(parsed_workflow(&route, &rejected).unwrap(), "invalid_job_options");
+            }
+            let mut cohort = flags.clone(); cohort.extend(["--prefill-rows", "4", "--cohort-documents", "2"]);
+            assert!(parsed_workflow(&route, &cohort).is_err());
+        }
+        for cohort in [false, true] {
+            let mut documents = vec![(vec!["extract-document-job", operation], vec!["--schema", "schema.json"],
+                "extraction_document_job_memory")];
+            for task in ["ner", "keyphrases", "summarize", "answer"] {
+                let flags = if task == "answer" { vec!["--question", "private-question.txt"] } else { vec![] };
+                documents.push((vec!["document-job", operation, task], flags, "document_job_memory"));
+            }
+            for (route, mut flags, baseline_code) in documents {
+                flags.extend_from_slice(&storage);
+                if cohort { flags.extend(["--cohort-chunks", "2"]); }
+                job_stops_before_io(parsed_workflow(&route, &flags).unwrap(), baseline_code);
+                for width in ["1", "4", "64"] {
+                    let mut selected = flags.clone(); selected.extend(["--prefill-rows", width]);
+                    if route[0] == "extract-document-job" {
+                        assert!(parsed_workflow(&route, &selected).is_err());
+                    } else {
+                        job_stops_before_io(parsed_workflow(&route, &selected).unwrap(), "invalid_job_options");
+                    }
+                    let mut programmatic = parsed_workflow(&route, &flags).unwrap();
+                    programmatic.args.policy = parsed("generate", &["--prefill-rows", width]).unwrap().args.policy;
+                    job_stops_before_io(programmatic, "invalid_job_options");
+                }
             }
         }
     }
@@ -428,16 +511,25 @@ fn scored_populations_accept_bounded_prefill_while_resolution_keeps_its_existing
             command.args.policy = parsed("generate", &["--prefill-rows", &row]).unwrap().args.policy;
             assert_eq!(options.validate(&command.args).unwrap().common.prefill.unwrap().max_batch_rows, rows);
             for operation in ["start", "resume"] {
-                let job = parsed_job(operation, task, &["--prefill-rows", &row]).unwrap();
-                assert_eq!(job.args.prefill().unwrap().unwrap().max_batch_rows, rows);
-                // Combining a supported prompt width with a CPU team still
-                // fails at the actual owned route before private job IO.
-                let mut job = parsed_job(operation, task, &["--compute-threads", "2"]).unwrap();
-                job.args.policy = parsed("generate", &["--prefill-rows", &row]).unwrap().args.policy;
-                let mut diagnostics = Vec::new();
-                assert_ne!(job.run_owned(NoRead, NoWrite, &mut diagnostics), ExitCode::SUCCESS);
-                let report: serde_json::Value = serde_json::from_slice(&diagnostics).unwrap();
-                assert_eq!(report["code"], "invalid_job_options");
+                for threads in ["1", "2"] {
+                    // This storage check follows successful prompt/team
+                    // admission and stops before any private job IO.
+                    let job = parsed_job(operation, task, &["--prefill-rows", &row,
+                        "--compute-threads", threads, "--journal-memory-mib", "65537"]).unwrap();
+                    assert_eq!(job.args.prefill().unwrap().unwrap().max_batch_rows, rows);
+                    assert_eq!(job.args.compute.threads().to_string(), threads);
+                    job_stops_before_io(job, "score_job_memory");
+                    let mut job = parsed_job(operation, task, &["--compute-threads", threads,
+                        "--journal-memory-mib", "65537"]).unwrap();
+                    job.args.policy = parsed("generate", &["--prefill-rows", &row]).unwrap().args.policy;
+                    job_stops_before_io(job, "score_job_memory");
+                }
+                for threads in ["0", "65"] {
+                    let job = parsed_job(operation, task, &["--prefill-rows", &row,
+                        "--compute-threads", threads, "--journal-memory-mib", "65537"]).unwrap();
+                    job_stops_before_io(job, "invalid_job_options");
+                }
+                assert!(parsed_job(operation, task, &["--prefill-rows", &row, "--cohort-heads", "2"]).is_err());
             }
         }
         let mut command = parsed("resolve", &[]).unwrap();
@@ -448,6 +540,13 @@ fn scored_populations_accept_bounded_prefill_while_resolution_keeps_its_existing
         command.args.policy = parsed("generate", &["--prefill-rows", &row]).unwrap().args.policy;
         assert_eq!(command.execute(&mut NoRead, &mut NoWrite), Err(CandidateError::Arguments));
     }
+    for operation in ["start", "resume"] { for task in ["classify", "sentiment", "judge"] {
+        for row in ["0", "65"] {
+            let job = parsed_job(operation, task, &["--prefill-rows", row,
+                "--compute-threads", "2", "--journal-memory-mib", "65537"]).unwrap();
+            job_stops_before_io(job, "invalid_job_options");
+        }
+    } }
 }
 fn tamper_schedule(command: &mut Int4Command, limits: &mut Int4Limits, axis: usize) {
     match axis {

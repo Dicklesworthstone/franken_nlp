@@ -24,6 +24,23 @@ impl NlpEngine {
             execute_document(admitted, model.weights(), kernel, control, None, operation)
         })
     }
+    /// Prefill each independently scoped summary map in bounded token rows;
+    /// the exact complete candidate/evidence union and final cap stay shared.
+    #[allow(clippy::too_many_arguments)]
+    pub fn summarize_int4_source_layer_major(&self, model: &ResidentInt4, source: String,
+        planner: Arc<SourceTaskPlanner>, vocabulary: Arc<ExtractionVocabulary>,
+        config: Int4SourceMapConfig, summary: Int4SummaryLimits, kernel: PackedInt4Kernel,
+        prefill: Int4PrefillLimits, cancellation: CancellationToken)
+        -> Result<HostedOutput<Int4CorpusSummaryRun>, HostedError> {
+        let run = config.native.run;
+        let operation = SummaryOperation(summary);
+        let admitted = admit_document_scheduled(self, model, source, planner, vocabulary,
+            config, Some(prefill), &operation)?;
+        let model = model.clone();
+        dispatch::run(self, run, cancellation, move |control| {
+            execute_document(admitted, model.weights(), kernel, control, None, operation)
+        })
+    }
 }
 
 pub(super) struct SummaryOperation(pub(super) Int4SummaryLimits);
@@ -45,10 +62,13 @@ impl DocumentOperation for SummaryOperation {
     }
     fn execute(self, prepared: PreparedInt4SourceMap<'_>, admitted: &[ExecutionIdentity],
         engine: &mut StrictInt4Engine<'_>, vocabulary: &ExtractionVocabulary,
-        control: &mut RunControl) -> Result<Self::Output, HostedError> {
+        prefill: Option<Int4PrefillLimits>, control: &mut RunControl) -> Result<Self::Output, HostedError> {
         let expected = prepared.preflight_metadata();
-        let result = prepared.execute_summary_with_control(admitted, engine, vocabulary, self.0, control)
-            .map_err(summary_error)?;
+        let result = match prefill {
+            None => prepared.execute_summary_with_control(admitted, engine, vocabulary, self.0, control),
+            Some(prefill) => prepared.execute_summary_layer_major_with_control(admitted, engine,
+                vocabulary, self.0, prefill, control),
+        }.map_err(summary_error)?;
         expected.verify_summary_completed_with_limits(&result, self.0).map_err(summary_error)?;
         Ok(result)
     }

@@ -335,9 +335,14 @@ pub(super) fn execute(args: Int4Args, options: MapArgs, _admitted: MapLimits,
             let planner = Arc::new(planner);
             if let Some(aggregation) = limits.keyphrases {
                 if common.compute.threads > 1 {
-                    let result = engine.reduce_int4_keyphrases_document_with_threads(&model, text,
-                        Arc::clone(&planner), Arc::new(vocabulary), config, aggregation, common.kernel,
-                        common.compute.threads, cancellation).map_err(execution_error)?;
+                    let result = match common.prefill {
+                        None => engine.reduce_int4_keyphrases_document_with_threads(&model, text,
+                            Arc::clone(&planner), Arc::new(vocabulary), config, aggregation, common.kernel,
+                            common.compute.threads, cancellation),
+                        Some(prefill) => engine.reduce_int4_keyphrases_document_layer_major_with_threads(&model, text,
+                            Arc::clone(&planner), Arc::new(vocabulary), config, aggregation, common.kernel,
+                            common.compute.threads, prefill, cancellation),
+                    }.map_err(execution_error)?;
                     expected.verify_keyphrases_completed_with_limits(result.result(), aggregation)
                         .map_err(|_| CandidateError::Execution)?;
                     remaining()?;
@@ -353,8 +358,13 @@ pub(super) fn execute(args: Int4Args, options: MapArgs, _admitted: MapLimits,
                     publish_map(&provenance, &result.result().document, Some((&result.result().cohorts, chunks)),
                         &planner, limits.max_result_bytes + 4096, output, &publication)
                 } else {
-                    let result = engine.reduce_int4_keyphrases_document(&model, text, Arc::clone(&planner), Arc::new(vocabulary),
-                        config, aggregation, common.kernel, cancellation).map_err(execution_error)?;
+                    let result = match common.prefill {
+                        None => engine.reduce_int4_keyphrases_document(&model, text, Arc::clone(&planner), Arc::new(vocabulary),
+                            config, aggregation, common.kernel, cancellation),
+                        Some(prefill) => engine.reduce_int4_keyphrases_document_layer_major(&model, text,
+                            Arc::clone(&planner), Arc::new(vocabulary), config, aggregation, common.kernel,
+                            prefill, cancellation),
+                    }.map_err(execution_error)?;
                     expected.verify_keyphrases_completed_with_limits(result.result(), aggregation)
                         .map_err(|_| CandidateError::Execution)?;
                     remaining()?;
@@ -363,9 +373,14 @@ pub(super) fn execute(args: Int4Args, options: MapArgs, _admitted: MapLimits,
                 }
             } else if let Some(summary) = limits.summary {
                 if common.compute.threads > 1 {
-                    let result = engine.summarize_int4_source_with_threads(&model, text,
-                        Arc::clone(&planner), Arc::new(vocabulary), config, summary, common.kernel,
-                        common.compute.threads, cancellation).map_err(execution_error)?;
+                    let result = match common.prefill {
+                        None => engine.summarize_int4_source_with_threads(&model, text,
+                            Arc::clone(&planner), Arc::new(vocabulary), config, summary, common.kernel,
+                            common.compute.threads, cancellation),
+                        Some(prefill) => engine.summarize_int4_source_layer_major_with_threads(&model, text,
+                            Arc::clone(&planner), Arc::new(vocabulary), config, summary, common.kernel,
+                            common.compute.threads, prefill, cancellation),
+                    }.map_err(execution_error)?;
                     expected.verify_summary_completed_with_limits(result.result(), summary)
                         .map_err(|_| CandidateError::Execution)?;
                     remaining()?;
@@ -380,8 +395,12 @@ pub(super) fn execute(args: Int4Args, options: MapArgs, _admitted: MapLimits,
                     publish_map(&provenance, &result.result().document, Some((&result.result().cohorts, chunks)),
                         &planner, limits.max_result_bytes + 4096, output, &publication)
                 } else {
-                    let result = engine.summarize_int4_source(&model, text, Arc::clone(&planner), Arc::new(vocabulary),
-                        config, summary, common.kernel, cancellation).map_err(execution_error)?;
+                    let result = match common.prefill {
+                        None => engine.summarize_int4_source(&model, text, Arc::clone(&planner), Arc::new(vocabulary),
+                            config, summary, common.kernel, cancellation),
+                        Some(prefill) => engine.summarize_int4_source_layer_major(&model, text,
+                            Arc::clone(&planner), Arc::new(vocabulary), config, summary, common.kernel, prefill, cancellation),
+                    }.map_err(execution_error)?;
                     expected.verify_summary_completed_with_limits(result.result(), summary)
                         .map_err(|_| CandidateError::Execution)?;
                     remaining()?;
@@ -389,9 +408,14 @@ pub(super) fn execute(args: Int4Args, options: MapArgs, _admitted: MapLimits,
                         limits.max_result_bytes + 4096, output, &publication)
                 }
             } else if common.compute.threads > 1 {
-                let result = engine.map_int4_source_with_threads(&model, text,
-                    Arc::clone(&planner), Arc::new(vocabulary), config, common.kernel,
-                    common.compute.threads, cancellation).map_err(execution_error)?;
+                let result = match common.prefill {
+                    None => engine.map_int4_source_with_threads(&model, text,
+                        Arc::clone(&planner), Arc::new(vocabulary), config, common.kernel,
+                        common.compute.threads, cancellation),
+                    Some(prefill) => engine.map_int4_source_layer_major_with_threads(&model, text,
+                        Arc::clone(&planner), Arc::new(vocabulary), config, common.kernel,
+                        common.compute.threads, prefill, cancellation),
+                }.map_err(execution_error)?;
                 expected.verify_completed(result.result()).map_err(|_| CandidateError::Execution)?;
                 remaining()?;
                 publish_team_map(&provenance, result.result(), result.compute(), &planner,
@@ -407,8 +431,12 @@ pub(super) fn execute(args: Int4Args, options: MapArgs, _admitted: MapLimits,
                 publish_map(&provenance, &result.result().document, Some((&result.result().cohorts, chunks)),
                     &planner, limits.max_result_bytes + 4096, output, &publication)
             } else {
-                let result = engine.map_int4_source(&model, text, Arc::clone(&planner), Arc::new(vocabulary),
-                    config, common.kernel, cancellation).map_err(execution_error)?;
+                let result = match common.prefill {
+                    None => engine.map_int4_source(&model, text, Arc::clone(&planner), Arc::new(vocabulary),
+                        config, common.kernel, cancellation),
+                    Some(prefill) => engine.map_int4_source_layer_major(&model, text,
+                        Arc::clone(&planner), Arc::new(vocabulary), config, common.kernel, prefill, cancellation),
+                }.map_err(execution_error)?;
                 expected.verify_completed(result.result()).map_err(|_| CandidateError::Execution)?;
                 remaining()?;
                 publish_map(&provenance, result.result(), None, &planner,
@@ -419,9 +447,14 @@ pub(super) fn execute(args: Int4Args, options: MapArgs, _admitted: MapLimits,
             config.native.run.max_elapsed = remaining()?;
             let planner = Arc::new(planner);
             if common.compute.threads > 1 {
-                let result = engine.answer_int4_document_with_threads(&model, text,
-                    Arc::clone(&planner), Arc::new(vocabulary), config, common.kernel,
-                    common.compute.threads, cancellation).map_err(execution_error)?;
+                let result = match common.prefill {
+                    None => engine.answer_int4_document_with_threads(&model, text,
+                        Arc::clone(&planner), Arc::new(vocabulary), config, common.kernel,
+                        common.compute.threads, cancellation),
+                    Some(prefill) => engine.answer_int4_document_layer_major_with_threads(&model, text,
+                        Arc::clone(&planner), Arc::new(vocabulary), config, common.kernel,
+                        common.compute.threads, prefill, cancellation),
+                }.map_err(execution_error)?;
                 expected.verify_completed_with_control(result.result(), &mut DeadlineControl { started, deadline })
                     .map_err(verification_error)?;
                 remaining()?;
@@ -438,8 +471,12 @@ pub(super) fn execute(args: Int4Args, options: MapArgs, _admitted: MapLimits,
                 publish_map(&provenance, &result.result().document, Some((&result.result().cohorts, chunks)),
                     &planner, limits.max_result_bytes + 4096, output, &publication)
             } else {
-                let result = engine.answer_int4_document(&model, text, Arc::clone(&planner), Arc::new(vocabulary),
-                    config, common.kernel, cancellation).map_err(execution_error)?;
+                let result = match common.prefill {
+                    None => engine.answer_int4_document(&model, text, Arc::clone(&planner), Arc::new(vocabulary),
+                        config, common.kernel, cancellation),
+                    Some(prefill) => engine.answer_int4_document_layer_major(&model, text,
+                        Arc::clone(&planner), Arc::new(vocabulary), config, common.kernel, prefill, cancellation),
+                }.map_err(execution_error)?;
                 expected.verify_completed_with_control(result.result(), &mut DeadlineControl { started, deadline })
                     .map_err(verification_error)?;
                 remaining()?;

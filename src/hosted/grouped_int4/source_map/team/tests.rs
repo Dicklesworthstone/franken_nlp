@@ -92,7 +92,9 @@ fn installed_envelope_planning_refusal_and_late_reducer_cancel_fully_drain() {
         native_engine::{decode::DecodeCancellationKind, strict_int4::weights::projection_fixture}};
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    struct CancelAtReduction { cancellation: CancellationToken, entered: Arc<AtomicBool> }
+    struct CancelAtReduction {
+        cancellation: CancellationToken, entered: Arc<AtomicBool>, prompt_rows: Option<usize>,
+    }
     impl DocumentOperation for CancelAtReduction {
         type Output = ();
         fn validate(&self, _: &Int4SourceMapConfig) -> Result<(), HostedError> { Ok(()) }
@@ -100,9 +102,10 @@ fn installed_envelope_planning_refusal_and_late_reducer_cancel_fully_drain() {
             -> Result<DocumentAllocation, HostedError> { MapOperation.allocation(config, prepared) }
         fn execute(self, prepared: PreparedInt4SourceMap<'_>, _: &[ExecutionIdentity],
             engine: &mut StrictInt4Engine<'_>, _: &ExtractionVocabulary,
-            _: &mut RunControl) -> Result<(), HostedError> {
+            prefill: Option<Int4PrefillLimits>, _: &mut RunControl) -> Result<(), HostedError> {
             assert!(prepared.chunk_count() > 1);
             assert!(engine.kv_cache().all_slots_have_len(0));
+            assert_eq!(prefill.map(|limits| limits.max_batch_rows), self.prompt_rows);
             self.entered.store(true, Ordering::SeqCst);
             self.cancellation.cancel(DecodeCancellationKind::Deadline);
             Ok(())
@@ -175,7 +178,7 @@ fn installed_envelope_planning_refusal_and_late_reducer_cancel_fully_drain() {
     let (planner, config) = make();
     let cancellation = CancellationToken::default();
     let entered = Arc::new(AtomicBool::new(false));
-    let operation = CancelAtReduction { cancellation: cancellation.clone(), entered: Arc::clone(&entered) };
+    let operation = CancelAtReduction { cancellation: cancellation.clone(), entered: Arc::clone(&entered), prompt_rows: None };
     let error = execute_with_threads(&host, &model, source.to_owned(), Arc::clone(&planner),
         Arc::clone(&vocabulary), config, PackedInt4Kernel::scalar(), 3, cancellation, operation)
         .err().expect("late reduction cancellation must suppress complete output");
@@ -184,4 +187,36 @@ fn installed_envelope_planning_refusal_and_late_reducer_cancel_fully_drain() {
     assert_eq!(Arc::strong_count(&planner), 1);
     assert_eq!(Arc::strong_count(&vocabulary), 1);
     drained();
+
+    for rows in [1, 4] {
+        let prefill = Int4PrefillLimits { max_batch_rows: rows,
+            max_extra_scratch_bytes: Int4PrefillLimits::required_extra_scratch_bytes(rows).unwrap() };
+        let (planner, config) = make();
+        let cancellation = CancellationToken::default();
+        cancellation.cancel(DecodeCancellationKind::ParentCancelled);
+        let error = host.map_int4_source_layer_major_with_threads(&model, source.to_owned(), Arc::clone(&planner),
+            Arc::clone(&vocabulary), config, PackedInt4Kernel::scalar(), 3, prefill, cancellation)
+            .err().expect("cancelled bounded-prompt map must not publish output");
+        assert!(matches!(error, HostedError::Stopped { stop, .. }
+            if stop.kind == DecodeCancellationKind::ParentCancelled));
+        assert_eq!(Arc::strong_count(&planner), 1); drained();
+
+        let (planner, mut config) = make(); config.mapping.chunks.max_tokenizer_calls = 0;
+        let error = host.map_int4_source_layer_major_with_threads(&model, source.to_owned(), Arc::clone(&planner),
+            Arc::clone(&vocabulary), config, PackedInt4Kernel::scalar(), 3, prefill, CancellationToken::default())
+            .err().expect("all source chunks must plan before any synthetic projection");
+        assert!(matches!(error, HostedError::Int4(Int4HostError::SourceMap(_))));
+        assert_eq!(Arc::strong_count(&planner), 1); drained();
+
+        let (planner, config) = make();
+        let cancellation = CancellationToken::default(); let entered = Arc::new(AtomicBool::new(false));
+        let operation = CancelAtReduction { cancellation: cancellation.clone(),
+            entered: Arc::clone(&entered), prompt_rows: Some(rows) };
+        let error = execute_scheduled_with_threads(&host, &model, source.to_owned(), Arc::clone(&planner),
+            Arc::clone(&vocabulary), config, PackedInt4Kernel::scalar(), 3, Some(prefill), cancellation, operation)
+            .err().expect("late reducer cancellation must suppress the complete prefill result");
+        assert!(entered.load(Ordering::SeqCst));
+        assert!(matches!(error, HostedError::Stopped { stop, .. } if stop.kind == DecodeCancellationKind::Deadline));
+        assert_eq!(Arc::strong_count(&planner), 1); assert_eq!(Arc::strong_count(&vocabulary), 1); drained();
+    }
 }

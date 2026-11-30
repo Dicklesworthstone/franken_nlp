@@ -2,11 +2,11 @@
 //! Native maps consume every chunk. All candidates survive intermediate merges;
 //! top-k runs only once at the complete root. This is not neural synthesis.
 use super::*;
-use super::execution::{SourceDriver, NativeDriver, check_run, mask_charge, original_spans, preflight};
+use super::execution::{SourceDriver, NativeDriver, PrefillDriver, check_run, mask_charge, original_spans, preflight};
 use super::cohort::{Int4SourceMapCohortBudget, Int4SourceMapCohortStats, COHORT_ENVELOPE_BYTES};
 use crate::{
     corpus::summarize::{CorpusSummaryError, CorpusSummaryLimits, CorpusSummaryResult, CorpusSummaryTask, SummaryPass, check_bytes},
-    native_engine::{int4::PackedInt4Kernel, strict_int4::Int4ModelWeights},
+    native_engine::{int4::PackedInt4Kernel, strict_int4::{prefill::Int4PrefillLimits, Int4ModelWeights}},
     tasks::{mapreduce::CHUNK_PROFILE, summarize::{SummaryResult, CitationGuarantee, SummarySemanticSupport}},
 };
 
@@ -179,6 +179,19 @@ impl PreparedInt4SourceMap<'_> {
         let limits = self.limits;
         self.execute_summary_with_driver(admitted, summary, NativeDriver { engine, vocabulary, control, limits })
     }
+    /// Bound prompt rows within each independently admitted map while keeping
+    /// the complete candidate union and final top-k on their original path.
+    pub fn execute_summary_layer_major_with_control<C: DecodeStepControl>(self, admitted: &[ExecutionIdentity],
+        engine: &mut StrictInt4Engine<'_>, vocabulary: &ExtractionVocabulary,
+        summary: Int4SummaryLimits, prefill: Int4PrefillLimits, control: &mut C)
+        -> Result<Int4CorpusSummaryRun, Int4CorpusSummaryError> {
+        checkpoint(control)?;
+        prefill.validate().map_err(Int4JsonError::from).map_err(Int4SourceError::from)?;
+        let limits = self.limits;
+        self.execute_summary_with_driver(admitted, summary, PrefillDriver {
+            native: NativeDriver { engine, vocabulary, control, limits }, prefill,
+        })
+    }
     /// Run real native chunk cohorts directly into the existing exact cited
     /// union. Every candidate survives until the one final complete-root top-k.
     #[allow(clippy::too_many_arguments)]
@@ -317,3 +330,4 @@ impl<D: SourceDriver> SummaryPass for Pass<'_, D> {
     }
 }
 #[cfg(test)] mod tests;
+#[cfg(test)] mod prefill_tests;

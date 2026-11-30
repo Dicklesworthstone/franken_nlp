@@ -2,9 +2,9 @@
 //! Every native candidate and occurrence survives the exact union or the whole
 //! request fails its bounds. Ranking and top-k occur only at the complete root.
 use super::*;
-use super::execution::{SourceDriver, NativeDriver, check_run, mask_charge, original_spans, preflight};
+use super::execution::{SourceDriver, NativeDriver, PrefillDriver, check_run, mask_charge, original_spans, preflight};
 use super::cohort::{Int4SourceMapCohortBudget, Int4SourceMapCohortStats, COHORT_ENVELOPE_BYTES};
-use crate::native_engine::{int4::PackedInt4Kernel, strict_int4::Int4ModelWeights};
+use crate::native_engine::{int4::PackedInt4Kernel, strict_int4::{prefill::Int4PrefillLimits, Int4ModelWeights}};
 use crate::tasks::{
     corpus_keyphrases::{CorpusKeyphraseLimits, CorpusKeyphraseResult, CorpusKeyphraseTask,
         CorpusKeyphraseWarning, KeyphrasePass, CORPUS_KEYPHRASE_POLICY, check_bytes},
@@ -204,6 +204,19 @@ impl PreparedInt4SourceMap<'_> {
         checkpoint(control)?;
         let mapping = self.limits;
         self.execute_keyphrases_with_driver(admitted, limits, NativeDriver { engine, vocabulary, control, limits: mapping })
+    }
+    /// Prefill every source chunk in bounded token rows, then retain every
+    /// exact-text candidate until the unchanged complete-root ranking.
+    pub fn execute_keyphrases_layer_major_with_control<C: DecodeStepControl>(self, admitted: &[ExecutionIdentity],
+        engine: &mut StrictInt4Engine<'_>, vocabulary: &ExtractionVocabulary,
+        limits: Int4KeyphraseLimits, prefill: Int4PrefillLimits, control: &mut C)
+        -> Result<Int4CorpusKeyphraseRun, Int4CorpusKeyphraseError> {
+        checkpoint(control)?;
+        prefill.validate().map_err(Int4JsonError::from).map_err(Int4SourceError::from)?;
+        let mapping = self.limits;
+        self.execute_keyphrases_with_driver(admitted, limits, PrefillDriver {
+            native: NativeDriver { engine, vocabulary, control, limits: mapping }, prefill,
+        })
     }
     /// Execute complete native chunk cohorts into the same exact phrase union.
     /// Original per-chunk ranks and every occurrence are verified before one

@@ -46,13 +46,17 @@ addressed seeded sampler. `--temperature-milli`, `--top-k`, `--top-p-ppm`,
 presence and frequency penalties, and repeated `--logit-bias` are supported.
 Stops retain matching bytes. The pinned EOS cannot be banned or replaced.
 Text tasks and one-off `classify`, `sentiment`, `judge`, `extract`, `ner`,
-`keyphrases`, `summarize` and `answer` can opt in to grouped-INT4 layer-major
+`keyphrases`, `summarize`, `answer` and `redact` can opt in to grouped-INT4 layer-major
 prompt execution with `--prefill-rows 1..=64`, with separately admitted extra
 workspace; see [INT4 prefill](int4-prefill.md). This changes prompt scheduling
 while preserving each task's original model identity, work allowance, decoding
 policy and completed response. Structured tasks retain their greedy grammar
-decoder and independent source finalizers. Composed batch, map, retained-job,
-redaction and semantic workflows keep their existing prompt schedules.
+decoder and independent source finalizers. Independent extraction/source
+streams and retained jobs also support bounded prompts and workers. Complete
+source maps support the combinations below; complete-document redaction,
+its corpus stream and its durable jobs support the same combination across
+original-source detection and edited-source verification. See the
+[document redaction contract](candidate-document-redaction.md).
 
 Whole-document maps have separate native scheduling choices:
 `--cohort-chunks N` groups independent discovery chunks, and
@@ -125,13 +129,76 @@ and reducer validation. The installed process envelope must admit the requested
 worker width; it never silently creates a larger host or falls back to another
 width.
 
-These numerical teams currently require serial chunk scheduling. Combining
-them with `--cohort-chunks`, `--cohort-hierarchy-groups`, or packed prompt
-prefill is refused. Corpus and durable-job commands retain their existing
-schedules. Regression definitions cover admission, unsupported combinations,
-cancellation, charge release and serial/team model parity. Executable and
-model-present checks remain pending the controller's DSR gates; no measured
-speedup or parity result is claimed here.
+These numerical teams require serial chunk scheduling. Combining them with
+`--cohort-chunks` or `--cohort-hierarchy-groups` is refused. Prompt prefill can
+compose with the independent maps and exact reducers described next.
+General source corpora and complete-document jobs retain their existing
+worker-only schedules. Regression definitions cover admission, unsupported
+combinations, cancellation, charge release and serial/team model parity.
+Executable and model-present checks remain pending the controller's DSR gates;
+no measured speedup or parity result is claimed here.
+
+### Bounded prompt rows for complete source documents
+
+Add `--prefill-rows N`, with `N` from 1 through 64, to these complete-document
+commands. It works with serial compute or `--compute-threads 2..64` and with
+either byte fallback or `--input-encoding safe-bpe-v1`.
+
+| Command | Complete result retained by the prompt schedule |
+| --- | --- |
+| `ner-map` | Every source chunk's validated entity evidence |
+| `keyphrases-map` | Every independent keyphrase map |
+| `keyphrases-map --reduce-keyphrases` | Exact global phrase support and final document-wide ranking |
+| `summarize-map` | Exact cited bullet union, with the final cap applied at the complete root |
+| `answer-map --question FILE` | Each nonblank chunk's answer or abstention, with original whitespace spans |
+
+For example, add both physical widths to an existing admitted map invocation:
+
+```sh
+fnlp candidate source-int4 ner-map report.txt \
+  --snapshot /models/nanbeige.int4.snapshot \
+  --expected-model-sha256 "$MODEL_SHA256" \
+  --memory-mib 8192 --prefill-rows 4 --compute-threads 4
+
+fnlp candidate source-int4 answer-map report.txt --question question.txt \
+  --snapshot /models/nanbeige.int4.snapshot \
+  --expected-model-sha256 "$MODEL_SHA256" \
+  --memory-mib 8192 --prefill-rows 4 --compute-threads 4 \
+  --input-encoding safe-bpe-v1
+```
+
+The complete source is planned and admitted before the first model forward.
+Each chunk starts with its own empty logical KV and runs its prompt in bounded
+rows. One fixed team spans all prompt morsels and decoded tokens when workers
+are selected. The coordinator prompt workspace and batch-capable worker
+buffers are priced separately, once per document, beside the ordinary native
+and complete-result reservations. The declared memory ceiling must cover that
+full quote; choosing more rows or workers grants no additional native, mask,
+grounding or tokenizer work. Final validation, cancellation and physical worker
+join still precede successful publication.
+
+The new native entry points are
+`PreparedInt4SourceMap::execute_layer_major_with_control`,
+`execute_keyphrases_layer_major_with_control`,
+`execute_summary_layer_major_with_control`, and
+`PreparedInt4Question::execute_layer_major_with_control`.
+Hosted callers use `NlpEngine::map_int4_source_layer_major`,
+`reduce_int4_keyphrases_document_layer_major`,
+`summarize_int4_source_layer_major` or `answer_int4_document_layer_major`.
+Each also has a `_layer_major_with_threads` entry accepting the worker count
+before the prefill limits. Existing sequential methods retain their signatures.
+
+This prompt option is refused for dependent neural summary/answer synthesis,
+hierarchies, chunk or hierarchy-group cohorts, general source corpora and
+complete-document retained source jobs. Those commands retain their existing
+schedules without this option. Unsupported combinations fail before private
+input or model IO, including programmatically constructed requests.
+
+New regression definitions cover actual CLI admission at rows 1, 4 and 64,
+both input encodings, complete-document work limits, exact coordinator/worker
+scratch and overflow, pre-forward admission and cancellation, QA whitespace
+ranges, and physical drain after late cancellation. They have been source
+reviewed but not executed. Numerical parity and performance remain unqualified.
 
 ### Compact input for complete source maps
 

@@ -34,6 +34,23 @@ impl NlpEngine {
             execute_document(admitted, model.weights(), kernel, control, None, operation)
         })
     }
+    /// Bound each map's prompt rows without changing full-frontier admission,
+    /// exact-text support counts, source evidence or the final global top-k.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reduce_int4_keyphrases_document_layer_major(&self, model: &ResidentInt4, source: String,
+        planner: Arc<SourceTaskPlanner>, vocabulary: Arc<ExtractionVocabulary>,
+        config: Int4SourceMapConfig, keyphrases: Int4KeyphraseLimits, kernel: PackedInt4Kernel,
+        prefill: Int4PrefillLimits, cancellation: CancellationToken)
+        -> Result<HostedOutput<Int4CorpusKeyphraseRun>, HostedError> {
+        let run = config.native.run;
+        let operation = KeyphraseOperation(keyphrases);
+        let admitted = admit_document_scheduled(self, model, source, planner, vocabulary,
+            config, Some(prefill), &operation)?;
+        let model = model.clone();
+        dispatch::run(self, run, cancellation, move |control| {
+            execute_document(admitted, model.weights(), kernel, control, None, operation)
+        })
+    }
 }
 
 pub(super) struct KeyphraseOperation(pub(super) Int4KeyphraseLimits);
@@ -57,10 +74,13 @@ impl DocumentOperation for KeyphraseOperation {
     }
     fn execute(self, prepared: PreparedInt4SourceMap<'_>, admitted: &[ExecutionIdentity],
         engine: &mut StrictInt4Engine<'_>, vocabulary: &ExtractionVocabulary,
-        control: &mut RunControl) -> Result<Self::Output, HostedError> {
+        prefill: Option<Int4PrefillLimits>, control: &mut RunControl) -> Result<Self::Output, HostedError> {
         let expected = prepared.preflight_metadata();
-        let result = prepared.execute_keyphrases_with_control(admitted, engine, vocabulary, self.0, control)
-            .map_err(keyphrase_error)?;
+        let result = match prefill {
+            None => prepared.execute_keyphrases_with_control(admitted, engine, vocabulary, self.0, control),
+            Some(prefill) => prepared.execute_keyphrases_layer_major_with_control(admitted, engine,
+                vocabulary, self.0, prefill, control),
+        }.map_err(keyphrase_error)?;
         expected.verify_keyphrases_completed_with_limits(&result, self.0).map_err(keyphrase_error)?;
         Ok(result)
     }
