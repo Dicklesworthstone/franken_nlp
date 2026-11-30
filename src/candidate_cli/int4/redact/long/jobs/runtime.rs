@@ -83,15 +83,25 @@ pub(super) fn execute<R: Read + Send + 'static>(mode: RunMode, args: Int4Args,
     let request = SourceJobRequest { root: job.storage.job_dir, key, job_id, limits: lifetime,
         mode: open_mode(mode, job.storage.input_retention)?, materialize };
     let config = RedactionCorpusConfig { batch: config, edit_reserve_bytes: limits.document.edit_bytes };
+    let planner = Arc::new(planner);
+    let vocabulary = Arc::new(vocabulary);
     let progress = if limits.document.cohort.is_some() {
-        engine.job_int4_redact_document_cohorts(&model, Arc::new(planner), Arc::new(vocabulary),
+        engine.job_int4_redact_document_cohorts(&model, planner, vocabulary,
             config, secret, request, host, common.kernel, reader, cancellation)
     } else if common.compute.threads == 1 {
-        engine.job_int4_redact_document(&model, Arc::new(planner), Arc::new(vocabulary),
-            config, secret, request, host, common.kernel, reader, cancellation)
+        match common.prefill {
+            None => engine.job_int4_redact_document(&model, planner, vocabulary,
+                config, secret, request, host, common.kernel, reader, cancellation),
+            Some(prefill) => engine.job_int4_redact_document_layer_major(&model, planner, vocabulary,
+                config, secret, request, host, common.kernel, prefill, reader, cancellation),
+        }
     } else {
-        engine.job_int4_redact_document_with_threads(&model, Arc::new(planner), Arc::new(vocabulary),
-            config, secret, request, host, common.kernel, common.compute.threads, reader, cancellation)
+        match common.prefill {
+            None => engine.job_int4_redact_document_with_threads(&model, planner, vocabulary,
+                config, secret, request, host, common.kernel, common.compute.threads, reader, cancellation),
+            Some(prefill) => engine.job_int4_redact_document_layer_major_with_threads(&model, planner, vocabulary,
+                config, secret, request, host, common.kernel, common.compute.threads, prefill, reader, cancellation),
+        }
     }.map_err(execution_failure)?;
     remaining()?;
     let report = progress_report(progress, job_id, lifetime, materialize, mode, "redact")?;

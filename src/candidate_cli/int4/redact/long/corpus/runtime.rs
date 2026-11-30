@@ -126,15 +126,25 @@ pub(super) fn execute<R: Read + Send + 'static, W: Write + Send + 'static>(
         transport: limits.transport, preparation_reserve_bytes: common.preparation_bytes, io_reserve_bytes: limits.io_bytes,
     };
     let config = RedactionCorpusConfig { batch, edit_reserve_bytes: limits.document.edit_bytes };
+    let planner = Arc::new(planner);
+    let vocabulary = Arc::new(vocabulary);
     let summary = if limits.document.cohort.is_some() {
-        engine.batch_int4_redact_documents_cohorts(&model, Arc::new(planner), Arc::new(vocabulary),
+        engine.batch_int4_redact_documents_cohorts(&model, planner, vocabulary,
             config, secret, host, common.kernel, reader, writer, cancellation)
     } else if common.compute.threads == 1 {
-        engine.batch_int4_redact_documents(&model, Arc::new(planner), Arc::new(vocabulary),
-            config, secret, host, common.kernel, reader, writer, cancellation)
+        match common.prefill {
+            None => engine.batch_int4_redact_documents(&model, planner, vocabulary,
+                config, secret, host, common.kernel, reader, writer, cancellation),
+            Some(prefill) => engine.batch_int4_redact_documents_layer_major(&model, planner, vocabulary,
+                config, secret, host, common.kernel, prefill, reader, writer, cancellation),
+        }
     } else {
-        engine.batch_int4_redact_documents_with_threads(&model, Arc::new(planner), Arc::new(vocabulary),
-            config, secret, host, common.kernel, common.compute.threads, reader, writer, cancellation)
+        match common.prefill {
+            None => engine.batch_int4_redact_documents_with_threads(&model, planner, vocabulary,
+                config, secret, host, common.kernel, common.compute.threads, reader, writer, cancellation),
+            Some(prefill) => engine.batch_int4_redact_documents_layer_major_with_threads(&model, planner, vocabulary,
+                config, secret, host, common.kernel, common.compute.threads, prefill, reader, writer, cancellation),
+        }
     }.map_err(execution_error)?;
     remaining()?;
     // The host emitted the sole terminal frame. Earlier completed rows remain

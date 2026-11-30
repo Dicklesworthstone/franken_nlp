@@ -9,15 +9,19 @@ use crate::{
 
 pub(super) enum Backend<'e, 'w> {
     Serial(&'e mut StrictInt4Engine<'w>),
+    LayerMajor { engine: &'e mut StrictInt4Engine<'w>, prefill: Int4PrefillLimits },
     Cohorts { weights: &'w Int4ModelWeights, budget: Int4SourceMapCohortBudget, kernel: PackedInt4Kernel },
 }
 impl Backend<'_, '_> {
     pub(super) fn model_identity(&self) -> &Int4ModelIdentity {
-        match self { Self::Serial(engine) => engine.model_identity(), Self::Cohorts { weights, .. } => weights.identity() }
+        match self {
+            Self::Serial(engine) | Self::LayerMajor { engine, .. } => engine.model_identity(),
+            Self::Cohorts { weights, .. } => weights.identity(),
+        }
     }
     pub(super) fn clean(&self) -> bool {
         match self {
-            Self::Serial(engine) => super::clean(engine),
+            Self::Serial(engine) | Self::LayerMajor { engine, .. } => super::clean(engine),
             // The concrete redactor drains every locally owned cohort before
             // returning, including unwind/error/cancellation paths.
             Self::Cohorts { .. } => true,
@@ -26,7 +30,7 @@ impl Backend<'_, '_> {
     pub(super) fn capacity(&self, config: &Int4DocumentRedactionBatchConfig, width: usize)
         -> Result<u64, BatchItemFailure> {
         match self {
-            Self::Serial(engine) => super::capacity(engine, config, width),
+            Self::Serial(engine) | Self::LayerMajor { engine, .. } => super::capacity(engine, config, width),
             Self::Cohorts { weights, budget, .. } => {
                 check_model(&config.ner_identity, weights.identity())
                     .map_err(|_| BatchItemFailure::fatal(BatchCode::Admission))?;
@@ -38,7 +42,7 @@ impl Backend<'_, '_> {
     pub(super) fn preflight<C: DecodeStepControl>(&self, redactor: &Int4DocumentRedactor<'_>,
         source: &str, control: &mut C) -> Result<Int4LongRedactionPreflight, Int4LongRedactionError> {
         match self {
-            Self::Serial(_) => redactor.preflight(source, control),
+            Self::Serial(_) | Self::LayerMajor { .. } => redactor.preflight(source, control),
             Self::Cohorts { budget, .. } => redactor.preflight_cohorts(source, *budget, control),
         }
     }
@@ -48,6 +52,8 @@ impl Backend<'_, '_> {
         vocabulary: &ExtractionVocabulary, control: &mut C) -> Result<Int4LongRedactionRun, Int4LongRedactionError> {
         match self {
             Self::Serial(engine) => redactor.redact(source, &config.request, pseudonyms, engine, vocabulary, control),
+            Self::LayerMajor { engine, prefill } => redactor.redact_layer_major(source,
+                &config.request, pseudonyms, engine, vocabulary, *prefill, control),
             Self::Cohorts { weights, budget, kernel } => {
                 let run = redactor.redact_cohorts(source, &config.request, pseudonyms,
                     weights, vocabulary, *budget, *kernel, control)?;

@@ -115,12 +115,72 @@ fn json_error(error: JsonDecodeError) -> Int4LongRedactionError {
 fn records_cannot_replace_the_resident_detector_or_secret_scope() {
     for args in [r#"{"verify":false}"#, r#"{"chunked":false}"#, r#"{"ner":{"types":["money"]}}"#,
         r#"{"key":"private"}"#, r#"{"namespace":"different"}"#, r#"{"actions":{}}"#,
-        r#"{"max_model_work":{}}"#, r#"{"group_width":32}"#] {
+        r#"{"max_model_work":{}}"#, r#"{"group_width":32}"#,
+        r#"{"prefill_rows":4}"#, r#"{"compute_threads":4}"#] {
         let record = format!(r#"{{"id":"opaque","text":"private","task_args":{args}}}"#);
         assert!(serde_json::from_str::<BatchDocument<RedactionBatchArgs>>(&record).is_err());
     }
     assert!(serde_json::from_str::<BatchDocument<RedactionBatchArgs>>(
         r#"{"id":"opaque","text":"private","task_args":{}}"#).is_ok());
+}
+#[test]
+fn prompt_schedule_refuses_invalid_rows_short_workspace_and_independent_chunk_windows() {
+    let mut c = config(); c.detector.mapping.reduction.map_batch_chunks = 1;
+    let original_work = c.item_model_work(); let original_masks = c.max_mask_visits;
+    for rows in [1, 7, 64] {
+        let bytes = Int4PrefillLimits::required_extra_scratch_bytes(rows).unwrap();
+        check_prefill(&c, Int4PrefillLimits { max_batch_rows: rows, max_extra_scratch_bytes: bytes }).unwrap();
+        assert_eq!(c.item_model_work(), original_work); assert_eq!(c.max_mask_visits, original_masks);
+        assert_eq!(check_prefill(&c, Int4PrefillLimits { max_batch_rows: rows,
+            max_extra_scratch_bytes: bytes - 1 }).unwrap_err().code, BatchCode::InvalidLimits);
+    }
+    for rows in [0, 65, usize::MAX] {
+        assert_eq!(check_prefill(&c, Int4PrefillLimits { max_batch_rows: rows,
+            max_extra_scratch_bytes: u64::MAX }).unwrap_err().code, BatchCode::InvalidLimits);
+    }
+    let prefill = Int4PrefillLimits { max_batch_rows: 4,
+        max_extra_scratch_bytes: Int4PrefillLimits::required_extra_scratch_bytes(4).unwrap() };
+    for chunks in [0, 2, 64] {
+        c.detector.mapping.reduction.map_batch_chunks = chunks;
+        assert_eq!(check_prefill(&c, prefill).unwrap_err().code, BatchCode::InvalidLimits);
+    }
+}
+
+#[test]
+fn selected_prompt_schedule_retains_the_original_control_and_never_forwards_after_cancel() {
+    use crate::native_engine::{generation::grouped_int4::bind_candidate_model,
+        strict_int4::{Int4MemoryRequirement, Int4MemoryBudget, weights::projection_fixture}};
+    let p = planner();
+    let (weights, _) = projection_fixture(WIDTH);
+    let mut c = config();
+    c.ner_identity = bind_candidate_model(c.ner_identity, weights.identity()).unwrap();
+    c.detector.planning.max_context_tokens = 128;
+    c.detector.mapping.chunks.context_tokens = 128;
+    c.detector.mapping.reduction.map_batch_chunks = 1;
+    c.detector.per_chunk.max_input_tokens = 112;
+    let required = Int4MemoryRequirement::for_context(128, WIDTH).unwrap();
+    c.detector.per_chunk.max_kv_bytes = required.kv_bytes;
+    let mut engine = StrictInt4Engine::new(&weights, 128, Int4MemoryBudget {
+        max_kv_bytes: required.kv_bytes, max_rope_bytes: required.rope_bytes,
+        max_scratch_payload_bytes: required.scratch_payload_bound,
+    }).unwrap();
+    let controls = pinned_controls::pinned().unwrap();
+    let vocabulary = ExtractionVocabulary::pinned(controls.template_controls()).unwrap();
+    let a = admission(&c);
+    let prefill = Int4PrefillLimits { max_batch_rows: 7,
+        max_extra_scratch_bytes: Int4PrefillLimits::required_extra_scratch_bytes(7).unwrap() };
+    let mut processor = NativeInt4DocumentRedactionBatch::new_layer_major(
+        &p, c, &mut engine, &vocabulary, None, a, prefill).unwrap();
+    assert!(matches!(&processor.backend, Backend::LayerMajor { prefill, .. } if prefill.max_batch_rows == 7));
+    let document = serde_json::from_str(r#"{"id":"a","text":"Alice visits Paris."}"#).unwrap();
+    let error = processor.prepare_with_control(document, &mut Control { calls: 0, stop_at: Some(1) })
+        .err().expect("cancellation must precede preparation and native forwarding");
+    assert_eq!(error.fault.cancellation, Some(DecodeCancellationKind::Deadline));
+    assert!(error.stop); assert!(processor.is_poisoned());
+    assert_eq!(processor.reserved_model_work(), Int4Work::default());
+    assert_eq!(processor.reserved_mask_visits(), 0);
+    drop(processor);
+    assert!(engine.kv_cache().all_slots_have_len(0)); assert!(!engine.is_poisoned());
 }
 #[test]
 fn original_source_admission_uses_complete_document_bounds() {

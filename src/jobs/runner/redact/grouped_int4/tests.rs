@@ -517,6 +517,47 @@ fn concrete_native_processor_implements_durable_boundary_without_model_fixture_a
     durable::<Int4RedactionJobProcessor<'static, 'static, 'static, 'static, 'static, 'static, Admission>>();
 }
 
+#[test]
+fn prompt_rows_preserve_the_authenticated_serial_recipe_and_lifetime_attempt_debit() {
+    use crate::native_engine::{generation::grouped_int4::bind_candidate_model,
+        strict_int4::{Int4MemoryBudget, weights::projection_fixture}};
+    let p = planner();
+    let (weights, _) = projection_fixture(WIDTH);
+    let required = Int4MemoryRequirement::for_context(128, WIDTH).unwrap();
+    let make = || {
+        let mut c = config();
+        c.batch.ner_identity = bind_candidate_model(c.batch.ner_identity, weights.identity()).unwrap();
+        c.batch.detector.planning.max_context_tokens = 128;
+        c.batch.detector.mapping.chunks.context_tokens = 128;
+        c.batch.detector.mapping.reduction.map_batch_chunks = 1;
+        c.batch.detector.per_chunk.max_input_tokens = 64;
+        c.batch.detector.per_chunk.max_kv_bytes = required.kv_bytes;
+        c
+    };
+    let mut engine = StrictInt4Engine::new(&weights, 128, Int4MemoryBudget {
+        max_kv_bytes: required.kv_bytes, max_rope_bytes: required.rope_bytes,
+        max_scratch_payload_bytes: required.scratch_payload_bound,
+    }).unwrap();
+    let controls = pinned_controls::pinned().unwrap();
+    let vocabulary = ExtractionVocabulary::pinned(controls.template_controls()).unwrap();
+    let c = make(); let expected_work = item(&c);
+    let serial = Int4RedactionJobProcessor::new(&p, make(), &mut engine, &vocabulary, None, Admission).unwrap();
+    let expected = canonjson::canonical_bytes(serial.job_recipe()).unwrap();
+    let frozen = freeze(&c, serial.job_recipe());
+    drop(serial);
+    for rows in [1, 7, 64] {
+        let prefill = Int4PrefillLimits { max_batch_rows: rows,
+            max_extra_scratch_bytes: Int4PrefillLimits::required_extra_scratch_bytes(rows).unwrap() };
+        let processor = Int4RedactionJobProcessor::new_layer_major(&p, make(), &mut engine,
+            &vocabulary, None, Admission, prefill).unwrap();
+        assert_eq!(canonjson::canonical_bytes(processor.job_recipe()).unwrap(), expected);
+        assert_eq!(frozen.binding.compare(&freeze(&c, processor.job_recipe()).binding), Ok(()));
+        assert_eq!(processor.job_recipe().check_work(batch_work(expected_work), false).unwrap(), expected_work);
+        processor.validate_job_limits(limits(&c)).unwrap();
+    }
+    assert!(engine.kv_cache().all_slots_have_len(0)); assert!(!engine.is_poisoned());
+}
+
 // Private storage seam: real group-aware source planning, sealed production
 // recipe/checks, shared rule edits and real authenticated owned-job storage.
 // No native result is fabricated or accepted by a production entrypoint.

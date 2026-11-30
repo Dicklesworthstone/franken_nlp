@@ -7,7 +7,7 @@ use crate::{
     execution_identity::ExecutionIdentity,
     jobs::{JobLimits, JobWork, runner::DurableBatchProcessor},
     native_engine::{decode::DecodeStepControl, int4::PackedInt4Kernel,
-        strict_int4::{Int4ModelIdentity, Int4ModelWeights, StrictInt4Engine}},
+        strict_int4::{Int4ModelIdentity, Int4ModelWeights, StrictInt4Engine, prefill::Int4PrefillLimits}},
     tasks::{extract::ExtractionVocabulary,
         redact::{pseudonym::Pseudonyms, grouped_int4::{
             corpus::{self as document_batch, Int4DocumentRedactionBatchConfig,
@@ -108,13 +108,34 @@ impl<'p, 'e, 'w, 'v, 's, 'k, A: Int4RedactionBatchAdmission>
     pub fn new(planner: &'p SourceTaskPlanner, config: Int4RedactionJobConfig,
         engine: &'e mut StrictInt4Engine<'w>, vocabulary: &'v ExtractionVocabulary,
         pseudonyms: Option<&'s Pseudonyms<'k>>, admission: A) -> Result<Self, BatchFault> {
+        Self::scheduled(planner, config, engine, vocabulary, pseudonyms, admission, None)
+    }
+    /// Prompt rows are an invocation-local physical schedule. Resume retains
+    /// the serial semantic recipe, exact key scope and persisted attempt debt.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_layer_major(planner: &'p SourceTaskPlanner, config: Int4RedactionJobConfig,
+        engine: &'e mut StrictInt4Engine<'w>, vocabulary: &'v ExtractionVocabulary,
+        pseudonyms: Option<&'s Pseudonyms<'k>>, admission: A, prefill: Int4PrefillLimits)
+        -> Result<Self, BatchFault> {
+        Self::scheduled(planner, config, engine, vocabulary, pseudonyms, admission, Some(prefill))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn scheduled(planner: &'p SourceTaskPlanner, config: Int4RedactionJobConfig,
+        engine: &'e mut StrictInt4Engine<'w>, vocabulary: &'v ExtractionVocabulary,
+        pseudonyms: Option<&'s Pseudonyms<'k>>, admission: A, prefill: Option<Int4PrefillLimits>)
+        -> Result<Self, BatchFault> {
+        if let Some(prefill) = prefill { document_batch::check_prefill(&config.batch, prefill)?; }
         check_static_limits(&config)?;
         document_batch::check_configuration(planner, &config.batch, engine.model_identity())?;
         let recipe = Int4RedactionJobRecipe::new(&config, engine.model_identity().group_width(), pseudonyms)?
             .with_document_encoding(planner)?;
         let identity = config.batch.ner_identity.clone();
-        let native = NativeInt4DocumentRedactionBatch::new(planner, config.batch,
-            engine, vocabulary, pseudonyms, admission)?;
+        let native = match prefill {
+            None => NativeInt4DocumentRedactionBatch::new(planner, config.batch,
+                engine, vocabulary, pseudonyms, admission),
+            Some(prefill) => NativeInt4DocumentRedactionBatch::new_layer_major(planner, config.batch,
+                engine, vocabulary, pseudonyms, admission, prefill),
+        }?;
         Ok(Self { native, identity, recipe })
     }
     /// Bind the exact native chunk window into the private replay recipe.

@@ -291,7 +291,7 @@ planner/vocabulary, optional `RedactionPseudonyms`, corpus limits and cancellati
 The default `RedactionCorpusConfig` and existing `batch_int8_redact` still select
 the short-document path. Both reuse the same process-owned corpus infrastructure.
 
-## Grouped INT4 streams and persistent numerical teams
+## Grouped INT4 streams, prompt prefill and persistent workers
 
 `fnlp candidate source-int4 redact-corpus` applies complete-document redaction
 to the same ordered source population with one grouped-INT4 resident model.
@@ -303,15 +303,18 @@ flush controls and publishes the existing semantic result under
 ```sh
 fnlp candidate source-int4 redact-corpus documents.ndjson \
   --snapshot ./nanbeige.int4 --expected-model-sha256 "$MODEL_SHA256" \
-  --memory-mib 16384 --compute-threads 4 \
+  --memory-mib 16384 --compute-threads 4 --prefill-rows 8 \
+  --input-encoding safe-bpe-v1 \
   --max-requests 1000
 ```
 
 The memory ceiling is illustrative, not a measured requirement. Width one
 preserves serial execution. Widths two through 64 admit one coordinator and
 `N - 1` persistent numerical output-row workers plus the existing runtime
-thread, for a configured process ceiling of `N + 1`. Worker scratch and
-thread capacity are admitted before key, source, NER-options or model IO.
+thread, for a configured process ceiling of `N + 1`. Independently select
+`--prefill-rows 1..=64` for bounded layer-major prompt execution inside each
+original or edited-source chunk. Worker scratch, coordinator prompt scratch
+and thread capacity are admitted before key, source, NER-options or model IO.
 One team and native engine span every document, original NER chunk, fresh
 edited-source verification chunk and flush epoch. The model is shared.
 
@@ -324,10 +327,12 @@ chunk, new document or flush never enlarges any existing work allowance.
 
 Native chunk cohorts remain available with `--cohort-chunks N` under the
 serial numerical schedule. Any explicit cohort setting, including one, is
-incompatible with multiple numerical workers. The selected cohort window
+incompatible with multiple numerical workers or prompt prefill. The selected cohort window
 is never silently reduced, and the threaded path does not switch schedules
-after a refusal. Compact input, prompt prefill and selected-output-row modes
-remain unavailable on this redaction route.
+after a refusal. Compact `--input-encoding safe-bpe-v1` composes with both
+prompt and worker schedules. Each original document attempt retains one
+tokenizer ledger through all probes, original chunks and edited verification;
+flushes do not renew it. Selected-output-row mode remains unavailable.
 
 The optional `compute_schedule` field records
 `execution: "int4-output-row-team-v1"` and `declared_compute_threads`.
@@ -345,18 +350,20 @@ failure, cancellation and poisoned execution continue to end the stream;
 earlier completed document events remain usable. Whole-run success still
 requires both `run_complete` and exit zero.
 
-Library callers use
-`NlpEngine::batch_int4_redact_documents_with_threads` with the same model,
+Library callers use `NlpEngine::batch_int4_redact_documents_layer_major`,
+`batch_int4_redact_documents_with_threads`, or
+`batch_int4_redact_documents_layer_major_with_threads` with the same model,
 source planner, vocabulary, fixed configuration, optional pseudonym scope,
-corpus limits and kernel as the serial method, then explicit worker width,
-owned reader/writer and cancellation. The returned `BatchSummary` keeps the
+corpus limits and kernel as the serial method, then the selected worker width
+and/or `Int4PrefillLimits`, owned reader/writer and cancellation. The returned `BatchSummary` keeps the
 existing stream contract. The serial method and
 `batch_int4_redact_documents_cohorts` remain available. The existing core
 batch processor receives the team's native engine; no alternate detector,
 result constructor or recipe is introduced.
 
-New source regressions cover thread and workspace admission, schedule
-refusals, fixed work/result bounds and optional metadata. Terminal delivery
+New source regressions cover simultaneous prompt and worker admission, schedule
+refusals, fixed work/result bounds and optional metadata. Ignored source/snapshot
+comparisons exercise the complete stream with bounded prompt rows. Terminal delivery
 and failure cleanup were reviewed against the existing shared dispatcher and
 deferred-stream contracts and fixtures. Compilation, executable regressions,
 actual-model parity, detector quality and performance remain **UNRUN** for

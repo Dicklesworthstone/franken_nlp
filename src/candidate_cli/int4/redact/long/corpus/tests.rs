@@ -88,7 +88,8 @@ fn compact_corpus_policy_keeps_per_call_and_complete_document_limits_distinct() 
     assert_eq!(limits.transport.max_document_bytes, 4096);
     assert_eq!(limits.common.result_bytes, 65536);
     for extra in [vec!["--max-requests", "3"], vec!["--cohort-chunks", "3"],
-        vec!["--compute-threads", "3"], vec!["--no-verify"]] {
+        vec!["--compute-threads", "3"], vec!["--prefill-rows", "7"],
+        vec!["--prefill-rows", "7", "--compute-threads", "3"], vec!["--no-verify"]] {
         let mut selected = flags.to_vec(); selected.extend(extra);
         let (selected, mut args) = arguments(&selected); args.memory_mib = 65536;
         assert_eq!(selected.validate(&args).unwrap().document.encoding, Some(encoding),
@@ -226,7 +227,7 @@ fn invalid_stream_limits_and_private_key_scope_refuse_before_owned_io() {
         assert_eq!(options.execute_owned(args, NoIo, NoIo), Err(CandidateError::Arguments));
     }
     for flag in ["--store-results", "--resume", "--job-dir", "--key", "--key-file",
-        "--rules-only", "--ndjson", "--chunked", "--seed", "--logprobs", "--prefill-rows"] {
+        "--rules-only", "--ndjson", "--chunked", "--seed", "--logprobs"] {
         assert!(parsed(&["--source-dir", "d", "--source-manifest", "m", flag, "private"]).is_err());
     }
 }
@@ -333,6 +334,17 @@ fn source_scalar_and_pinned_snapshot_simd_match_across_document_and_flush_bounda
         scalar.iter().map(|row| &row["record"]).collect::<Vec<_>>());
     assert!(selected.iter().all(|row| row["integer_kernel"] == kernel.id()));
     assert!(selected.iter().all(|row| row.get("chunk_schedule").is_none()));
+    for rows in ["1", "7"] {
+        let reload = parsed(&["--rules", "email", "--max-requests", "4", "--max-ner-chunk-bytes", "16",
+            "--snapshot", &snapshot, "--expected-model-sha256", pin, "--kernel", kernel.id(),
+            "--prefill-rows", rows]).unwrap();
+        let Int4Task::RedactCorpus(options) = reload.task else { panic!("corpus task required"); };
+        let mut args = reload.args; args.memory_mib = memory;
+        let prefetched = collect(options, args, input.clone());
+        assert_eq!(prefetched.iter().map(|row| &row["record"]).collect::<Vec<_>>(),
+            scalar.iter().map(|row| &row["record"]).collect::<Vec<_>>(), "prompt rows {rows}");
+        assert!(prefetched.iter().all(|row| row.get("chunk_schedule").is_none()));
+    }
     for width in ["1", "3"] {
         let reload = parsed(&["--rules", "email", "--max-requests", "4", "--max-ner-chunk-bytes", "16",
             "--snapshot", &snapshot, "--expected-model-sha256", pin, "--kernel", kernel.id(),
@@ -386,6 +398,83 @@ fn one_corpus_team_preserves_complete_document_policy_and_whole_run_authority() 
     let limits = settings.validate(&snapshot.args).unwrap();
     assert_eq!(limits.common.compute.threads, 3);
     assert!(limits.common.snapshot_pin.is_some());
+}
+
+#[test]
+fn corpus_prompt_and_team_schedules_preserve_both_stage_authority_and_charge_each_buffer_once() {
+    use crate::native_engine::strict_int4::{prefill::Int4PrefillLimits,
+        projection::{int4_prefill_team_workspace_bytes, int4_team_workspace_bytes}};
+    for compact in [false, true] {
+        let mut flags = vec!["--max-requests", "3", "--max-input-bytes", "4096",
+            "--max-result-bytes", "65536", "--max-ner-chunk-bytes", "128"];
+        if compact { flags.extend(["--input-encoding", "safe-bpe-v1"]); }
+        let (serial, mut args) = arguments(&flags); args.memory_mib = 65536;
+        let baseline = serial.validate(&args).unwrap();
+        let request = crate::canonjson::canonical_bytes(&serial.document.request(&args, baseline.document)).unwrap();
+        for (threads, rows) in [(1, None), (4, None), (1, Some(7)), (4, Some(7)),
+            (1, Some(1)), (4, Some(64))] {
+            let width = threads.to_string(); let selected_rows = rows.map(|n| n.to_string());
+            let mut selected = flags.clone(); selected.extend(["--compute-threads", &width]);
+            if let Some(rows) = selected_rows.as_deref() { selected.extend(["--prefill-rows", rows]); }
+            let (options, mut args) = arguments(&selected); args.memory_mib = 65536;
+            let limits = options.validate(&args).unwrap();
+            let prompt = rows.map(|rows| Int4PrefillLimits::required_extra_scratch_bytes(rows).unwrap()).unwrap_or(0);
+            let workers = if threads == 1 { 0 } else { match rows {
+                Some(rows) => int4_prefill_team_workspace_bytes(threads, args.group_width, rows).unwrap(),
+                None => int4_team_workspace_bytes(threads, args.group_width).unwrap(),
+            } };
+            assert_eq!(limits.common.prefill.map(|p| p.max_batch_rows), rows);
+            assert_eq!(limits.common.compute.threads, threads);
+            assert_eq!(limits.common.compute.workspace_bytes, workers);
+            assert_eq!(limits.common.native, baseline.common.native);
+            assert_eq!(limits.document.workspace_bytes, baseline.document.workspace_bytes);
+            assert_eq!(limits.document.encoding, baseline.document.encoding);
+            assert_eq!(limits.document.mapping.max_model_work, baseline.document.mapping.max_model_work);
+            assert_eq!(limits.document.mapping.verification, baseline.document.mapping.verification);
+            assert_eq!(limits.document.mapping.reduction.map_batch_chunks, 1);
+            assert!(limits.document.cohort.is_none());
+            assert_eq!(limits.model_work, baseline.model_work);
+            assert_eq!(limits.masks, baseline.masks);
+            assert_eq!(limits.transport, baseline.transport);
+            assert_eq!(crate::canonjson::canonical_bytes(&options.document.request(&args, limits.document)).unwrap(), request);
+            assert!(limits.common.minimum_memory_bytes >= baseline.common.minimum_memory_bytes);
+            assert!(limits.common.minimum_memory_bytes <= baseline.common.minimum_memory_bytes + prompt + workers,
+                "one coordinator and one worker quote cover the entire stream, including edited maps");
+            let document = options.document.validate(&args).unwrap();
+            let t = limits.transport;
+            let corpus_buffers = t.max_line_bytes as u64 * 8 + t.max_output_line_bytes as u64 * 4
+                + t.max_epoch_ids as u64 * 128 + t.max_epoch_id_bytes as u64
+                + limits.common.preparation_bytes + limits.io_bytes;
+            assert_eq!(limits.common.minimum_memory_bytes,
+                document.common.minimum_memory_bytes - args.max_input_bytes as u64 - 1
+                    - document.common.preparation_bytes + corpus_buffers);
+            let mut short = args.clone(); short.memory_mib = limits.common.minimum_memory_bytes.saturating_sub(1) / MIB;
+            assert!(options.validate(&short).is_err());
+            short.memory_mib = limits.common.minimum_memory_bytes.div_ceil(MIB);
+            options.validate(&short).unwrap();
+        }
+    }
+    let pin = "ab".repeat(32);
+    let snapshot = parsed(&["--snapshot", "existing.snapshot", "--expected-model-sha256", &pin,
+        "--compute-threads", "4", "--prefill-rows", "7"]).unwrap();
+    let Int4Task::RedactCorpus(options) = snapshot.task else { panic!("corpus task required"); };
+    let selected = options.validate(&snapshot.args).unwrap();
+    assert_eq!(selected.common.prefill.unwrap().max_batch_rows, 7);
+    assert_eq!(selected.common.compute.threads, 4);
+    assert!(selected.common.snapshot_pin.is_some());
+}
+
+#[test]
+fn invalid_corpus_prompt_rows_and_mixed_chunk_windows_refuse_before_private_io() {
+    for flags in [vec!["--prefill-rows", "0"], vec!["--prefill-rows", "65"],
+        vec!["--prefill-rows", "7", "--cohort-chunks", "1"],
+        vec!["--prefill-rows", "7", "--cohort-chunks", "3"],
+        vec!["--prefill-rows", "7", "--compute-threads", "0"],
+        vec!["--prefill-rows", "7", "--compute-threads", "65"],
+        vec!["--prefill-rows", "7", "--compute-threads", "4", "--cohort-chunks", "1"]] {
+        let (options, args) = arguments(&flags);
+        assert_eq!(options.execute_owned(args, NoIo, NoIo), Err(CandidateError::Arguments));
+    }
 }
 
 #[test]

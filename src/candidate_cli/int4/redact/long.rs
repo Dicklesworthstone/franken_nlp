@@ -100,7 +100,6 @@ impl DocumentArgs {
     // Live and retained populations preserve the serial semantic result wire.
     // Only the standalone command publishes the physical cohort wrapper.
     fn validate_population(&self, args: &Int4Args, retained_input: bool) -> Result<DocumentLimits, CandidateError> {
-        if args.prefill()?.is_some() { return Err(CandidateError::Arguments); }
         self.validate_output(args, false, args.input.as_os_str() == "-" && !retained_input)
     }
     fn validate_output(&self, args: &Int4Args, cohort_envelope: bool, population_stdin: bool) -> Result<DocumentLimits, CandidateError> {

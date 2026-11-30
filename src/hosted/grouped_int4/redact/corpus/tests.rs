@@ -335,13 +335,13 @@ fn one_population_team_workspace_is_independent_of_chunks_and_verification_stage
                 assert_eq!(item.mask_visits, fixed.mask_visits);
                 assert_eq!(item.result_bytes, fixed.result_bytes);
                 check_admission(&item, &request(&item)).unwrap();
-                assert_eq!(check_team_workspace(None, group, quote.input_bytes,
+                assert_eq!(check_team_workspace(None, group, None, quote.input_bytes,
                     quote.native.kv_bytes, quote.workspace_bytes).unwrap(), 0);
                 for threads in [2, 3, 4, 64] {
                     check_team_schedule(Some(threads), false,
-                        c.batch.detector.mapping.reduction.map_batch_chunks).unwrap();
+                        c.batch.detector.mapping.reduction.map_batch_chunks, None).unwrap();
                     let expected = int4_task_team_workspace_bytes(threads, group).unwrap();
-                    assert_eq!(check_team_workspace(Some(threads), group, quote.input_bytes,
+                    assert_eq!(check_team_workspace(Some(threads), group, None, quote.input_bytes,
                         quote.native.kv_bytes, quote.workspace_bytes).unwrap(), expected);
                     // The dispatcher owns exactly this additional reservation.
                     // Full stream buffers, original/edited maps and per-item
@@ -356,15 +356,15 @@ fn one_population_team_workspace_is_independent_of_chunks_and_verification_stage
 
 #[test]
 fn team_selection_refuses_every_cohort_mix_without_reinterpreting_legacy_schedules() {
-    check_team_schedule(None, false, 8).unwrap();
-    check_team_schedule(None, true, 3).unwrap();
+    check_team_schedule(None, false, 8, None).unwrap();
+    check_team_schedule(None, true, 3, None).unwrap();
     for threads in [2, 3, 4, 64] {
-        check_team_schedule(Some(threads), false, 1).unwrap();
+        check_team_schedule(Some(threads), false, 1, None).unwrap();
         for chunks in [0, 2, 3, 8, 64, usize::MAX] {
-            assert!(check_team_schedule(Some(threads), false, chunks).is_err());
+            assert!(check_team_schedule(Some(threads), false, chunks, None).is_err());
         }
         for chunks in [1, 3] {
-            assert!(check_team_schedule(Some(threads), true, chunks).is_err(),
+            assert!(check_team_schedule(Some(threads), true, chunks, None).is_err(),
                 "an explicit cohort, including width one, cannot silently become a row team");
         }
     }
@@ -374,17 +374,74 @@ fn team_selection_refuses_every_cohort_mix_without_reinterpreting_legacy_schedul
 fn complete_team_reservation_checks_exact_total_overflow_and_invalid_geometry() {
     let extra = int4_task_team_workspace_bytes(4, 128).unwrap();
     let input = u64::MAX - extra - 3 - 5;
-    assert_eq!(check_team_workspace(Some(4), 128, input, 3, 5).unwrap(), extra);
-    assert!(check_team_workspace(Some(4), 128, input + 1, 3, 5).is_err());
-    assert_eq!(check_team_workspace(None, 128, u64::MAX, 0, 0).unwrap(), 0);
-    assert!(check_team_workspace(None, 128, u64::MAX, 1, 0).is_err());
+    assert_eq!(check_team_workspace(Some(4), 128, None, input, 3, 5).unwrap(), extra);
+    assert!(check_team_workspace(Some(4), 128, None, input + 1, 3, 5).is_err());
+    assert_eq!(check_team_workspace(None, 128, None, u64::MAX, 0, 0).unwrap(), 0);
+    assert!(check_team_workspace(None, 128, None, u64::MAX, 1, 0).is_err());
     for threads in [0, 1, 65, usize::MAX] {
-        assert!(check_team_workspace(Some(threads), 128, 1, 1, 1).is_err());
+        assert!(check_team_workspace(Some(threads), 128, None, 1, 1, 1).is_err());
     }
-    assert!(check_team_workspace(Some(2), 0, 1, 1, 1).is_err());
+    assert!(check_team_workspace(Some(2), 0, None, 1, 1, 1).is_err());
     for (input, kv, scratch) in [(u64::MAX, 1, 1), (1, u64::MAX, 1), (1, 1, u64::MAX)] {
-        assert!(check_team_workspace(Some(2), 128, input, kv, scratch).is_err());
+        assert!(check_team_workspace(Some(2), 128, None, input, kv, scratch).is_err());
     }
+}
+
+#[test]
+fn complete_corpus_prompt_and_worker_buffers_are_separate_single_invocation_reservations() {
+    for group in [3, 127, 128] {
+        let mut c = config(group); c.batch.detector.mapping.reduction.map_batch_chunks = 1;
+        let baseline = corpus_requirements(&c, limits(), group, None, false).unwrap();
+        for rows in [1, 7, 64] {
+            let prompt_bytes = Int4PrefillLimits::required_extra_scratch_bytes(rows).unwrap();
+            let prefill = Int4PrefillLimits { max_batch_rows: rows, max_extra_scratch_bytes: prompt_bytes + 1 };
+            for verify in [false, true] {
+                c.batch.request.verify = verify;
+                let scheduled = corpus_requirements(&c, limits(), group, None, false).unwrap()
+                    .with_prefill(Some(prefill)).unwrap();
+                assert_eq!(scheduled.native, baseline.native);
+                assert_eq!(scheduled.input_bytes, baseline.input_bytes);
+                assert_eq!(scheduled.workspace_bytes, baseline.workspace_bytes + prompt_bytes);
+                for threads in [None, Some(2), Some(4), Some(64)] {
+                    check_team_schedule(threads, false, 1, Some(prefill)).unwrap();
+                    let workers = check_team_workspace(threads, group, Some(prefill), scheduled.input_bytes,
+                        scheduled.native.kv_bytes, scheduled.workspace_bytes).unwrap();
+                    let expected = threads.map(|width| int4_chat_prefill_team_workspace_bytes(width, group, rows)
+                        .unwrap()).unwrap_or(0);
+                    assert_eq!(workers, expected);
+                    assert_eq!(sum(&[scheduled.input_bytes, scheduled.native.kv_bytes,
+                        scheduled.workspace_bytes, workers]).unwrap(),
+                        baseline.input_bytes + baseline.native.kv_bytes + baseline.workspace_bytes + prompt_bytes + expected);
+                }
+            }
+        }
+    }
+    let _prefill = NlpEngine::batch_int4_redact_documents_layer_major::<std::io::Cursor<Vec<u8>>, Vec<u8>>;
+    let _combined = NlpEngine::batch_int4_redact_documents_layer_major_with_threads::<std::io::Cursor<Vec<u8>>, Vec<u8>>;
+}
+
+#[test]
+fn corpus_prefill_cannot_discount_a_cohort_or_overflow_a_complete_live_reservation() {
+    let bytes = Int4PrefillLimits::required_extra_scratch_bytes(7).unwrap();
+    let prefill = Int4PrefillLimits { max_batch_rows: 7, max_extra_scratch_bytes: bytes };
+    for threads in [None, Some(2)] {
+        for (cohorts, chunks) in [(true, 1), (true, 3), (false, 0), (false, 3)] {
+            assert!(check_team_schedule(threads, cohorts, chunks, Some(prefill)).is_err());
+        }
+    }
+    let mut c = config(127); c.batch.detector.mapping.reduction.map_batch_chunks = 1;
+    assert!(corpus_requirements(&c, limits(), 127, None, true).unwrap().with_prefill(Some(prefill)).is_err());
+    for invalid in [Int4PrefillLimits { max_batch_rows: 0, max_extra_scratch_bytes: bytes },
+        Int4PrefillLimits { max_batch_rows: 65, max_extra_scratch_bytes: u64::MAX },
+        Int4PrefillLimits { max_batch_rows: 7, max_extra_scratch_bytes: bytes - 1 }] {
+        assert!(check_team_schedule(None, false, 1, Some(invalid)).is_err());
+        assert!(corpus_requirements(&c, limits(), 127, None, false).unwrap().with_prefill(Some(invalid)).is_err());
+    }
+    assert_eq!(prompt_workspace(u64::MAX - bytes, false, Some(prefill)).unwrap(), u64::MAX);
+    assert!(prompt_workspace(u64::MAX - bytes + 1, false, Some(prefill)).is_err());
+    let mut overflowing = corpus_requirements(&c, limits(), 127, None, false).unwrap();
+    overflowing.input_bytes = u64::MAX - overflowing.native.kv_bytes - overflowing.workspace_bytes;
+    assert!(overflowing.with_prefill(Some(prefill)).is_err());
 }
 
 #[test]
@@ -412,4 +469,127 @@ fn compact_corpora_reserve_one_complete_encoder_workspace_before_stream_io() {
     let mut overflow = corpus_requirements(&c, limits(), 127, None, false).unwrap();
     overflow.input_bytes = u64::MAX;
     assert!(overflow.with_document_encoding(&planner).is_err());
+}
+
+/// Tiny weights are used only with malformed records and flush controls, so
+/// the real transport/dispatcher is exercised without any native forward.
+#[test]
+#[ignore = "controller-only fresh runtime: transport, cancellation and ownership; not native model parity"]
+fn every_population_prompt_schedule_retains_input_and_drains_before_terminal_return() {
+    use std::{io::{self, Cursor}, sync::Mutex};
+    use crate::{LeakResponsePolicy, ResourceHostConfig, RuntimePreset,
+        native_engine::{decode::DecodeCancellationKind, generation::grouped_int4::bind_candidate_model,
+            strict_int4::weights::projection_fixture}};
+    #[derive(Clone, Copy)]
+    enum Delivery { Complete, CancelAtTerminalFlush, PartialTerminal }
+    #[derive(Default)]
+    struct Observation { bytes: Vec<u8>, terminals: usize, drops: usize, input_at_drop: u64 }
+    struct Writer { host: Arc<NlpEngine>, observed: Arc<Mutex<Observation>>,
+        threads: usize, rows: usize, delivery: Delivery, stop: CancellationToken, terminal: bool }
+    impl Write for Writer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let event: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            self.terminal = event["event"] == "run_complete";
+            assert_eq!(self.host.resources().outstanding_closure_snapshot().active_closures, 1);
+            let mut observed = self.observed.lock().unwrap();
+            if self.terminal {
+                observed.terminals += 1;
+                let snapshot = self.host.resources().memory_snapshot();
+                let kv = snapshot.by_class.get(&MemoryClass::KvPages).map_or(0, |v| v.committed_bytes);
+                if self.threads > 1 {
+                    assert_eq!(kv, 0, "post-join terminal publication outlives native state");
+                    assert_eq!(snapshot.by_class[&MemoryClass::ActivationScratch].committed_bytes,
+                        int4_chat_prefill_team_workspace_bytes(self.threads, 32, self.rows).unwrap());
+                } else { assert!(kv > 0, "legacy serial terminal scheduling remains unchanged"); }
+                if matches!(self.delivery, Delivery::PartialTerminal) {
+                    observed.bytes.extend_from_slice(&bytes[..7]);
+                    return Err(io::Error::other("injected redaction terminal partial write"));
+                }
+            }
+            observed.bytes.extend_from_slice(bytes); Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            if self.terminal && matches!(self.delivery, Delivery::CancelAtTerminalFlush) {
+                self.stop.cancel(DecodeCancellationKind::Shutdown);
+            }
+            Ok(())
+        }
+    }
+    impl Drop for Writer {
+        fn drop(&mut self) {
+            let snapshot = self.host.resources().memory_snapshot();
+            let mut observed = self.observed.lock().unwrap();
+            observed.input_at_drop = snapshot.by_class.get(&MemoryClass::JobBuffers)
+                .map_or(0, |v| v.committed_bytes + v.reserved_bytes);
+            observed.drops += 1;
+        }
+    }
+    assert!(crate::installed_process_resources().is_none());
+    let host = Arc::new(NlpEngine::builder().resource_config(ResourceHostConfig {
+        runtime_preset: RuntimePreset::CurrentThread, runtime_workers: 1,
+        max_blocking_coordinators: 1, scoped_cpu_children_per_coordinator: 2,
+        helper_threads: 0, thread_ceiling: 4, memory_ceiling_bytes: 1024 << 20,
+        leak_response_policy: LeakResponsePolicy::PanicInLabOrCi,
+    }).build().unwrap());
+    let lease = host.resources().acquire_lease();
+    let loaded = allocate(Pending::reserve(&lease, MemoryClass::Weights, 1 << 20).unwrap(),
+        || Ok(projection_fixture(32).0)).unwrap();
+    let model = ResidentInt4 { inner: Arc::new(ResidentModel { loaded, lease }) };
+    let controls = crate::tokenizer::pinned_controls::pinned().unwrap();
+    let eos = controls.template_controls().entries().iter()
+        .find(|entry| entry.special && entry.surface == crate::template::IM_END).unwrap().id;
+    let planner = Arc::new(SourceTaskPlanner::pinned(controls.template_controls(), eos).unwrap());
+    let vocabulary = Arc::new(ExtractionVocabulary::pinned(controls.template_controls()).unwrap());
+    let baseline = host.resources().memory_snapshot();
+    let prefill = Int4PrefillLimits { max_batch_rows: 7,
+        max_extra_scratch_bytes: Int4PrefillLimits::required_extra_scratch_bytes(7).unwrap() };
+    let mut expected = None;
+    for (threads, prompt) in [(1, None), (3, None), (1, Some(prefill)), (3, Some(prefill))] {
+        for delivery in [Delivery::Complete, Delivery::CancelAtTerminalFlush, Delivery::PartialTerminal] {
+            let mut config = config(32);
+            config.batch.detector.mapping.reduction.map_batch_chunks = 1;
+            config.batch.ner_identity.tokenizer_digest = planner.tokenizer_digest();
+            config.batch.ner_identity.template_digest = *planner.template_digest();
+            config.batch.ner_identity = bind_candidate_model(config.batch.ner_identity, model.model_identity()).unwrap();
+            let mut limits = limits(); limits.native.run.max_elapsed = Duration::from_secs(120);
+            let charge = corpus_requirements(&config, limits, 32, None, false).unwrap().input_bytes;
+            let observed = Arc::new(Mutex::new(Observation::default()));
+            let stop = CancellationToken::default();
+            let writer = Writer { host: Arc::clone(&host), observed: Arc::clone(&observed), threads,
+                rows: prompt.map_or(1, |p| p.max_batch_rows), delivery, stop: stop.clone(), terminal: false };
+            let input = Cursor::new(b"invalid-json\n{\"flush\":true}\n".to_vec());
+            let result = match (threads, prompt) {
+                (1, None) => host.batch_int4_redact_documents(&model, Arc::clone(&planner), Arc::clone(&vocabulary),
+                    config, None, limits, PackedInt4Kernel::scalar(), input, writer, stop),
+                (1, Some(prefill)) => host.batch_int4_redact_documents_layer_major(&model, Arc::clone(&planner),
+                    Arc::clone(&vocabulary), config, None, limits, PackedInt4Kernel::scalar(), prefill, input, writer, stop),
+                (_, None) => host.batch_int4_redact_documents_with_threads(&model, Arc::clone(&planner),
+                    Arc::clone(&vocabulary), config, None, limits, PackedInt4Kernel::scalar(), threads, input, writer, stop),
+                (_, Some(prefill)) => host.batch_int4_redact_documents_layer_major_with_threads(&model, Arc::clone(&planner),
+                    Arc::clone(&vocabulary), config, None, limits, PackedInt4Kernel::scalar(), threads, prefill, input, writer, stop),
+            };
+            match delivery {
+                Delivery::Complete => {
+                    let summary = result.unwrap();
+                    assert_eq!(summary.failed, 1); assert_eq!(summary.succeeded, 0); assert_eq!(summary.flushes, 2);
+                    assert_eq!(summary.reserved_work, crate::batch::BatchWork::default());
+                }
+                Delivery::CancelAtTerminalFlush => assert!(matches!(result, Err(HostedError::Stopped { stop, .. })
+                    if stop.kind == DecodeCancellationKind::Shutdown)),
+                Delivery::PartialTerminal => assert!(matches!(result, Err(HostedError::Batch(error))
+                    if error.fault.code == BatchCode::OutputIo)),
+            }
+            let observed = observed.lock().unwrap();
+            assert_eq!(observed.terminals, 1); assert_eq!(observed.drops, 1);
+            assert!(observed.input_at_drop >= charge);
+            if matches!(delivery, Delivery::Complete) {
+                if let Some(expected) = &expected { assert_eq!(&observed.bytes, expected); }
+                else { expected = Some(observed.bytes.clone()); }
+            }
+            assert_eq!(host.resources().memory_snapshot(), baseline);
+            let closures = host.resources().outstanding_closure_snapshot();
+            assert_eq!(closures.active_closures, 0); assert_eq!(closures.wrapper_cancelled_closures, 0);
+            assert_eq!(Arc::strong_count(&planner), 1); assert_eq!(Arc::strong_count(&vocabulary), 1);
+        }
+    }
 }

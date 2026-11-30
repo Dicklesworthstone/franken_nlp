@@ -53,7 +53,21 @@ impl NlpEngine {
         reader: R, writer: W, cancellation: CancellationToken) -> Result<BatchSummary, HostedError>
     where R: BufRead + Send + 'static, W: Write + Send + 'static {
         self.batch_int4_redact_documents_for_schedule(model, planner, vocabulary, config,
-            pseudonyms, limits, kernel, reader, writer, cancellation, false, None)
+            pseudonyms, limits, kernel, reader, writer, cancellation, false, None, None)
+    }
+
+    /// Bound the prompt workspace once for every original and freshly edited
+    /// source chunk, without changing document commits or corpus allowances.
+    #[allow(clippy::too_many_arguments)]
+    pub fn batch_int4_redact_documents_layer_major<R, W>(&self, model: &ResidentInt4,
+        planner: Arc<SourceTaskPlanner>, vocabulary: Arc<ExtractionVocabulary>,
+        config: RedactionCorpusConfig<Int4DocumentRedactionBatchConfig>,
+        pseudonyms: Option<RedactionPseudonyms>, limits: CorpusLimits, kernel: PackedInt4Kernel,
+        prefill: Int4PrefillLimits, reader: R, writer: W, cancellation: CancellationToken)
+        -> Result<BatchSummary, HostedError>
+    where R: BufRead + Send + 'static, W: Write + Send + 'static {
+        self.batch_int4_redact_documents_for_schedule(model, planner, vocabulary, config,
+            pseudonyms, limits, kernel, reader, writer, cancellation, false, None, Some(prefill))
     }
 
     /// Reuse one fixed numerical row team across every document and both NER
@@ -69,7 +83,21 @@ impl NlpEngine {
         -> Result<BatchSummary, HostedError>
     where R: BufRead + Send + 'static, W: Write + Send + 'static {
         self.batch_int4_redact_documents_for_schedule(model, planner, vocabulary, config,
-            pseudonyms, limits, kernel, reader, writer, cancellation, false, Some(compute_threads))
+            pseudonyms, limits, kernel, reader, writer, cancellation, false, Some(compute_threads), None)
+    }
+
+    /// Keep one batch-capable row team across bounded original and edited
+    /// prompts. The terminal frame remains deferred until every worker joins.
+    #[allow(clippy::too_many_arguments)]
+    pub fn batch_int4_redact_documents_layer_major_with_threads<R, W>(&self, model: &ResidentInt4,
+        planner: Arc<SourceTaskPlanner>, vocabulary: Arc<ExtractionVocabulary>,
+        config: RedactionCorpusConfig<Int4DocumentRedactionBatchConfig>,
+        pseudonyms: Option<RedactionPseudonyms>, limits: CorpusLimits, kernel: PackedInt4Kernel,
+        compute_threads: usize, prefill: Int4PrefillLimits, reader: R, writer: W,
+        cancellation: CancellationToken) -> Result<BatchSummary, HostedError>
+    where R: BufRead + Send + 'static, W: Write + Send + 'static {
+        self.batch_int4_redact_documents_for_schedule(model, planner, vocabulary, config,
+            pseudonyms, limits, kernel, reader, writer, cancellation, false, Some(compute_threads), Some(prefill))
     }
 
     /// Stream ordered documents with native chunk cohorts in both detection
@@ -85,7 +113,7 @@ impl NlpEngine {
         reader: R, writer: W, cancellation: CancellationToken) -> Result<BatchSummary, HostedError>
     where R: BufRead + Send + 'static, W: Write + Send + 'static {
         self.batch_int4_redact_documents_for_schedule(model, planner, vocabulary, config,
-            pseudonyms, limits, kernel, reader, writer, cancellation, true, None)
+            pseudonyms, limits, kernel, reader, writer, cancellation, true, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -94,7 +122,7 @@ impl NlpEngine {
         config: RedactionCorpusConfig<Int4DocumentRedactionBatchConfig>,
         pseudonyms: Option<RedactionPseudonyms>, limits: CorpusLimits, kernel: PackedInt4Kernel,
         reader: R, writer: W, cancellation: CancellationToken, cohorts: bool,
-        compute_threads: Option<usize>) -> Result<BatchSummary, HostedError>
+        compute_threads: Option<usize>, prefill: Option<Int4PrefillLimits>) -> Result<BatchSummary, HostedError>
     where R: BufRead + Send + 'static, W: Write + Send + 'static {
         match compute_threads {
             Some(width) => dispatch::preflight_int4_team(self, limits.native.run, width)?,
@@ -102,7 +130,10 @@ impl NlpEngine {
         }
         if !Arc::ptr_eq(self.resources(), model.resources()) { return Err(HostedError::ResourceDomain); }
         redact_task::check_model(&config.batch.ner_identity, model.model_identity()).map_err(redaction_error)?;
-        check_team_schedule(compute_threads, cohorts, config.batch.detector.mapping.reduction.map_batch_chunks)?;
+        check_team_schedule(compute_threads, cohorts, config.batch.detector.mapping.reduction.map_batch_chunks, prefill)?;
+        if let Some(prefill) = prefill {
+            document_batch::check_prefill(&config.batch, prefill).map_err(HostedError::BatchSetup)?;
+        }
         if cohorts {
             document_batch::check_cohort_configuration(&planner, &config.batch, model.model_identity(),
                 limits.native.context_tokens).map_err(HostedError::BatchSetup)?;
@@ -112,8 +143,8 @@ impl NlpEngine {
         }
         let width = model.model_identity().group_width();
         let required = corpus_requirements(&config, limits, width, pseudonyms.as_ref(), cohorts)?
-            .with_document_encoding(&planner)?;
-        check_team_workspace(compute_threads, width, required.input_bytes,
+            .with_document_encoding(&planner)?.with_prefill(prefill)?;
+        check_team_workspace(compute_threads, width, prefill, required.input_bytes,
             required.native.kv_bytes, required.workspace_bytes)?;
         let lease = self.resources().acquire_lease();
         let input = allocate(Pending::reserve(&lease, MemoryClass::JobBuffers, required.input_bytes)?,
@@ -159,8 +190,12 @@ impl NlpEngine {
                     }).map(|engine| engine.with_kernel(kernel)).map_err(native_error)
                 })?;
                 let result = {
-                    let mut processor = NativeInt4DocumentRedactionBatch::new(&planner, config.batch,
-                        &mut engine.value, &vocabulary, context.as_ref(), admission).map_err(HostedError::BatchSetup)?;
+                    let mut processor = match prefill {
+                        None => NativeInt4DocumentRedactionBatch::new(&planner, config.batch,
+                            &mut engine.value, &vocabulary, context.as_ref(), admission),
+                        Some(prefill) => NativeInt4DocumentRedactionBatch::new_layer_major(&planner, config.batch,
+                            &mut engine.value, &vocabulary, context.as_ref(), admission, prefill),
+                    }.map_err(HostedError::BatchSetup)?;
                     stream::run_ndjson(&mut input.value.reader, &mut input.value.writer,
                         &mut processor, limits.transport, control).map_err(HostedError::Batch)
                 };
@@ -175,8 +210,8 @@ impl NlpEngine {
             drop(lease);
             result
         }),
-        Some(threads) => dispatch::run_int4_team_with_finalize(self, limits.native.run, cancellation,
-            model, threads, kernel, move |weights, control, team| {
+        Some(threads) => dispatch::run_int4_prefill_team_with_finalize(self, limits.native.run, cancellation,
+            model, threads, kernel, prefill.map_or(1, |limits| limits.max_batch_rows), move |weights, control, team| {
                 let mut input = input;
                 checkpoint(control)?;
                 let Preparation { planner, vocabulary, config, secret } =
@@ -195,8 +230,12 @@ impl NlpEngine {
                         .with_projection_executor(team).map_err(native_error)
                 })?;
                 let completion = {
-                    let mut processor = NativeInt4DocumentRedactionBatch::new(&planner, config.batch,
-                        &mut engine.value, &vocabulary, context.as_ref(), admission).map_err(HostedError::BatchSetup)?;
+                    let mut processor = match prefill {
+                        None => NativeInt4DocumentRedactionBatch::new(&planner, config.batch,
+                            &mut engine.value, &vocabulary, context.as_ref(), admission),
+                        Some(prefill) => NativeInt4DocumentRedactionBatch::new_layer_major(&planner, config.batch,
+                            &mut engine.value, &vocabulary, context.as_ref(), admission, prefill),
+                    }.map_err(HostedError::BatchSetup)?;
                     stream::deferred::run_ndjson_deferred(&mut input.value.reader, &mut input.value.writer,
                         &mut processor, limits.transport, control).map_err(HostedError::Batch)?
                 };
@@ -218,19 +257,22 @@ impl<R, W: Write> DeferredRedactionStream<R, W> {
     }
 }
 
-fn check_team_schedule(threads: Option<usize>, cohorts: bool, map_batch_chunks: usize)
+fn check_team_schedule(threads: Option<usize>, cohorts: bool, map_batch_chunks: usize,
+    prefill: Option<Int4PrefillLimits>)
     -> Result<(), HostedError> {
-    if threads.is_some() && (cohorts || map_batch_chunks != 1) {
-        return Err(HostedError::Limits("INT4 redaction population teams require serial chunk scheduling"));
+    if let Some(prefill) = prefill { prefill.validate().map_err(native_error)?; }
+    if (threads.is_some() || prefill.is_some()) && (cohorts || map_batch_chunks != 1) {
+        return Err(HostedError::Limits("INT4 redaction population teams and prefill require serial chunk scheduling"));
     }
     Ok(())
 }
 
 /// The dispatcher owns and charges this additional workspace once. Combining
 /// it with the ordinary quote here rejects arithmetic overflow before any IO.
-fn check_team_workspace(threads: Option<usize>, group_width: usize, input_bytes: u64,
+fn check_team_workspace(threads: Option<usize>, group_width: usize, prefill: Option<Int4PrefillLimits>, input_bytes: u64,
     kv_bytes: u64, workspace_bytes: u64) -> Result<u64, HostedError> {
-    let extra = threads.map(|width| int4_task_team_workspace_bytes(width, group_width))
+    let rows = prefill.map_or(1, |limits| limits.max_batch_rows);
+    let extra = threads.map(|width| int4_chat_prefill_team_workspace_bytes(width, group_width, rows))
         .transpose()?.unwrap_or(0);
     sum(&[input_bytes, kv_bytes, workspace_bytes, extra])?;
     Ok(extra)
@@ -243,6 +285,11 @@ struct CorpusRequirements {
     cohort: Option<Int4SourceMapCohortRequirement>,
 }
 impl CorpusRequirements {
+    fn with_prefill(mut self, prefill: Option<Int4PrefillLimits>) -> Result<Self, HostedError> {
+        self.workspace_bytes = prompt_workspace(self.workspace_bytes, self.cohort.is_some(), prefill)?;
+        sum(&[self.input_bytes, self.native.kv_bytes, self.workspace_bytes])?;
+        Ok(self)
+    }
     fn with_document_encoding(mut self, planner: &SourceTaskPlanner) -> Result<Self, HostedError> {
         // Prepared records retain their exact operation through both scans.
         // Encoding is sequential, so one bounded workspace serves all probes
@@ -253,6 +300,12 @@ impl CorpusRequirements {
         sum(&[self.input_bytes, self.native.kv_bytes, self.workspace_bytes])?;
         Ok(self)
     }
+}
+fn prompt_workspace(base: u64, cohorts: bool, prefill: Option<Int4PrefillLimits>) -> Result<u64, HostedError> {
+    if cohorts && prefill.is_some() {
+        return Err(HostedError::Limits("INT4 redaction chunk cohorts cannot use single-context prefill"));
+    }
+    prefill::with_extra_workspace(base, prefill)
 }
 fn corpus_requirements(config: &RedactionCorpusConfig<Int4DocumentRedactionBatchConfig>,
     limits: CorpusLimits, width: usize, secret: Option<&RedactionPseudonyms>, cohorts: bool)

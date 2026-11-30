@@ -25,6 +25,7 @@ struct JobExecution<R> {
     limits: JobHostLimits,
     required: JobRequirements,
     width: usize,
+    prefill: Option<Int4PrefillLimits>,
     lease: EngineLease,
 }
 
@@ -46,7 +47,21 @@ impl NlpEngine {
         reader: R, cancellation: CancellationToken) -> Result<JobProgress, HostedJobError>
     where R: BufRead + Send + 'static {
         self.job_int4_redact_document_for_schedule(model, planner, vocabulary, config,
-            pseudonyms, request, limits, kernel, reader, cancellation, false, None)
+            pseudonyms, request, limits, kernel, reader, cancellation, false, None, None)
+    }
+
+    /// Reuse bounded prompt rows across every complete retained document and
+    /// fresh verification. Prompt width is excluded from the semantic recipe.
+    #[allow(clippy::too_many_arguments)]
+    pub fn job_int4_redact_document_layer_major<R>(&self, model: &ResidentInt4,
+        planner: Arc<SourceTaskPlanner>, vocabulary: Arc<ExtractionVocabulary>,
+        config: RedactionCorpusConfig<Int4RedactionJobConfig>, pseudonyms: Option<RedactionPseudonyms>,
+        request: SourceJobRequest, limits: JobHostLimits, kernel: PackedInt4Kernel,
+        prefill: Int4PrefillLimits, reader: R, cancellation: CancellationToken)
+        -> Result<JobProgress, HostedJobError>
+    where R: BufRead + Send + 'static {
+        self.job_int4_redact_document_for_schedule(model, planner, vocabulary, config,
+            pseudonyms, request, limits, kernel, reader, cancellation, false, None, Some(prefill))
     }
 
     /// Reuse one persistent numerical row team across all retained documents
@@ -61,7 +76,21 @@ impl NlpEngine {
         compute_threads: usize, reader: R, cancellation: CancellationToken) -> Result<JobProgress, HostedJobError>
     where R: BufRead + Send + 'static {
         self.job_int4_redact_document_for_schedule(model, planner, vocabulary, config,
-            pseudonyms, request, limits, kernel, reader, cancellation, false, Some(compute_threads))
+            pseudonyms, request, limits, kernel, reader, cancellation, false, Some(compute_threads), None)
+    }
+
+    /// One batch-capable row team serves both detection stages of every item.
+    /// A resume may select new prompt/team widths without renewing work debt.
+    #[allow(clippy::too_many_arguments)]
+    pub fn job_int4_redact_document_layer_major_with_threads<R>(&self, model: &ResidentInt4,
+        planner: Arc<SourceTaskPlanner>, vocabulary: Arc<ExtractionVocabulary>,
+        config: RedactionCorpusConfig<Int4RedactionJobConfig>, pseudonyms: Option<RedactionPseudonyms>,
+        request: SourceJobRequest, limits: JobHostLimits, kernel: PackedInt4Kernel,
+        compute_threads: usize, prefill: Int4PrefillLimits, reader: R, cancellation: CancellationToken)
+        -> Result<JobProgress, HostedJobError>
+    where R: BufRead + Send + 'static {
+        self.job_int4_redact_document_for_schedule(model, planner, vocabulary, config,
+            pseudonyms, request, limits, kernel, reader, cancellation, false, Some(compute_threads), Some(prefill))
     }
 
     /// Create or resume the explicit native chunk-cohort schedule. The frozen
@@ -76,7 +105,7 @@ impl NlpEngine {
         reader: R, cancellation: CancellationToken) -> Result<JobProgress, HostedJobError>
     where R: BufRead + Send + 'static {
         self.job_int4_redact_document_for_schedule(model, planner, vocabulary, config,
-            pseudonyms, request, limits, kernel, reader, cancellation, true, None)
+            pseudonyms, request, limits, kernel, reader, cancellation, true, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -84,7 +113,8 @@ impl NlpEngine {
         planner: Arc<SourceTaskPlanner>, vocabulary: Arc<ExtractionVocabulary>,
         config: RedactionCorpusConfig<Int4RedactionJobConfig>, pseudonyms: Option<RedactionPseudonyms>,
         request: SourceJobRequest, limits: JobHostLimits, kernel: PackedInt4Kernel,
-        reader: R, cancellation: CancellationToken, cohorts: bool, compute_threads: Option<usize>)
+        reader: R, cancellation: CancellationToken, cohorts: bool, compute_threads: Option<usize>,
+        prefill: Option<Int4PrefillLimits>)
         -> Result<JobProgress, HostedJobError>
     where R: BufRead + Send + 'static {
         match compute_threads {
@@ -95,7 +125,10 @@ impl NlpEngine {
             return Err(HostedError::ResourceDomain.into());
         }
         check_team_schedule(compute_threads, cohorts,
-            config.batch.batch.detector.mapping.reduction.map_batch_chunks)?;
+            config.batch.batch.detector.mapping.reduction.map_batch_chunks, prefill)?;
+        if let Some(prefill) = prefill {
+            document_batch::check_prefill(&config.batch.batch, prefill).map_err(HostedError::BatchSetup)?;
+        }
         if cohorts {
             redact_job::check_cohort_configuration(&planner, &config.batch, model.model_identity(),
                 request.limits, limits.native.context_tokens).map_err(HostedError::BatchSetup)?;
@@ -110,8 +143,8 @@ impl NlpEngine {
         } else {
             job_requirements(&config, request.limits, limits, width, pseudonyms.as_ref(),
                 request.mode.input_memory())?
-        }.with_document_encoding(&planner)?;
-        check_team_workspace(compute_threads, width, required.input_bytes,
+        }.with_document_encoding(&planner)?.with_prefill(prefill)?;
+        check_team_workspace(compute_threads, width, prefill, required.input_bytes,
             required.native.kv_bytes, required.workspace_bytes)?;
         let lease = self.resources().acquire_lease();
         let input = allocate(Pending::reserve(&lease, MemoryClass::JobBuffers, required.input_bytes)?,
@@ -119,13 +152,13 @@ impl NlpEngine {
                 planner, vocabulary, config, secret: pseudonyms, request }), reader }))?;
         let kv = Pending::reserve(&lease, MemoryClass::KvPages, required.native.kv_bytes)?;
         let workspace = Pending::reserve(&lease, MemoryClass::ActivationScratch, required.workspace_bytes)?;
-        let execution = JobExecution { input, kv, workspace, limits, required, width, lease };
+        let execution = JobExecution { input, kv, workspace, limits, required, width, prefill, lease };
         let model = model.clone();
         let completed = match compute_threads {
             None => dispatch::run(self, limits.native.run, cancellation, move |control|
                 execution.run(&model.inner.loaded.value, kernel, None, control)),
-            Some(threads) => dispatch::run_int4_team(self, limits.native.run, cancellation,
-                model, threads, kernel, move |weights, control, team|
+            Some(threads) => dispatch::run_int4_prefill_team(self, limits.native.run, cancellation,
+                model, threads, kernel, prefill.map_or(1, |limits| limits.max_batch_rows), move |weights, control, team|
                     execution.run(weights, kernel, Some(team), control)),
         }?;
         // Physical cancellation/drain failure takes precedence even if the
@@ -138,7 +171,7 @@ impl<R: BufRead> JobExecution<R> {
     fn run<'weights>(self, weights: &'weights Int4ModelWeights, kernel: PackedInt4Kernel,
         projection: Option<&'weights mut (dyn Int4ProjectionExecutor + 'weights)>,
         control: &mut RunControl) -> Result<Result<JobProgress, JobRunError>, HostedError> {
-        let Self { input, kv, workspace, limits, required, width, lease } = self;
+        let Self { input, kv, workspace, limits, required, width, prefill, lease } = self;
         // Capture the complete charged owner, including queued cancellation.
         let mut input = input;
         checkpoint(control)?;
@@ -184,9 +217,12 @@ impl<R: BufRead> JobExecution<R> {
                 }
             })?;
             let result = (|| {
-                let processor = Int4RedactionJobProcessor::new(&planner, config.batch,
-                    &mut engine.value, &vocabulary, context.as_ref(), admission)
-                    .map_err(JobRunError::Processor)?;
+                let processor = match prefill {
+                    None => Int4RedactionJobProcessor::new(&planner, config.batch,
+                        &mut engine.value, &vocabulary, context.as_ref(), admission),
+                    Some(prefill) => Int4RedactionJobProcessor::new_layer_major(&planner, config.batch,
+                        &mut engine.value, &vocabulary, context.as_ref(), admission, prefill),
+                }.map_err(JobRunError::Processor)?;
                 run_population(request, &population, processor, control)
             })();
             drop(engine);
@@ -211,6 +247,11 @@ struct JobRequirements {
     cohort: Option<Int4SourceMapCohortRequirement>,
 }
 impl JobRequirements {
+    fn with_prefill(mut self, prefill: Option<Int4PrefillLimits>) -> Result<Self, HostedError> {
+        self.workspace_bytes = prompt_workspace(self.workspace_bytes, self.cohort.is_some(), prefill)?;
+        sum(&[self.input_bytes, self.native.kv_bytes, self.workspace_bytes])?;
+        Ok(self)
+    }
     fn with_document_encoding(mut self, planner: &SourceTaskPlanner) -> Result<Self, HostedError> {
         let encoding = planner.map_document_encoding_workspace_bytes()
             .map_err(|_| HostedError::Limits("INT4 redaction job document encoding admission"))?;

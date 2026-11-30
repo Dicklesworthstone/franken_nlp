@@ -118,7 +118,8 @@ fn compact_job_tokenizer_allowances_do_not_multiply_lifetime_native_or_attempt_a
         assert_eq!(expanded.document.encoding, Some(compact));
         assert_eq!(expanded.model_work, limits.model_work);
         assert_eq!(expanded.masks, limits.masks);
-        for schedule in [vec!["--cohort-chunks", "3"], vec!["--compute-threads", "3"]] {
+        for schedule in [vec!["--cohort-chunks", "3"], vec!["--compute-threads", "3"],
+            vec!["--prefill-rows", "7"], vec!["--prefill-rows", "7", "--compute-threads", "3"]] {
             let mut flags = vec!["--input-encoding", "safe-bpe-v1"]; flags.extend(schedule);
             let (scheduled, args) = command(operation, &flags);
             assert_eq!(scheduled.args.validate(&args).unwrap().encoding, Some(compact));
@@ -345,7 +346,7 @@ fn live_stream_unrequested_storage_and_generation_options_cannot_silently_change
     for extra in [vec!["--max-requests", "3"], vec!["--ndjson"], vec!["--chunked"],
         vec!["--max-corpus-mask-node-visits", "9"], vec!["--rules-only"],
         vec!["--defaults", "private"], vec!["--spool-input"], vec!["--key", "secret"],
-        vec!["--prefill-rows", "1"], vec!["--seed", "ab"], vec!["--logprobs"]] {
+        vec!["--seed", "ab"], vec!["--logprobs"]] {
         let mut words = argv("start"); words.extend(extra.into_iter().map(str::to_owned));
         assert!(parse(words).is_err());
     }
@@ -443,6 +444,98 @@ fn retained_job_team_admits_one_workspace_without_replenishing_any_lifetime_axis
             args.memory_mib = selected.common.minimum_memory_bytes.div_ceil(MIB);
             let admitted = threaded.args.validate(&args).unwrap();
             threaded.args.lifetime_limits(&args, admitted, stored).unwrap();
+        }
+    }
+}
+
+#[test]
+fn start_and_resume_compose_prompt_rows_with_workers_without_changing_lifetime_authority() {
+    use crate::native_engine::strict_int4::{prefill::Int4PrefillLimits,
+        projection::{int4_prefill_team_workspace_bytes, int4_team_workspace_bytes}};
+    for operation in ["start", "resume"] {
+        for compact in [false, true] {
+            let mut flags = vec!["--max-input-bytes", "4096", "--max-result-bytes", "65536",
+                "--max-ner-chunk-bytes", "128"];
+            if compact { flags.extend(["--input-encoding", "safe-bpe-v1"]); }
+            let (serial, args) = command(operation, &flags);
+            let document = serial.args.validate(&args).unwrap();
+            let stored = lifetime(&args, document);
+            let baseline = serial.args.lifetime_limits(&args, document, stored).unwrap();
+            let request = crate::canonjson::canonical_bytes(&serial.args.document.request(&args, document)).unwrap();
+            for (threads, rows) in [(1, None), (4, None), (1, Some(7)), (4, Some(7)),
+                (1, Some(1)), (4, Some(64))] {
+                let width = threads.to_string(); let selected_rows = rows.map(|n| n.to_string());
+                let mut selected = flags.clone(); selected.extend(["--compute-threads", &width]);
+                if let Some(rows) = selected_rows.as_deref() { selected.extend(["--prefill-rows", rows]); }
+                let (job, args) = command(operation, &selected);
+                let document = job.args.validate(&args).unwrap();
+                let limits = job.args.lifetime_limits(&args, document, stored).unwrap();
+                let prompt = rows.map(|rows| Int4PrefillLimits::required_extra_scratch_bytes(rows).unwrap()).unwrap_or(0);
+                let workers = if threads == 1 { 0 } else { match rows {
+                    Some(rows) => int4_prefill_team_workspace_bytes(threads, args.group_width, rows).unwrap(),
+                    None => int4_team_workspace_bytes(threads, args.group_width).unwrap(),
+                } };
+                assert_eq!(limits.common.prefill.map(|p| p.max_batch_rows), rows);
+                assert_eq!(limits.common.compute.threads, threads);
+                assert_eq!(limits.common.compute.workspace_bytes, workers);
+                assert_eq!(limits.common.native, baseline.common.native);
+                assert_eq!(document.workspace_bytes, baseline.document.workspace_bytes);
+                assert_eq!(document.encoding, baseline.document.encoding);
+                assert_eq!(document.mapping.max_model_work, baseline.document.mapping.max_model_work);
+                assert_eq!(document.mapping.max_mask_visits, baseline.document.mapping.max_mask_visits);
+                assert_eq!(document.mapping.reduction.map_batch_chunks, 1);
+                assert!(document.cohort.is_none());
+                assert_eq!(limits.model_work, stored.max_work.int4_model_work());
+                assert_eq!(limits.masks, stored.max_work.mask_node_visits);
+                assert_eq!(limits.buffer_bytes, baseline.buffer_bytes);
+                assert_eq!(limits.transport, baseline.transport);
+                assert_eq!(crate::canonjson::canonical_bytes(&job.args.document.request(&args, document)).unwrap(), request);
+                assert!(limits.common.minimum_memory_bytes >= baseline.common.minimum_memory_bytes);
+                assert!(limits.common.minimum_memory_bytes <= baseline.common.minimum_memory_bytes + prompt + workers);
+                assert_eq!(limits.common.minimum_memory_bytes,
+                    document.common.minimum_memory_bytes - args.max_input_bytes as u64 - 1
+                        - document.common.preparation_bytes + limits.buffer_bytes + RECIPE_RESERVE_BYTES);
+                let mut enlarged = stored; enlarged.max_items *= 2; enlarged.max_attempts *= 2;
+                let more_attempts = job.args.lifetime_limits(&args, document, enlarged).unwrap();
+                assert_eq!(more_attempts.model_work, limits.model_work);
+                assert_eq!(more_attempts.masks, limits.masks);
+                assert_eq!(more_attempts.common.compute.workspace_bytes, workers);
+                let mut short = args.clone(); short.memory_mib = limits.common.minimum_memory_bytes.saturating_sub(1) / MIB;
+                if let Ok(document) = job.args.validate(&short) {
+                    assert!(job.args.lifetime_limits(&short, document, stored).is_err());
+                }
+                short.memory_mib = limits.common.minimum_memory_bytes.div_ceil(MIB);
+                let document = job.args.validate(&short).unwrap();
+                job.args.lifetime_limits(&short, document, stored).unwrap();
+            }
+        }
+    }
+    let mut words = argv("resume");
+    let at = words.iter().position(|s| s == "--source-dir").unwrap(); words.drain(at..at + 4);
+    words.extend(["--snapshot", "pinned.int4", "--expected-model-sha256"].into_iter().map(str::to_owned));
+    words.push("ab".repeat(32));
+    words.extend(["--use-retained-input", "--max-retained-input-mib", "16",
+        "--compute-threads", "4", "--prefill-rows", "7", "--input-encoding", "safe-bpe-v1"]
+        .into_iter().map(str::to_owned));
+    let (retained, args) = parse(words).unwrap();
+    let document = retained.args.validate(&args).unwrap();
+    assert!(document.common.snapshot_pin.is_some());
+    assert!(document.encoding.is_some());
+    assert_eq!(document.common.prefill.unwrap().max_batch_rows, 7);
+    assert_eq!(document.common.compute.threads, 4);
+}
+
+#[test]
+fn invalid_retained_prompt_rows_and_cohort_mixtures_refuse_before_keys_or_storage() {
+    for operation in ["start", "resume"] {
+        for flags in [vec!["--prefill-rows", "0"], vec!["--prefill-rows", "65"],
+            vec!["--prefill-rows", "7", "--cohort-chunks", "1"],
+            vec!["--prefill-rows", "7", "--cohort-chunks", "3"],
+            vec!["--prefill-rows", "7", "--compute-threads", "0"],
+            vec!["--prefill-rows", "7", "--compute-threads", "65"],
+            vec!["--prefill-rows", "7", "--compute-threads", "4", "--cohort-chunks", "1"]] {
+            let (job, args) = command(operation, &flags);
+            assert_eq!(job.execute_owned(args, NoIo, &mut NoIo).unwrap_err().code, "invalid_job_options");
         }
     }
 }

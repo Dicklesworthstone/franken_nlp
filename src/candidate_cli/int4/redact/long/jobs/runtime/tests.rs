@@ -312,6 +312,16 @@ fn source_to_snapshot_resume_reuses_commits_and_materialization_without_new_atte
     assert_eq!(second["output"]["attempts"], first["output"]["attempts"]);
     assert_eq!(second["output"]["reserved_work"], first["output"]["reserved_work"]);
     assert_eq!(std::fs::read(&materialized).unwrap(), committed);
+    for rows in ["1", "7"] {
+        let mut prefill = flags.to_vec(); prefill.extend(["--prefill-rows", rows]);
+        let (job, args) = resume(&prefill);
+        let mut output = Vec::new(); job.execute_owned(args, Cursor::new(input.to_vec()), &mut output).unwrap();
+        let output: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(output["output"]["attempts"], first["output"]["attempts"], "prompt rows {rows}");
+        assert_eq!(output["output"]["reserved_work"], first["output"]["reserved_work"]);
+        assert_eq!(output["output"]["committed"], first["output"]["committed"]);
+        assert_eq!(std::fs::read(&materialized).unwrap(), committed);
+    }
     let (mut changed, args) = resume(&flags);
     changed.args.document.redaction.flags.no_verify = true;
     let mut output = Vec::new();

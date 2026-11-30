@@ -242,8 +242,12 @@ a controller-only, ignored test until the required checkpoint executes it.
 
 The complete-document `redact-document` route also supports these independent
 prompt and worker choices through every original and edited-source NER chunk;
-see the [long-document guide](candidate-document-redaction.md). Corpus and
-retained-job routes keep their separately admitted schedules. Embedders can call
+see the [long-document guide](candidate-document-redaction.md).
+`redact-corpus` and `redact-job start|resume` also retain one selected prompt
+schedule and numerical team across the complete invocation. Resume may change
+physical widths while preserving its authenticated semantic recipe and spent
+work; see the [corpus](candidate-redaction-corpus.md) and
+[job](candidate-redaction-jobs.md) guides. Embedders can call
 `NlpEngine::redact_int4_layer_major`, `redact_int4_with_threads` or
 `redact_int4_layer_major_with_threads`. Callers that already own an admitted
 native engine can use `Int4Redactor::redact_layer_major`.

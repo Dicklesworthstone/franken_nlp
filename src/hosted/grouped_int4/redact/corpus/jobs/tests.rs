@@ -364,8 +364,8 @@ fn retained_jobs_add_one_team_beside_either_population_memory_owner_and_one_full
         check_admission(&item, &admission_request(&item)).unwrap();
         for threads in [2, 3, 4, 64] {
             check_team_schedule(Some(threads), false,
-                c.batch.batch.detector.mapping.reduction.map_batch_chunks).unwrap();
-            let extra = check_team_workspace(Some(threads), 127, quote.input_bytes,
+                c.batch.batch.detector.mapping.reduction.map_batch_chunks, None).unwrap();
+            let extra = check_team_workspace(Some(threads), 127, None, quote.input_bytes,
                 quote.native.kv_bytes, quote.workspace_bytes).unwrap();
             assert_eq!(extra, int4_task_team_workspace_bytes(threads, 127).unwrap());
             let scope = pseudonym_context(Some(&secret), &c.batch.batch.request).unwrap().unwrap();
@@ -389,8 +389,8 @@ fn physical_team_admission_cannot_widen_persisted_work_or_the_complete_result_gu
     let (job, host) = limits(&c);
     for threads in [2, 4] {
         let quote = job_requirements(&c, job, host, 127, None, JobInputMemory::RetainedRecord).unwrap();
-        check_team_schedule(Some(threads), false, 1).unwrap();
-        check_team_workspace(Some(threads), 127, quote.input_bytes,
+        check_team_schedule(Some(threads), false, 1, None).unwrap();
+        check_team_workspace(Some(threads), 127, None, quote.input_bytes,
             quote.native.kv_bytes, quote.workspace_bytes).unwrap();
         for axis in 0..6 {
             let mut changed = job;
@@ -409,8 +409,54 @@ fn physical_team_admission_cannot_widen_persisted_work_or_the_complete_result_gu
         let mut expanded = admission_request(&item); expanded.max_result_bytes = job.max_result_bytes as u64;
         assert!(job.max_result_bytes as u64 > item.result_bytes);
         assert_eq!(check_admission(&item, &expanded).unwrap_err().fault.code, BatchCode::InvalidExecution);
-        assert!(check_team_schedule(Some(threads), true, 1).is_err());
-        assert!(check_team_schedule(Some(threads), false, 3).is_err());
+        assert!(check_team_schedule(Some(threads), true, 1, None).is_err());
+        assert!(check_team_schedule(Some(threads), false, 3, None).is_err());
+    }
+}
+
+#[test]
+fn retained_prompt_schedules_keep_recipe_population_and_output_owners_independently_priced() {
+    let mut c = config(); c.batch.batch.detector.mapping.reduction.map_batch_chunks = 1;
+    let (job, host) = limits(&c);
+    for input in [JobInputMemory::CompletePopulation, JobInputMemory::RetainedRecord] {
+        let baseline = job_requirements(&c, job, host, 127, None, input).unwrap();
+        for rows in [1, 7, 64] {
+            let extra = Int4PrefillLimits::required_extra_scratch_bytes(rows).unwrap();
+            let prefill = Int4PrefillLimits { max_batch_rows: rows, max_extra_scratch_bytes: extra };
+            let scheduled = job_requirements(&c, job, host, 127, None, input).unwrap()
+                .with_prefill(Some(prefill)).unwrap();
+            assert_eq!(scheduled.input_bytes, baseline.input_bytes);
+            assert_eq!(scheduled.native, baseline.native);
+            assert_eq!(scheduled.workspace_bytes, baseline.workspace_bytes + extra);
+            for threads in [None, Some(2), Some(4)] {
+                let worker = check_team_workspace(threads, 127, Some(prefill), scheduled.input_bytes,
+                    scheduled.native.kv_bytes, scheduled.workspace_bytes).unwrap();
+                assert_eq!(worker, threads.map(|width|
+                    int4_chat_prefill_team_workspace_bytes(width, 127, rows).unwrap()).unwrap_or(0));
+                let item = FixedItem::new(&c.batch.batch, 127, scheduled.native.kv_bytes, job.max_result_bytes as u64);
+                assert_eq!(item.model_work, c.batch.batch.item_model_work());
+                assert_eq!(item.mask_visits, c.batch.batch.detector.mapping.max_mask_visits);
+                assert_eq!(item.result_bytes, c.batch.batch.detector.max_result_bytes);
+                check_admission(&item, &admission_request(&item)).unwrap();
+            }
+        }
+    }
+    let _prefill = NlpEngine::job_int4_redact_document_layer_major::<Cursor<Vec<u8>>>;
+    let _combined = NlpEngine::job_int4_redact_document_layer_major_with_threads::<Cursor<Vec<u8>>>;
+}
+
+#[test]
+fn retained_prefill_refuses_cohort_mixtures_and_total_overflow_before_storage() {
+    let mut c = config(); c.batch.batch.detector.mapping.reduction.map_batch_chunks = 1;
+    let (job, host) = limits(&c);
+    let prefill = Int4PrefillLimits { max_batch_rows: 4,
+        max_extra_scratch_bytes: Int4PrefillLimits::required_extra_scratch_bytes(4).unwrap() };
+    for input in [JobInputMemory::CompletePopulation, JobInputMemory::RetainedRecord] {
+        assert!(job_requirements_for_schedule(&c, job, host, 127, None, true, input).unwrap()
+            .with_prefill(Some(prefill)).is_err());
+        let mut overflowing = job_requirements(&c, job, host, 127, None, input).unwrap();
+        overflowing.input_bytes = u64::MAX - overflowing.native.kv_bytes - overflowing.workspace_bytes;
+        assert!(overflowing.with_prefill(Some(prefill)).is_err());
     }
 }
 

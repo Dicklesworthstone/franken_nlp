@@ -402,8 +402,9 @@ Multiple workers or prompt prefill cannot combine with any explicit
 `--cohort-chunks`, including a width of one. Selected output rows remain
 unsupported on this route. Unsupported widths and incompatible schedules
 refuse before private IO. The short `redact` command supports the same
-independent prompt/worker choices. `redact-corpus` and `redact-job start|resume` also support a persistent
-team across their complete invocation; see the [corpus guide](candidate-redaction-corpus.md)
+independent prompt/worker choices. `redact-corpus` and `redact-job start|resume`
+also support both independent and composed schedules across their complete
+invocation; see the [corpus guide](candidate-redaction-corpus.md)
 and [job guide](candidate-redaction-jobs.md) for their population ownership,
 completion and immutable resume contracts.
 

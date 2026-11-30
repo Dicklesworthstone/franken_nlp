@@ -9,7 +9,8 @@ use crate::{
     canonjson, execution_identity::ExecutionIdentity, grammar::mask::MaskOracleError,
     native_engine::{constrained::JsonDecodeError, constrained_int4::Int4JsonError,
         decode::DecodeStepControl, int4::PackedInt4Kernel, kv::KV_BYTES_PER_TOKEN, lmhead::NANBEIGE_VOCAB_SIZE,
-        strict_int4::{Int4ModelIdentity, Int4ModelWeights, Int4Work, StrictInt4Engine, StrictInt4Error, STRICT_INT4_PROFILE}},
+        strict_int4::{Int4ModelIdentity, Int4ModelWeights, Int4Work, StrictInt4Engine, StrictInt4Error,
+            STRICT_INT4_PROFILE, prefill::Int4PrefillLimits}},
     tasks::{extract::{ExtractError, ExtractionVocabulary, grouped_int4::Int4ExtractError},
         mapreduce::{MapReduceError, execution::ExecutionError}, ner::NerError,
         source_planning::{SourcePlanningError, SourceTaskPlanner, grouped_int4::{Int4SourceError,
@@ -73,6 +74,18 @@ impl<'p, 'e, 'w, 'v, 's, 'k, A: Int4RedactionBatchAdmission>
         pseudonyms: Option<&'s Pseudonyms<'k>>, admission: A) -> Result<Self, BatchFault> {
         Self::configured(planner, config, Backend::Serial(engine), vocabulary, pseudonyms, admission)
     }
+    /// Use one bounded prompt schedule for every original and freshly edited
+    /// chunk. The caller owns the additional prompt workspace and any installed
+    /// row executor; neither document nor flush boundaries renew work authority.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_layer_major(planner: &'p SourceTaskPlanner, config: Int4DocumentRedactionBatchConfig,
+        engine: &'e mut StrictInt4Engine<'w>, vocabulary: &'v ExtractionVocabulary,
+        pseudonyms: Option<&'s Pseudonyms<'k>>, admission: A, prefill: Int4PrefillLimits)
+        -> Result<Self, BatchFault> {
+        check_prefill(&config, prefill)?;
+        Self::configured(planner, config, Backend::LayerMajor { engine, prefill },
+            vocabulary, pseudonyms, admission)
+    }
     /// Reuse resident weights while each exact-sized native chunk window owns
     /// and drains its own KV. The host retains the complete declared peak for
     /// both original and freshly partitioned edited-source detection stages.
@@ -106,6 +119,15 @@ impl<'p, 'e, 'w, 'v, 's, 'k, A: Int4RedactionBatchAdmission>
         encoding::retained(self.planner, prepared.operation.as_ref())?;
         Ok(())
     }
+}
+
+pub(crate) fn check_prefill(config: &Int4DocumentRedactionBatchConfig, prefill: Int4PrefillLimits)
+    -> Result<(), BatchFault> {
+    prefill.validate().map_err(|_| BatchCode::InvalidLimits)?;
+    if config.detector.mapping.reduction.map_batch_chunks != 1 {
+        return Err(BatchCode::InvalidLimits.into());
+    }
+    Ok(())
 }
 impl<A: Int4RedactionBatchAdmission> BatchProcessor
     for NativeInt4DocumentRedactionBatch<'_, '_, '_, '_, '_, '_, A> {
