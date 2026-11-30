@@ -179,22 +179,18 @@ fn poll<C: DecodeStepControl>(control: &mut C, step: usize) -> Result<(), JsonDe
 }
 fn legal_rows<C: DecodeStepControl>(mask: &DenseTokenMask, accepting: bool,
     options: &JsonDecodeOptions, cap: usize, control: &mut C, step: usize) -> Result<Vec<u32>, SparseJsonError> {
-    let legal = |id: u32| if id == options.eos_token_id { accepting }
-        else { mask.contains(id) && !options.excluded_token_ids.contains(&id) };
     let mut count = 0;
-    for index in 0..mask.vocab_size() {
-        if index % 1024 == 0 { poll(control, step)?; }
-        if legal(index as u32) {
-            count += 1;
-            if count > cap { return Err(JsonDecodeError::BudgetExceeded("legal projection rows").into()); }
-        }
+    for (base, bits) in options.legal_words(mask, accepting) {
+        if base % 1024 == 0 { poll(control, step)?; }
+        count += bits.count_ones() as usize;
+        if count > cap { return Err(JsonDecodeError::BudgetExceeded("legal projection rows").into()); }
     }
     if count == 0 { return Err(JsonDecodeError::NoLegalToken.into()); }
     let mut ids = Vec::new();
     ids.try_reserve_exact(count).map_err(|_| JsonDecodeError::AllocationRefused)?;
-    for index in 0..mask.vocab_size() {
-        if index % 1024 == 0 { poll(control, step)?; }
-        if legal(index as u32) { ids.push(index as u32); }
+    for (base, bits) in options.legal_words(mask, accepting) {
+        if base % 1024 == 0 { poll(control, step)?; }
+        ids.extend(DenseTokenMask::ids_in_word(base, bits));
     }
     Ok(ids)
 }

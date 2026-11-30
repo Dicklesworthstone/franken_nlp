@@ -31,6 +31,27 @@ pub struct JsonDecodeOptions {
     pub excluded_token_ids: BTreeSet<u32>,
 }
 
+impl JsonDecodeOptions {
+    /// Merge the ordered exclusions into the grammar bitset without copying it.
+    /// EOS is a separate transition and overrides both the grammar and exclusions.
+    pub(crate) fn legal_words<'a>(&'a self, mask: &'a DenseTokenMask, accepting: bool)
+        -> impl Iterator<Item = (usize, u64)> + 'a {
+        let mut excluded = self.excluded_token_ids.iter().copied().peekable();
+        let eos = self.eos_token_id as usize;
+        mask.words().map(move |(base, mut bits)| {
+            while let Some(id) = excluded.next_if(|&id| id as usize / 64 == base / 64) {
+                bits &= !(1_u64 << (id % 64));
+            }
+            if eos < mask.vocab_size() && eos / 64 == base / 64 {
+                let bit = 1_u64 << (eos % 64);
+                bits &= !bit;
+                if accepting { bits |= bit; }
+            }
+            (base, bits)
+        })
+    }
+}
+
 /// Caller-selected real work and admitted KV-payload ceilings.
 #[derive(Clone, Copy, Debug)]
 pub struct JsonWorkBudget {
@@ -280,6 +301,26 @@ mod tests {
         max_total_mask_node_visits: 10000, mask_limits: MaskWorkLimits::default(),
     } }
     fn program(s: &str) -> JsonProgram { JsonProgram::compile(s, CompileLimits::default()).unwrap() }
+
+    #[test]
+    fn selected_words_match_the_scalar_rule_at_word_and_poll_boundaries() {
+        for width in [1, 63, 64, 65, 1023, 1024, 1025, 166_144] {
+            let mut mask = DenseTokenMask::empty(width);
+            for id in (0..width as u32).step_by(7) { mask.set_legal(id).unwrap(); }
+            for eos in [0, 63, 64, width as u32 - 1] {
+                let opts = JsonDecodeOptions { eos_token_id: eos, max_new_tokens: 2,
+                    excluded_token_ids: [0, 7, 56, 63, 64, 1022, 1024, eos].into_iter().collect() };
+                for accepting in [false, true] {
+                    let expected: Vec<_> = (0..width as u32).filter(|&id| {
+                        if id == eos { accepting } else { mask.contains(id) && !opts.excluded_token_ids.contains(&id) }
+                    }).collect();
+                    let actual: Vec<_> = opts.legal_words(&mask, accepting)
+                        .flat_map(|(base, bits)| DenseTokenMask::ids_in_word(base, bits)).collect();
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn illegal_top_logit_and_early_eos_are_masked_before_selection() {

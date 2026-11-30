@@ -79,12 +79,28 @@ impl DenseTokenMask {
         index < self.vocab_size && (self.bytes[index / 8] & (1 << (index % 8))) != 0
     }
 
+    /// Little-endian groups of 64 rows. Unused bits in the last word stay zero.
+    pub(crate) fn words(&self) -> impl Iterator<Item = (usize, u64)> + '_ {
+        self.bytes.chunks(8).enumerate().map(|(index, bytes)| {
+            let mut word = [0; 8];
+            word[..bytes.len()].copy_from_slice(bytes);
+            (index * 64, u64::from_le_bytes(word))
+        })
+    }
+
+    /// Enumerate only set bits, lowest row first.
+    pub(crate) fn ids_in_word(base: usize, mut bits: u64) -> impl Iterator<Item = u32> {
+        std::iter::from_fn(move || {
+            if bits == 0 { return None; }
+            let offset = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            u32::try_from(base + offset).ok()
+        })
+    }
+
     /// Iterate legal model-logit row ids in ascending order.
     pub fn legal_ids(&self) -> impl Iterator<Item = u32> + '_ {
-        (0..self.vocab_size).filter_map(|index| {
-            self.contains(u32::try_from(index).ok()?)
-                .then(|| u32::try_from(index).expect("vocab width fits u32"))
-        })
+        self.words().flat_map(|(base, bits)| Self::ids_in_word(base, bits))
     }
 }
 

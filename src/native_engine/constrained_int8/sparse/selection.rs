@@ -41,28 +41,27 @@ pub(in crate::native_engine::constrained_int8) fn project<D: Head>(mask: &DenseT
 pub(in crate::native_engine::constrained_int8) fn visit<D: Head>(mask: &DenseTokenMask, accepting: bool,
     options: &JsonDecodeOptions, cap: usize, remaining: u64, driver: &mut D, step: usize,
     mut consume: impl FnMut(&[u32], &[f32]) -> Result<(), Int8JsonError>) -> Result<usize, Int8JsonError> {
-    let legal = |id: u32| if id == options.eos_token_id { accepting }
-        else { mask.contains(id) && !options.excluded_token_ids.contains(&id) };
     let mut count = 0_usize;
-    for index in 0..mask.vocab_size() {
-        if index % 1024 == 0 { poll(driver.control(), step)?; }
-        if legal(index as u32) {
-            count += 1;
-            if count > cap || count as u64 > remaining {
-                return Err(JsonDecodeError::BudgetExceeded("complete legal row set").into());
-            }
+    for (base, bits) in options.legal_words(mask, accepting) {
+        if base % 1024 == 0 { poll(driver.control(), step)?; }
+        count += bits.count_ones() as usize;
+        if count > cap || count as u64 > remaining {
+            return Err(JsonDecodeError::BudgetExceeded("complete legal row set").into());
         }
     }
     if count == 0 { return Err(JsonDecodeError::NoLegalToken.into()); }
     let mut rows = [0_u32; ROWS];
     let mut used = 0; let mut projected = 0;
-    for index in 0..mask.vocab_size() {
-        if index % 1024 == 0 { poll(driver.control(), step)?; }
-        if !legal(index as u32) { continue; }
-        rows[used] = index as u32; used += 1;
-        if used == ROWS {
-            block(&rows, driver, step, &mut consume)?;
-            projected += used; used = 0;
+    for (base, bits) in options.legal_words(mask, accepting) {
+        if base % 1024 == 0 { poll(driver.control(), step)?; }
+        for id in DenseTokenMask::ids_in_word(base, bits) {
+            rows[used] = id;
+            used += 1;
+            if used == ROWS {
+                block(&rows, driver, step, &mut consume)?;
+                projected += used;
+                used = 0;
+            }
         }
     }
     if used != 0 { block(&rows[..used], driver, step, &mut consume)?; projected += used; }
