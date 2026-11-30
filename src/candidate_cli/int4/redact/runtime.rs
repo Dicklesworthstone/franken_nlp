@@ -2,7 +2,7 @@
 use super::*;
 use std::{sync::Arc, time::{Duration, Instant}};
 use crate::{
-    NlpEngine, ResourceHostConfig, RuntimePreset, LeakResponsePolicy, MemoryClass,
+    NlpEngine, MemoryClass,
     execution_identity::ExecutionIdentity,
     hosted::{CancellationToken, HostedError, Int4HostError, NativeLimits, RunLimits,
         RedactConfig, RedactionPseudonyms},
@@ -94,12 +94,8 @@ pub(super) fn execute(args: Int4Args, command: RedactArgs, _admitted: RedactLimi
     let deadline = Duration::from_secs(args.timeout_seconds);
     let remaining = || deadline.checked_sub(started.elapsed()).filter(|time| !time.is_zero())
         .ok_or(CandidateError::Timeout);
-    let engine = NlpEngine::builder().resource_config(ResourceHostConfig {
-        runtime_preset: RuntimePreset::CurrentThread, runtime_workers: 1,
-        max_blocking_coordinators: 1, scoped_cpu_children_per_coordinator: 0,
-        helper_threads: 0, thread_ceiling: 2, memory_ceiling_bytes: common.memory_bytes,
-        leak_response_policy: LeakResponsePolicy::RecordAndEscalate,
-    }).build().map_err(|_| CandidateError::Runtime)?;
+    let engine = NlpEngine::builder().resource_config(compute::resource_config(common))
+        .build().map_err(|_| CandidateError::Runtime)?;
     let lease = engine.resources().acquire_lease();
     let _preparation = lease.reserve(MemoryClass::JobBuffers, common.preparation_bytes)
         .map_err(|_| CandidateError::Memory)?.commit().map_err(|_| CandidateError::Memory)?;
@@ -158,13 +154,29 @@ pub(super) fn execute(args: Int4Args, command: RedactArgs, _admitted: RedactLimi
         if pin != model.model_identity().snapshot_pin() { return Err(CandidateError::Identity); }
         snapshot = Some(SnapshotRecord::new("saved", common.snapshot_need));
     }
-    let result = engine.redact_int4(&model, text, Arc::new(planner), Arc::new(vocabulary), RedactConfig {
+    let planner = Arc::new(planner);
+    let vocabulary = Arc::new(vocabulary);
+    let config = RedactConfig {
         ner_identity: identity.clone(), request, detector,
         native: NativeLimits { context_tokens: args.context_tokens, allocator_reserve_bytes: ALLOCATOR_BYTES,
             run: RunLimits { max_elapsed: remaining()?, max_checkpoints: args.max_checkpoints,
                 cleanup_reserve_bytes: CLEANUP_BYTES } },
         preparation_reserve_bytes: common.preparation_bytes, edit_reserve_bytes: limits.edit_bytes,
-    }, secret, common.kernel, cancellation).map_err(execution_error)?;
+    };
+    let result = if common.compute.threads > 1 {
+        match common.prefill {
+            None => engine.redact_int4_with_threads(&model, text, planner, vocabulary, config,
+                secret, common.kernel, common.compute.threads, cancellation),
+            Some(prefill) => engine.redact_int4_layer_major_with_threads(&model, text, planner, vocabulary, config,
+                secret, common.kernel, common.compute.threads, prefill, cancellation),
+        }.map(compute::Completion::Team)
+    } else {
+        match common.prefill {
+            None => engine.redact_int4(&model, text, planner, vocabulary, config, secret, common.kernel, cancellation),
+            Some(prefill) => engine.redact_int4_layer_major(&model, text, planner, vocabulary, config,
+                secret, common.kernel, prefill, cancellation),
+        }.map(compute::Completion::serial)
+    }.map_err(execution_error)?;
     let run = result.result();
     if run.schema_version != 1 || run.execution != INT4_REDACTION_EXECUTION || run.numerics_profile != STRICT_INT4_PROFILE
         || run.group_width != model.model_identity().group_width() || run.ner_passes != expected_passes
@@ -186,8 +198,9 @@ pub(super) fn execute(args: Int4Args, command: RedactArgs, _admitted: RedactLimi
     };
     // Both guards survive staging, writing AND flushing. A rejected native,
     // editing or verification result never reaches the writer.
-    publish_checked(&Response { provenance: &provenance, output: run }, common.result_bytes + 4096,
-        output, &|| remaining().map(|_| ()))
+    let response = Response { provenance: &provenance, output: run };
+    publish_checked(&compute::Response { response: &response, compute: result.compute() },
+        common.result_bytes + 4096, output, &|| remaining().map(|_| ()))
 }
 
 #[derive(Serialize)]

@@ -200,6 +200,53 @@ complete-document equivalents start with `redact_int8_document` and use the
 same suffixes. The native redactors also expose `redact_layer_major` for
 callers that already own the engine and its prefill reservation.
 
+## INT4 redaction with compact input, prompt prefill and workers
+
+The standalone `fnlp candidate source-int4 redact` route accepts the same
+independent `--compute-threads 1..=64` and `--prefill-rows 1..=64` choices.
+It uses the declared grouped-INT4 source conversion or an independently pinned
+snapshot and supports `--input-encoding safe-bpe-v1` with either schedule.
+
+```sh
+fnlp candidate source-int4 redact document.txt \
+  --snapshot ./model.int4.snapshot --expected-model-sha256 "$MODEL_SHA256" \
+  --memory-mib 16384 --input-encoding safe-bpe-v1 \
+  --compute-threads 4 --prefill-rows 8
+```
+
+The memory allowance is illustrative. Before private key, source, options or
+model IO, admission includes the complete source/snapshot load and optional
+snapshot save peaks, both preparation owners, original source and key metadata,
+native KV and scratch, intermediate NER/edit buffers, final output, additional
+coordinator prompt scratch and the fixed worker buffers. Width one keeps
+serial projections; omitting prompt rows keeps sequential prompt processing.
+Prompt buffers and worker buffers are separate reservations.
+
+One engine and, when requested, one persistent numerical team serve original
+detection and the fresh NER pass over the actual edited text. Both passes keep
+the same rule scope and share their existing cumulative native, mask and
+tokenizer allowances. Safe-BPE source preflight and both execution preparations
+consume one nonrenewable tokenizer ledger. Expanded edited text is admitted
+against the already priced result cap and must independently fit context.
+Cancellation, residual detection and exhausted limits publish no successful
+redaction. Inputs, secrets and reservations remain owned until physical worker
+completion; guarded final output survives serialization, writing and flushing
+under the original cooperative deadline.
+
+Threaded results add a top-level `compute` receipt with actual completed
+projection/row counters. Serial results omit this field. Worker width and prompt
+rows do not change the semantic detector-policy identity, redaction result
+schema or compact input recipe. Physical counters do not establish speed,
+numerical parity or detector quality; the real-model comparison fixture remains
+a controller-only, ignored test until the required checkpoint executes it.
+
+These options describe the standalone one-context operation. The separately
+admitted INT4 `redact-document`, `redact-corpus` and retained-job routes keep
+their existing schedule restrictions. Embedders can call
+`NlpEngine::redact_int4_layer_major`, `redact_int4_with_threads` or
+`redact_int4_layer_major_with_threads`. Callers that already own an admitted
+native engine can use `Int4Redactor::redact_layer_major`.
+
 ## Validation status
 
 Regression sources cover command routing, detector scope, verification opt-out,

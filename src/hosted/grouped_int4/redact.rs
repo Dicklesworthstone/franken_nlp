@@ -3,7 +3,7 @@ use super::*;
 mod long;
 mod corpus;
 use crate::{
-    native_engine::{constrained_int4, strict_int4::{Int4Work, STRICT_INT4_PROFILE}},
+    native_engine::{constrained_int4, strict_int4::{prefill::Int4PrefillLimits, Int4Work, STRICT_INT4_PROFILE}},
     tasks::{extract::ExtractionVocabulary, ner::NER_TASK_VERSION, source_planning::SourceTaskPlanner,
         redact::{RedactError, RedactionRequest, pseudonym::Pseudonyms,
             grouped_int4::{self as redact_task, Int4Redactor, Int4RedactionConfig,
@@ -28,12 +28,35 @@ impl NlpEngine {
         config: RedactConfig<Int4RedactionConfig>, pseudonyms: Option<RedactionPseudonyms>,
         kernel: PackedInt4Kernel, cancellation: CancellationToken)
         -> Result<HostedOutput<Int4RedactionRun>, HostedError> {
+        self.redact_int4_scheduled(model, source, planner, vocabulary, config, pseudonyms, kernel, None, cancellation)
+    }
+
+    /// Apply bounded layer-major prompt execution to both original-source NER
+    /// and the freshly compiled edited source. One additional coordinator
+    /// workspace is admitted for the operation; no work allowance renews.
+    #[allow(clippy::too_many_arguments)]
+    pub fn redact_int4_layer_major(&self, model: &ResidentInt4, source: String,
+        planner: Arc<SourceTaskPlanner>, vocabulary: Arc<ExtractionVocabulary>,
+        config: RedactConfig<Int4RedactionConfig>, pseudonyms: Option<RedactionPseudonyms>,
+        kernel: PackedInt4Kernel, prefill: Int4PrefillLimits, cancellation: CancellationToken)
+        -> Result<HostedOutput<Int4RedactionRun>, HostedError> {
+        self.redact_int4_scheduled(model, source, planner, vocabulary, config, pseudonyms,
+            kernel, Some(prefill), cancellation)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn redact_int4_scheduled(&self, model: &ResidentInt4, source: String,
+        planner: Arc<SourceTaskPlanner>, vocabulary: Arc<ExtractionVocabulary>,
+        config: RedactConfig<Int4RedactionConfig>, pseudonyms: Option<RedactionPseudonyms>,
+        kernel: PackedInt4Kernel, prefill: Option<Int4PrefillLimits>, cancellation: CancellationToken)
+        -> Result<HostedOutput<Int4RedactionRun>, HostedError> {
         dispatch::preflight(self, config.native.run)?;
         if !Arc::ptr_eq(self.resources(), model.resources()) { return Err(HostedError::ResourceDomain); }
         redact_task::check_model(&config.ner_identity, model.model_identity()).map_err(redaction_error)?;
         let width = model.model_identity().group_width();
         let required = requirements(&config, source.len(), width,
             planner.tokenizer_digest(), *planner.template_digest())?;
+        let scratch_bytes = scheduled_scratch(&config, required, prefill)?;
         check_encoding_preparation(&planner, config.preparation_reserve_bytes)?;
         let input_bytes = input_bytes(&source, &config, pseudonyms.as_ref())?;
         let temporary_bytes = temporary_bytes(&config)?;
@@ -51,8 +74,7 @@ impl NlpEngine {
             let pseudonyms = pseudonym_context(input.value.pseudonyms.as_ref(), &config.request)?;
             let output = output_claim(&lease, config.detector.max_result_bytes, 0)?;
             let kv = Pending::reserve(&lease, MemoryClass::KvPages, required.kv_bytes)?;
-            let scratch = Pending::reserve(&lease, MemoryClass::ActivationScratch,
-                sum(&[required.rope_bytes, required.scratch_payload_bound, config.native.allocator_reserve_bytes])?)?;
+            let scratch = Pending::reserve(&lease, MemoryClass::ActivationScratch, scratch_bytes)?;
             let mut engine = allocate_native(kv, scratch, || {
                 StrictInt4Engine::new(&model.inner.loaded.value, config.native.context_tokens, Int4MemoryBudget {
                     max_kv_bytes: required.kv_bytes, max_rope_bytes: required.rope_bytes,
@@ -60,16 +82,14 @@ impl NlpEngine {
                 }).map(|engine| engine.with_kernel(kernel)).map_err(native_error)
             })?;
             let result = allocate(output, || {
-                let result = redactor.redact(&input.value.source, &config.request, pseudonyms.as_ref(),
-                    &mut engine.value, &input.value.vocabulary, control).map_err(execution_error)?;
-                if result.schema_version != 1 || result.execution != INT4_REDACTION_EXECUTION
-                    || result.numerics_profile != STRICT_INT4_PROFILE || result.group_width != width
-                    || result.ner_passes != 1 + usize::from(config.request.verify)
-                    || !within(result.model_work, result.reserved_model_work)
-                    || !within(result.reserved_model_work, config.detector.max_model_work)
-                    || result.mask_node_visit_charge > result.reserved_mask_node_visits
-                    || result.reserved_mask_node_visits > config.detector.max_mask_visits
-                    || engine.value.is_poisoned() || !engine.value.kv_cache().all_slots_have_len(0) {
+                let result = match prefill {
+                    None => redactor.redact(&input.value.source, &config.request, pseudonyms.as_ref(),
+                        &mut engine.value, &input.value.vocabulary, control),
+                    Some(prefill) => redactor.redact_layer_major(&input.value.source, &config.request,
+                        pseudonyms.as_ref(), &mut engine.value, &input.value.vocabulary, prefill, control),
+                }.map_err(execution_error)?;
+                check_completed(&result, config, width)?;
+                if engine.value.is_poisoned() || !engine.value.kv_cache().all_slots_have_len(0) {
                     return Err(redaction_error(Int4RedactionError::InvalidResult));
                 }
                 checkpoint(control)?;
@@ -84,6 +104,111 @@ impl NlpEngine {
             Ok(GuardedOutput::new(result.value, result._memory))
         })
     }
+    /// Keep one fixed numerical output-row team across original detection,
+    /// transactional editing and fresh verification. Workers physically join
+    /// before the guarded result and its measured projection counters return.
+    #[allow(clippy::too_many_arguments)]
+    pub fn redact_int4_with_threads(&self, model: &ResidentInt4, source: String,
+        planner: Arc<SourceTaskPlanner>, vocabulary: Arc<ExtractionVocabulary>,
+        config: RedactConfig<Int4RedactionConfig>, pseudonyms: Option<RedactionPseudonyms>,
+        kernel: PackedInt4Kernel, compute_threads: usize, cancellation: CancellationToken)
+        -> Result<HostedInt4TeamResult<Int4RedactionRun>, HostedError> {
+        self.redact_int4_team(model, source, planner, vocabulary, config, pseudonyms,
+            kernel, compute_threads, None, cancellation)
+    }
+
+    /// Original and edited prompts share one batch-capable row team and
+    /// bounded coordinator workspace. Compact encoding retains the caller's
+    /// cumulative planner, including work already spent on preflight.
+    #[allow(clippy::too_many_arguments)]
+    pub fn redact_int4_layer_major_with_threads(&self, model: &ResidentInt4, source: String,
+        planner: Arc<SourceTaskPlanner>, vocabulary: Arc<ExtractionVocabulary>,
+        config: RedactConfig<Int4RedactionConfig>, pseudonyms: Option<RedactionPseudonyms>,
+        kernel: PackedInt4Kernel, compute_threads: usize, prefill: Int4PrefillLimits,
+        cancellation: CancellationToken) -> Result<HostedInt4TeamResult<Int4RedactionRun>, HostedError> {
+        self.redact_int4_team(model, source, planner, vocabulary, config, pseudonyms,
+            kernel, compute_threads, Some(prefill), cancellation)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn redact_int4_team(&self, model: &ResidentInt4, source: String,
+        planner: Arc<SourceTaskPlanner>, vocabulary: Arc<ExtractionVocabulary>,
+        config: RedactConfig<Int4RedactionConfig>, pseudonyms: Option<RedactionPseudonyms>,
+        kernel: PackedInt4Kernel, compute_threads: usize, prefill: Option<Int4PrefillLimits>,
+        cancellation: CancellationToken) -> Result<HostedInt4TeamResult<Int4RedactionRun>, HostedError> {
+        dispatch::preflight_int4_team(self, config.native.run, compute_threads)?;
+        if !Arc::ptr_eq(self.resources(), model.resources()) { return Err(HostedError::ResourceDomain); }
+        redact_task::check_model(&config.ner_identity, model.model_identity()).map_err(redaction_error)?;
+        let width = model.model_identity().group_width();
+        let required = requirements(&config, source.len(), width,
+            planner.tokenizer_digest(), *planner.template_digest())?;
+        let scratch_bytes = scheduled_scratch(&config, required, prefill)?;
+        let max_batch_rows = prefill.map_or(1, |limits| limits.max_batch_rows);
+        int4_chat_prefill_team_workspace_bytes(compute_threads, width, max_batch_rows)?;
+        check_encoding_preparation(&planner, config.preparation_reserve_bytes)?;
+        let captured = input_bytes(&source, &config, pseudonyms.as_ref())?;
+        let temporary_bytes = temporary_bytes(&config)?;
+        let run = config.native.run;
+        let lease = self.resources().acquire_lease();
+        let input = allocate(Pending::reserve(&lease, MemoryClass::JobBuffers, captured)?,
+            || Ok(RedactInput { source, planner, vocabulary, config, pseudonyms }))?;
+        dispatch::run_int4_prefill_team(self, run, cancellation, model.clone(), compute_threads,
+            kernel, max_batch_rows, move |weights, control, team| {
+                let input = input;
+                checkpoint(control)?;
+                let config = &input.value.config;
+                let temporary = Pending::reserve(&lease, MemoryClass::JobBuffers, temporary_bytes)?;
+                let redactor = Int4Redactor::new(&input.value.planner, config.ner_identity.clone(),
+                    config.detector.clone(), weights.identity()).map_err(redaction_error)?;
+                let pseudonyms = pseudonym_context(input.value.pseudonyms.as_ref(), &config.request)?;
+                let output = output_claim(&lease, config.detector.max_result_bytes, 0)?;
+                let kv = Pending::reserve(&lease, MemoryClass::KvPages, required.kv_bytes)?;
+                let scratch = Pending::reserve(&lease, MemoryClass::ActivationScratch, scratch_bytes)?;
+                let mut engine = allocate_native(kv, scratch, || {
+                    StrictInt4Engine::new(weights, config.native.context_tokens, Int4MemoryBudget {
+                        max_kv_bytes: required.kv_bytes, max_rope_bytes: required.rope_bytes,
+                        max_scratch_payload_bytes: required.scratch_payload_bound,
+                    }).map_err(native_error)?.with_kernel(kernel)
+                        .with_projection_executor(team).map_err(native_error)
+                })?;
+                let result = allocate(output, || {
+                    let result = match prefill {
+                        None => redactor.redact(&input.value.source, &config.request, pseudonyms.as_ref(),
+                            &mut engine.value, &input.value.vocabulary, control),
+                        Some(prefill) => redactor.redact_layer_major(&input.value.source, &config.request,
+                            pseudonyms.as_ref(), &mut engine.value, &input.value.vocabulary, prefill, control),
+                    }.map_err(execution_error)?;
+                    check_completed(&result, config, width)?;
+                    if engine.value.is_poisoned() || !engine.value.kv_cache().all_slots_have_len(0) {
+                        return Err(redaction_error(Int4RedactionError::InvalidResult));
+                    }
+                    checkpoint(control)?;
+                    Ok(result)
+                })?;
+                drop(engine);
+                let compute = team.stats().into();
+                drop(pseudonyms); drop(redactor); drop(temporary); drop(input); drop(lease);
+                Ok(HostedInt4TeamResult::new(GuardedOutput::new(result.value, result._memory), compute))
+            })
+    }
+}
+fn scheduled_scratch(config: &RedactConfig<Int4RedactionConfig>, required: Int4MemoryRequirement,
+    prefill: Option<Int4PrefillLimits>) -> Result<u64, HostedError> {
+    prefill::with_extra_workspace(sum(&[required.rope_bytes, required.scratch_payload_bound,
+        config.native.allocator_reserve_bytes])?, prefill)
+}
+fn check_completed(result: &Int4RedactionRun, config: &RedactConfig<Int4RedactionConfig>,
+    width: usize) -> Result<(), HostedError> {
+    if result.schema_version != 1 || result.execution != INT4_REDACTION_EXECUTION
+        || result.numerics_profile != STRICT_INT4_PROFILE || result.group_width != width
+        || result.ner_passes != 1 + usize::from(config.request.verify)
+        || !within(result.model_work, result.reserved_model_work)
+        || !within(result.reserved_model_work, config.detector.max_model_work)
+        || result.mask_node_visit_charge > result.reserved_mask_node_visits
+        || result.reserved_mask_node_visits > config.detector.max_mask_visits {
+        return Err(redaction_error(Int4RedactionError::InvalidResult));
+    }
+    Ok(())
 }
 fn redaction_error(error: Int4RedactionError) -> HostedError { HostedError::Int4(Int4HostError::Redaction(error)) }
 fn check_encoding_preparation(planner: &SourceTaskPlanner, preparation_bytes: u64) -> Result<(), HostedError> {

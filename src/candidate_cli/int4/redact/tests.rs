@@ -3,7 +3,7 @@ use super::*;
 use std::io::Cursor;
 use crate::tasks::redact::{PiiKind, pseudonym::{Pseudonyms, PseudonymEncoding}};
 
-fn parsed(flags: &[&str]) -> Result<Int4Command, clap::Error> {
+pub(super) fn parsed(flags: &[&str]) -> Result<Int4Command, clap::Error> {
     let mut argv = vec!["candidate", "source-int4", "redact", "--memory-mib", "8192"];
     argv.extend_from_slice(flags);
     let matches = crate::candidate_cli::definition().try_get_matches_from(argv)?;
@@ -82,10 +82,81 @@ fn private_key_scope_and_source_stdin_conflicts_refuse_before_any_io() {
         "--key-id", "rotation-1", "--namespace", "customer-set"]);
     options(&valid).validate(&valid.args).unwrap();
     for flag in ["--key", "--key-file", "--rules-only", "--chunked", "--ndjson", "--store-results",
-        "--resume", "--job-dir", "--seed", "--logprobs", "--prefill-rows"] {
+        "--resume", "--job-dir", "--seed", "--logprobs"] {
         let flags = ["--source-dir", "d", "--source-manifest", "m", flag, "private"];
         assert!(parsed(&flags).is_err());
     }
+}
+
+#[test]
+fn standalone_dispatch_retains_prefill_workers_and_compact_edited_peak() {
+    for encoding in ["byte-fallback", "safe-bpe-v1"] {
+        for (threads, rows) in [("1", None), ("1", Some("4")), ("2", None),
+            ("2", Some("1")), ("4", Some("8"))] {
+            let mut flags = vec!["--compute-threads", threads, "--max-input-bytes", "4096",
+                "--max-result-bytes", "65536"];
+            if encoding == "safe-bpe-v1" { flags.extend(["--input-encoding", encoding]); }
+            if let Some(rows) = rows { flags.extend(["--prefill-rows", rows]); }
+            let selected = command(&flags);
+            assert_eq!(selected.args.compute.threads(), threads.parse::<usize>().unwrap());
+            assert_eq!(selected.args.prefill_rows, rows.map(|rows| rows.parse::<usize>().unwrap()));
+            let limits = options(&selected).validate(&selected.args).unwrap();
+            assert_eq!(limits.common.compute.threads, selected.args.compute.threads());
+            assert_eq!(limits.common.prefill.map(|limits| limits.max_batch_rows), selected.args.prefill_rows);
+            let expected_workers = if selected.args.compute.threads() == 1 { 0 } else {
+                crate::native_engine::strict_int4::projection::int4_prefill_team_workspace_bytes(
+                    selected.args.compute.threads(), selected.args.group_width,
+                    selected.args.prefill_rows.unwrap_or(1)).unwrap()
+            };
+            assert_eq!(limits.common.compute.workspace_bytes, expected_workers);
+            if encoding == "safe-bpe-v1" {
+                let (encoding, complete) = options(&selected).encoding_policy(&selected.args, limits).unwrap();
+                let UntrustedEncoding::SafeBpeV1(call) = encoding else { panic!("compact policy required"); };
+                assert_eq!(call.max_input_bytes, 65536);
+                assert_eq!(complete.unwrap().max_input_bytes, 3 * 65536);
+                assert_eq!(selected.args.max_input_bytes, 4096, "admission must not widen original IO");
+            }
+            let mut too_small = selected.args.clone();
+            too_small.memory_mib = limits.common.minimum_memory_bytes.saturating_sub(1) / MIB;
+            assert!(options(&selected).validate(&too_small).is_err());
+            let mut exact = selected.args.clone();
+            exact.memory_mib = limits.common.minimum_memory_bytes.div_ceil(MIB);
+            assert!(options(&selected).validate(&exact).is_ok());
+        }
+    }
+}
+
+#[test]
+fn invalid_prefill_or_team_limits_refuse_before_document_and_secret_io() {
+    for extra in [vec!["--compute-threads", "0"], vec!["--compute-threads", "65"],
+        vec!["--prefill-rows", "0"], vec!["--prefill-rows", "65"]] {
+        // Source is a file so stdin would contain a secret if admission reached it.
+        let mut flags = vec!["private-document.txt", "--action", "pseudonymize",
+            "--key-stdin", "--key-id", "key", "--namespace", "scope"];
+        flags.extend_from_slice(&extra);
+        assert_eq!(command(&flags).execute(&mut NoIo, &mut NoIo), Err(CandidateError::Arguments));
+    }
+    let mut too_small = command(&["private-document.txt", "--action", "pseudonymize",
+        "--key-stdin", "--key-id", "key", "--namespace", "scope",
+        "--compute-threads", "4", "--prefill-rows", "4"]);
+    too_small.args.memory_mib = 1;
+    assert_eq!(too_small.execute(&mut NoIo, &mut NoIo), Err(CandidateError::Arguments));
+}
+
+#[test]
+fn standalone_prompt_schedule_does_not_enable_document_or_corpus_prefill() {
+    for task in ["redact-document", "redact-corpus"] {
+        let mut flags = vec!["candidate", "source-int4", task, "--source-dir", "explicit-source",
+            "--source-manifest", "explicit-manifest", "--memory-mib", "8192", "--compute-threads", "2"];
+        let baseline = crate::candidate_cli::definition().try_get_matches_from(flags.clone()).unwrap();
+        CandidateCommand::from_matches(&baseline).expect("inherited threaded route must remain available");
+        flags.extend(["--prefill-rows", "4"]);
+        let matches = crate::candidate_cli::definition().try_get_matches_from(flags);
+        assert!(matches.and_then(|matches| CandidateCommand::from_matches(&matches)).is_err(),
+            "{task} keeps its independently admitted schedule");
+    }
+    // The standalone full-projection path cannot acquire selected-row semantics.
+    assert!(parsed(&["--source-dir", "d", "--source-manifest", "m", "--max-selected-rows", "32"]).is_err());
 }
 
 #[test]

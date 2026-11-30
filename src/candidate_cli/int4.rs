@@ -249,7 +249,7 @@ pub(super) fn definition() -> clap::Command {
         .subcommand(document_job::definition())
         .subcommand(resolve::definition())
         .subcommand(resolve::corpus::definition())
-        .subcommand(input_encoding::definition(redact::definition()))
+        .subcommand(input_encoding::definition(redact::one_off_definition()))
         .subcommand(compute::definition(redact::long::definition()))
         .subcommand(redact::long::corpus::definition())
         .subcommand(redact::long::jobs::definition())
@@ -408,7 +408,7 @@ impl Int4Command {
             "score-batch" => Int4Task::ScoredBatch(scored_batch::BatchArgs::from_matches(matches)?),
             "resolve" => Int4Task::Resolve(resolve::ResolveArgs::from_matches(matches)?),
             "resolve-corpus" => Int4Task::ResolveCorpus(resolve::corpus::CorpusArgs::from_matches(matches)?),
-            "redact" => Int4Task::Redact(redact::RedactArgs::from_matches(matches)?),
+            "redact" => Int4Task::Redact(redact::RedactArgs::from_matches_with_prefill(matches)?),
             "redact-document" => Int4Task::RedactDocument(redact::long::DocumentArgs::from_matches(matches)?),
             "redact-corpus" => Int4Task::RedactCorpus(redact::long::corpus::CorpusArgs::from_matches(matches)?),
             "extract" => Int4Task::Extract(extract::ExtractionArgs::from_matches_with_prefill(matches)?),
@@ -463,7 +463,7 @@ impl Int4Command {
             | "ner" | "keyphrases" | "summarize" | "answer" | "score-batch" | "extract-batch"
             | "ner-batch" | "keyphrases-batch" | "summarize-batch" | "answer-batch"
             | "classify-map" | "classify-corpus" | "sentiment-map" | "sentiment-corpus" | "extract-map" | "extract-corpus"
-            | "faithfulness-corpus" | "redact-document" | "redact-corpus" | "resolve" | "resolve-corpus"
+            | "faithfulness-corpus" | "redact" | "redact-document" | "redact-corpus" | "resolve" | "resolve-corpus"
             | "extract-semantic" | "extract-semantic-map" | "extract-semantic-document-corpus" | "extract-semantic-batch" | "summarize-semantic" | "answer-semantic"
             | "summarize-semantic-batch" | "answer-semantic-batch"
             | "ner-map" | "keyphrases-map" | "summarize-map" | "answer-map"

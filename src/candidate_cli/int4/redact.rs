@@ -61,25 +61,39 @@ pub(super) fn definition() -> clap::Command {
         .mut_arg("max_result_bytes", |arg| arg.help("Complete final redaction and per-pass NER result byte ceiling"))
         .after_long_help("The standalone redact command accepts --input-encoding safe-bpe-v1 for lossless compact document tokens with template controls excluded. One nonrenewable tokenizer allowance spans original-source preflight, original execution planning and fresh edited-source verification. Pair-work flags constrain their total; byte and token totals are bounded by the declared per-pass peak times the admitted passes. Edited text must independently fit the same context and result envelope. Workspace is priced before key, document or model IO. Exhaustion returns no redacted result, without a reset or byte fallback. The exact encoding and cumulative limits are reported only when compact input is selected and enter the semantic policy digest. This changes prompt tokenization and does not claim unchanged model output, established detector recall or measured performance."))
 }
+/// Only the standalone operation owns bounded prompt prefill across both
+/// detector passes. Complete-document/corpus/job definitions retain their
+/// existing independent schedule admission.
+pub(super) fn one_off_definition() -> clap::Command {
+    compute::definition(definition())
+        .mut_arg("prefill_rows", |arg| arg.hide(false)
+            .help("Bounded layer-major prompt rows, 1..=64, for original and freshly edited text; composes with --compute-threads"))
+        .mut_arg("compute_threads", |arg| arg
+            .help("Coordinator plus persistent INT4 row workers, 1..=64; one team spans original detection and fresh verification. Composes with --prefill-rows and compact input; worker and prompt buffers are admitted before private IO. Runtime threads are additional"))
+}
+
 impl RedactArgs {
     pub(super) fn from_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
         Ok(Self { source: source::SourceArgs::from_matches(matches)?,
             flags: RedactionFlags::from_arg_matches(matches)? })
     }
+    pub(super) fn from_matches_with_prefill(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        Ok(Self { source: source::SourceArgs::from_matches_with_prefill(matches)?,
+            flags: RedactionFlags::from_arg_matches(matches)? })
+    }
     pub(super) fn validate(&self, args: &Int4Args) -> Result<RedactLimits, CandidateError> {
-        if args.input_encoding.is_default() {
-            return self.validate_input(args, args.input.as_os_str() == "-");
-        }
-        if args.prefill()?.is_some() || args.compute.threads() != 1 {
-            return Err(CandidateError::Arguments);
-        }
-        // The edited source can be larger than the original. Price that
-        // declared peak before reading either private input or model bytes;
-        // the original read still obeys args.max_input_bytes independently.
-        let original = self.source.validate_batch_with_prefill(args)?;
-        let mut admission = args.clone();
-        admission.max_input_bytes = args.max_input_bytes.max(original.result_bytes);
-        let common = self.source.validate_batch_with_prefill(&admission)?;
+        if self.source.selected_rows()?.is_some() { return Err(CandidateError::Arguments); }
+        // One-shot redaction owns both detector passes and one optional
+        // batch-capable row team. Prompt scratch and worker buffers are
+        // separately included in the complete load/save/execution peak.
+        let original = self.source.validate_population_with_threaded_prefill(args)?;
+        let common = if args.input_encoding.is_default() { original } else {
+            // Edited text may expand. Price that declared encoding peak
+            // before key/document/model IO, without widening the input reader.
+            let mut admission = args.clone();
+            admission.max_input_bytes = args.max_input_bytes.max(original.result_bytes);
+            self.source.validate_population_with_threaded_prefill(&admission)?
+        };
         let limits = self.validate_redaction_input(args, args.input.as_os_str() == "-", common)?;
         let _ = self.encoding_policy(args, limits)?;
         Ok(limits)
@@ -117,7 +131,7 @@ impl RedactArgs {
     }
     // Complete-document owners keep one admitted team through original and
     // edited-source maps, including a whole resident corpus or job invocation.
-    // Short redaction retains its existing serial schedule guard.
+    // Their prompt schedule remains separate from the one-shot entrypoint.
     fn validate_input_with_threads(&self, args: &Int4Args, population_stdin: bool)
         -> Result<RedactLimits, CandidateError> {
         if args.prefill()?.is_some() || !args.input_encoding.is_default() {

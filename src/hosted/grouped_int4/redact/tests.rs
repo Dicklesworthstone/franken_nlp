@@ -66,6 +66,56 @@ fn actual_group_and_entire_resident_kv_are_admitted_for_both_passes() {
 }
 
 #[test]
+fn prompt_rows_add_one_exact_workspace_independent_of_verification_pass_count() {
+    for width in [32, 127, 128] {
+        let mut c = config(width);
+        let required = check(&c, 5, width).unwrap();
+        let serial = sum(&[required.rope_bytes, required.scratch_payload_bound,
+            c.native.allocator_reserve_bytes]).unwrap();
+        assert_eq!(scheduled_scratch(&c, required, None).unwrap(), serial);
+        for rows in [1, 4, 64] {
+            let extra = Int4PrefillLimits::required_extra_scratch_bytes(rows).unwrap();
+            // A caller's larger allowance does not become a larger allocation.
+            let prefill = Int4PrefillLimits { max_batch_rows: rows, max_extra_scratch_bytes: extra + 1 };
+            for verify in [false, true] {
+                c.request.verify = verify;
+                assert_eq!(scheduled_scratch(&c, required, Some(prefill)).unwrap(), serial + extra);
+                for threads in [2, 3, 4, 64] {
+                    let worker = int4_chat_prefill_team_workspace_bytes(threads, width, rows).unwrap();
+                    assert!(worker > 0);
+                    assert_eq!(sum(&[scheduled_scratch(&c, required, Some(prefill)).unwrap(), worker]).unwrap(),
+                        serial + extra + worker);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn invalid_prompt_geometry_short_reservation_and_scratch_overflow_refuse() {
+    let mut c = config(32);
+    let required = check(&c, 5, 32).unwrap();
+    for rows in [0, 65, usize::MAX] {
+        assert!(scheduled_scratch(&c, required, Some(Int4PrefillLimits {
+            max_batch_rows: rows, max_extra_scratch_bytes: u64::MAX,
+        })).is_err());
+    }
+    let extra = Int4PrefillLimits::required_extra_scratch_bytes(4).unwrap();
+    assert!(scheduled_scratch(&c, required, Some(Int4PrefillLimits {
+        max_batch_rows: 4, max_extra_scratch_bytes: extra - 1,
+    })).is_err());
+    c.native.allocator_reserve_bytes = u64::MAX;
+    assert!(scheduled_scratch(&c, required, None).is_err());
+    c.native.allocator_reserve_bytes = u64::MAX - required.rope_bytes - required.scratch_payload_bound;
+    assert!(scheduled_scratch(&c, required, Some(Int4PrefillLimits {
+        max_batch_rows: 4, max_extra_scratch_bytes: extra,
+    })).is_err());
+    for threads in [0, 1, 65, usize::MAX] {
+        assert!(int4_chat_prefill_team_workspace_bytes(threads, 32, 4).is_err());
+    }
+}
+
+#[test]
 fn task_profile_backend_and_pinned_assets_cannot_be_relabelled() {
     for axis in 0..5 {
         let mut c = config(128);
@@ -172,6 +222,7 @@ fn typed_cancellation_and_secret_owners_cross_the_completion_boundary() {
     fn send<T: Send + 'static>() {}
     send::<RedactInput>(); send::<RedactionPseudonyms>(); send::<Int4RedactionRun>();
     send::<HostedOutput<Int4RedactionRun>>();
+    send::<HostedInt4TeamResult<Int4RedactionRun>>();
     for cause in [DecodeCancellationKind::Deadline, DecodeCancellationKind::ParentCancelled, DecodeCancellationKind::CostBudget] {
         let error = redaction_error(Int4RedactionError::Cancelled(cause));
         let HostedError::Int4(Int4HostError::Redaction(ref inner)) = error else { panic!("wrong stage"); };
@@ -181,6 +232,9 @@ fn typed_cancellation_and_secret_owners_cross_the_completion_boundary() {
     }
     assert_ne!(VerificationStatus::CleanDeclaredUnion, VerificationStatus::NotRequested);
     let _host = NlpEngine::redact_int4;
+    let _prefill = NlpEngine::redact_int4_layer_major;
+    let _team = NlpEngine::redact_int4_with_threads;
+    let _combined = NlpEngine::redact_int4_layer_major_with_threads;
 }
 
 #[test]
@@ -206,4 +260,85 @@ fn compact_redaction_requires_cumulative_authority_and_exact_workspace_admission
     assert!(check_encoding_preparation(&compact, needed).is_ok());
     assert_eq!(compact.map_document_encoding_work().unwrap(), spent,
         "admission cannot renew original preflight work");
+}
+
+
+/// Synthetic weights only reach admission, cancellation and source planning.
+/// No fixture forwards a token or stands in for model redaction quality.
+#[test]
+#[ignore = "run alone with controller-admitted runtime; synthetic ownership/cancellation, not inference parity"]
+fn scheduled_redaction_cancellation_and_post_entry_refusal_physically_drain() {
+    use crate::{LeakResponsePolicy, ResourceHostConfig, RuntimePreset,
+        native_engine::strict_int4::weights::projection_fixture};
+    let host = NlpEngine::builder().resource_config(ResourceHostConfig {
+        runtime_preset: RuntimePreset::CurrentThread, runtime_workers: 1,
+        max_blocking_coordinators: 1, scoped_cpu_children_per_coordinator: 2,
+        helper_threads: 0, thread_ceiling: 4, memory_ceiling_bytes: 768 << 20,
+        leak_response_policy: LeakResponsePolicy::PanicInLabOrCi,
+    }).build().unwrap();
+    let (weights, _) = projection_fixture(32);
+    let lease = host.resources().acquire_lease();
+    let loaded = allocate(Pending::reserve(&lease, MemoryClass::Weights, 1 << 20).unwrap(),
+        || Ok(weights)).unwrap();
+    let model = ResidentInt4 { inner: Arc::new(ResidentModel { loaded, lease }) };
+    let controls = crate::tokenizer::pinned_controls::pinned().unwrap();
+    let eos = controls.template_controls().entries().iter()
+        .find(|entry| entry.special && entry.surface == crate::template::IM_END).unwrap().id;
+    let vocabulary = Arc::new(ExtractionVocabulary::pinned(controls.template_controls()).unwrap());
+    let baseline = host.resources().memory_snapshot();
+    let make = || {
+        let planner = Arc::new(SourceTaskPlanner::pinned(controls.template_controls(), eos).unwrap());
+        let mut config = config(32);
+        config.ner_identity.tokenizer_digest = planner.tokenizer_digest();
+        config.ner_identity.template_digest = *planner.template_digest();
+        config.ner_identity = bind_candidate_model(config.ner_identity, model.model_identity()).unwrap();
+        config.native.run.max_elapsed = Duration::from_secs(120);
+        config.native.run.max_checkpoints = 1_000_000;
+        (planner, config)
+    };
+    let drained = || {
+        assert_eq!(host.resources().memory_snapshot(), baseline);
+        let closures = host.resources().outstanding_closure_snapshot();
+        assert_eq!(closures.active_closures, 0);
+        assert_eq!(closures.wrapper_cancelled_closures, 0);
+        assert_eq!(Arc::strong_count(&vocabulary), 1);
+    };
+    let prefill = Int4PrefillLimits { max_batch_rows: 4,
+        max_extra_scratch_bytes: Int4PrefillLimits::required_extra_scratch_bytes(4).unwrap() };
+    let invoke = |planner: Arc<SourceTaskPlanner>, config: RedactConfig<Int4RedactionConfig>,
+        threads: usize, prompt: Option<Int4PrefillLimits>, cancellation| {
+        match prompt {
+            None => host.redact_int4_with_threads(&model, "Alice visits Paris.".to_owned(), planner,
+                Arc::clone(&vocabulary), config, None, PackedInt4Kernel::scalar(), threads, cancellation),
+            Some(prefill) => host.redact_int4_layer_major_with_threads(&model, "Alice visits Paris.".to_owned(),
+                planner, Arc::clone(&vocabulary), config, None, PackedInt4Kernel::scalar(),
+                threads, prefill, cancellation),
+        }
+    };
+    for prompt in [None, Some(prefill)] {
+        let (planner, config) = make();
+        let error = invoke(Arc::clone(&planner), config, 4, prompt, CancellationToken::default())
+            .err().expect("unadmitted team must fail");
+        assert!(matches!(error, HostedError::Limits("INT4 team exceeds installed child envelope")));
+        assert_eq!(Arc::strong_count(&planner), 1);
+        drained();
+        for cause in [DecodeCancellationKind::ParentCancelled, DecodeCancellationKind::Deadline,
+            DecodeCancellationKind::CostBudget] {
+            let (planner, config) = make();
+            let cancellation = CancellationToken::default(); cancellation.cancel(cause);
+            let error = invoke(Arc::clone(&planner), config, 3, prompt, cancellation)
+                .err().expect("pre-cancelled redaction must fail");
+            assert!(matches!(error, HostedError::Stopped { stop, .. } if stop.kind == cause));
+            assert_eq!(Arc::strong_count(&planner), 1);
+            drained();
+        }
+        let (planner, mut config) = make();
+        config.detector.per_pass.max_input_tokens = 1;
+        check(&config, "Alice visits Paris.".len(), 32).unwrap();
+        let error = invoke(Arc::clone(&planner), config, 3, prompt, CancellationToken::default())
+            .err().expect("impossible trusted NER prompt must refuse before forward");
+        assert!(matches!(error, HostedError::Int4(Int4HostError::Redaction(_))));
+        assert_eq!(Arc::strong_count(&planner), 1);
+        drained();
+    }
 }
