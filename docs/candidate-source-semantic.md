@@ -153,9 +153,97 @@ retained request and optional prefill storage.
 schedules. Serial entries return a guarded `HostedOutput<Int8SourceSemanticRun>`;
 team entries return `HostedInt8TeamResult<Int8SourceSemanticRun>`.
 
+## Resident summary and passage-answer populations
+
+`fnlp candidate summarize-semantic-batch` and
+`fnlp candidate answer-semantic-batch` keep the model, source compiler, judge,
+vocabulary and native workspace resident across ordered NDJSON records.
+They retain the same complete-source review contract as the single-record
+commands. The task, generation options, review options and budgets are fixed
+for the invocation.
+
+Summary records have this shape:
+
+```json
+{"id":"memo-1","text":"The board approved the budget on Tuesday."}
+```
+
+Answer records put the question in `text` and the complete evidence population
+in `task_args.passages`:
+
+```json
+{"id":"question-1","text":"When was the budget approved?","task_args":{"passages":[{"id":"minutes","text":"The board approved the budget on Tuesday."}]}}
+```
+
+Summary records reject non-null `task_args`. Answer records require the exact
+passage object; per-record task selectors, options, budgets, prompt overrides,
+token IDs and execution identities are refused. Duplicate JSON keys and
+unknown fields reject. An exact `{"flush":true}` record drains the current ID
+epoch without refreshing the invocation's work allowances.
+
+For example, save a summary record as `summaries.ndjson` and use the existing
+bounded example policies:
+
+```sh
+fnlp candidate summarize-semantic-batch summaries.ndjson \
+  --model /models/candidate-int8.fnlpq --memory-mib 16384 \
+  --context-tokens 2048 --max-input-bytes 512 --max-new-tokens 256 \
+  --max-result-bytes 16384 \
+  --options docs/examples/int8-source-semantic/summary-options.json \
+  --semantic-options docs/examples/int8-source-semantic/options.json \
+  --max-requests 100 --prefill-rows 4 --compute-threads 4
+```
+
+Use `answer-semantic-batch`, the answer record shape and
+`docs/examples/int8-source-semantic/answer-options.json` for QA. Each generation
+and every review must fit the declared context. These commands do not truncate,
+retrieve from, or split a document. For QA, `--max-input-bytes` bounds the complete
+decoded input including the question, joined passage text and canonical passage
+manifest; `--max-line-bytes` separately bounds the NDJSON envelope.
+
+The five fields in `semantic-options.max_model_work` bound one complete record,
+including generation and every dynamic review. The invocation has six separate
+caps: `--max-total-forward-positions`, `--max-total-projected-logits`,
+`--max-total-attention-pairs`, `--max-total-dot-products`,
+`--max-total-multiply-accumulates` and `--max-total-mask-node-visits`. Each defaults
+to **one record's allowance**. `--max-requests 100` permits that many input
+records but does not multiply compute authorization. Set all total-work caps
+explicitly to fund a larger population. An admitted attempt retains its complete
+conservative debit even after early EOS, rejection, cancellation or failure.
+
+Compact input additionally accepts the four `--max-total-tokenizer-*` switches
+for input bytes, output tokens, pair checks and pair bytes. They bound actual
+work across the whole invocation, including failed preparation and dynamic
+review. The ordinary `--max-tokenizer-*` settings still bound one complete
+record. Neither a flush nor the handoff from generation to review resets either
+allowance. Byte-fallback rejects tokenizer-only switches.
+
+The output starts with candidate provenance under
+`fnlp-candidate-int8-semantic-source-batch-v1`, followed by the ordinary ordered
+batch frames. Provenance names the task, correlated review scope, selected
+prefill/team schedule and any compact invocation policy. Per-record results
+retain the source result and diagnostic receipt. The model and all source/review
+owners stay admitted until physical worker join; final completion follows that
+join and the original deadline. Earlier complete records remain valid after a
+later failure. Whole-run success requires both `run_complete` and exit code 0;
+a stream with failed records exits unsuccessfully even if it drained cleanly.
+
+Library callers use `Int8SemanticSourceBatchPlanner` and
+`NlpEngine::corpus_int8_semantic_source_scheduled` for the four combinations of
+serial/persistent-team execution and sequential/layer-major prompts. The pure
+`int8_source_semantic_corpus_requirements` quote prices the entire source and QA
+geometry before source-options, population or model IO. It is recomputed against
+the actual fixed planner before execution. This population route has no durable
+resume or automatic retry.
+
+## Validation status
+
 Regression definitions cover exact request binding, full evidence layout,
 claim escaping, diagnostic preservation, all model and tokenizer work axes,
 cancellation precedence, complete memory admission and rejection before IO.
-They have undergone source review and nonwriting syntax parsing. Compilation,
-executable regression results, model behavior and measured performance remain
-pending the repository's controller-owned production DSR validation.
+The population additions cover fixed summary/QA policy, strict passage envelopes,
+whole-invocation debit, all four physical schedules, factory/quote agreement,
+typed failures through physical completion and provenance. Source review and
+diff hygiene are separate from executable validation. Compilation, executable
+regression results, model behavior and measured performance remain pending the
+repository's controller-owned production DSR validation.

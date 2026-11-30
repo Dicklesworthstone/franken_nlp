@@ -1,4 +1,5 @@
 //! One owned INT8 generation/review invocation and end-to-end deadline.
+pub(in crate::candidate_cli) mod corpus;
 use super::*;
 use std::sync::Arc;
 use super::source_tasks::Session;

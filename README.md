@@ -1032,6 +1032,29 @@ complete examples, evidence boundaries, configuration and Rust APIs. These
 diagnostics do not repair results or certify acceptance. Executable Rust and
 model qualification remain pending.
 
+For ordered NDJSON populations, `fnlp candidate summarize-semantic-batch` and
+`fnlp candidate answer-semantic-batch` retain one model, source compiler, judge
+and native workspace across records. Each successful item contains the original
+cited result and complete-source review. Summary records use `{id,text}`; answer
+records use `{id,text:question,task_args:{passages:[{id,text}]}}`. Generation and
+review options stay fixed for the invocation.
+
+```sh
+fnlp candidate summarize-semantic-batch summaries.ndjson \
+  --model ./model.fnlpq --memory-mib 16384 --context-tokens 2048 \
+  --max-input-bytes 512 --max-new-tokens 256 --max-result-bytes 16384 \
+  --options docs/examples/int8-source-semantic/summary-options.json \
+  --semantic-options docs/examples/int8-source-semantic/options.json
+```
+
+The five native work totals and the mask-work total are explicit invocation
+ceilings; each defaults to one record's allowance. Increasing `--max-requests`
+does not multiply compute authorization. Compact-tokenizer work also remains
+charged across source generation, every review, failed records and flushes.
+Every source and review must fit the context. See the guide's
+[population section](docs/candidate-source-semantic.md#resident-summary-and-passage-answer-populations)
+for complete record contracts, work controls, scheduling and output framing.
+
 ## Implemented candidate INT8 complete-document sentiment
 
 `fnlp candidate sentiment-map` scores every chunk of a complete document with
