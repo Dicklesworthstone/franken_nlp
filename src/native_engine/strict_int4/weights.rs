@@ -223,7 +223,22 @@ fn identity_prefix(source_root: &str, width: usize) -> Sha256 {
 fn frame(hash: &mut Sha256, bytes: &[u8]) { hash.update((bytes.len() as u64).to_le_bytes()); hash.update(bytes); }
 fn hash_bf16(hash: &mut Sha256, values: &[Bf16]) {
     hash.update((values.len() as u64).to_le_bytes());
-    for value in values { hash.update(value.to_bits().to_le_bytes()); }
+    hash_little_endian(hash, values, |value| value.to_bits().to_le_bytes());
+}
+
+// Feed contiguous little-endian bytes to SHA-256 without depending on host
+// endianness, adding a second model-sized buffer, or changing frame boundaries.
+// An entire 3072-element embedding row fits in one update.
+fn hash_little_endian<T, const N: usize>(hash: &mut Sha256, values: &[T],
+    encode: impl Fn(&T) -> [u8; N]) {
+    let mut buffer = [0_u8; 8192];
+    for chunk in values.chunks(buffer.len() / N) {
+        let used = &mut buffer[..chunk.len() * N];
+        for (destination, value) in used.chunks_exact_mut(N).zip(chunk) {
+            destination.copy_from_slice(&encode(value));
+        }
+        hash.update(used);
+    }
 }
 fn hash_matrix<C: DecodeStepControl>(hash: &mut Sha256, matrix: &GroupedInt4Matrix,
     control: &mut C) -> Result<(), Int4ModelError> {
@@ -238,7 +253,7 @@ fn hash_matrix<C: DecodeStepControl>(hash: &mut Sha256, matrix: &GroupedInt4Matr
     }
     for scales in matrix.group_scales().chunks(1024) {
         checkpoint(control)?;
-        for scale in scales { hash.update(scale.to_bits().to_le_bytes()); }
+        hash_little_endian(hash, scales, |scale| scale.to_bits().to_le_bytes());
     }
     Ok(())
 }
@@ -385,6 +400,28 @@ mod tests {
             assert!(decode_row(bytes, &mut [Bf16::from_bits(0)]).is_err());
         }
     }
+    #[test]
+    fn blocked_model_hash_preserves_scalar_framing_and_every_storage_bit() {
+        let values = (0..=u16::MAX).map(Bf16::from_bits).collect::<Vec<_>>();
+        for width in [1, H, 4095, 4096, 4097, MAX_MODEL_K] {
+            let mut old = Sha256::new();
+            let mut new = Sha256::new();
+            for row in values.chunks(width) {
+                old.update((row.len() as u64).to_le_bytes());
+                for value in row { old.update(value.to_bits().to_le_bytes()); }
+                hash_bf16(&mut new, row);
+            }
+            assert_eq!(old.finalize(), new.finalize());
+        }
+        let scales = (0..4097_u32).map(|index| f32::from_bits(index.wrapping_mul(0x9e37_79b9)))
+            .collect::<Vec<_>>();
+        let mut old = Sha256::new();
+        for scale in &scales { old.update(scale.to_bits().to_le_bytes()); }
+        let mut new = Sha256::new();
+        hash_little_endian(&mut new, &scales, |scale| scale.to_bits().to_le_bytes());
+        assert_eq!(old.finalize(), new.finalize());
+    }
+
     #[test]
     fn identity_binds_source_partition_roles_and_exact_bf16_bits() {
         let digest = |root: &str, width, role: &[u8], bits| {
