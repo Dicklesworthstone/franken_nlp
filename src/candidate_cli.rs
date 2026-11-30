@@ -137,6 +137,7 @@ pub(crate) enum CandidateCommand {
     ClassifyMap(classify_map::ClassifyMapCommand),
     Extract(extract::ExtractCommand),
     SemanticExtract(semantic::SemanticCommand),
+    SemanticObjectDocument(semantic::document::SemanticObjectDocumentCommand),
     SourceSemantic(source_semantic::SourceSemanticCommand),
     SourceSemanticBatch(source_semantic::corpus::BatchCommand),
     SourceSemanticJob(source_semantic::jobs::JobCommand),
@@ -182,6 +183,7 @@ pub(crate) fn definition() -> clap::Command {
         .subcommands(scored_documents::definitions())
         .subcommand(extract::definition())
         .subcommand(semantic::definition())
+        .subcommand(semantic::document::definition())
         .subcommands(source_semantic::definitions())
         .subcommands(source_semantic::corpus::definitions())
         .subcommands(source_semantic::jobs::definitions())
@@ -301,6 +303,10 @@ impl CandidateCommand {
         if name == "extract-semantic" {
             return semantic::SemanticCommand::from_matches(matches).map(Self::SemanticExtract);
         }
+        if name == "extract-semantic-map" {
+            return semantic::document::SemanticObjectDocumentCommand::from_matches(matches)
+                .map(Self::SemanticObjectDocument);
+        }
         if matches!(name, "summarize-semantic" | "answer-semantic") {
             return source_semantic::SourceSemanticCommand::from_matches(name, matches).map(Self::SourceSemantic);
         }
@@ -392,6 +398,7 @@ impl CandidateCommand {
             Self::ClassifyMap(command) => return command.execute(input, output),
             Self::Extract(command) => return command.execute(input, output),
             Self::SemanticExtract(command) => return command.execute(input, output),
+            Self::SemanticObjectDocument(command) => return command.execute(input, output),
             Self::SourceSemantic(command) => return command.execute(input, output),
             Self::Map(command) => return command.execute(input, output),
             Self::Judge(command) => return command.execute(input, output),

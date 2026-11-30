@@ -4,6 +4,16 @@
 
 This current-candidate route requires `asupersync-runtime` and an explicitly selected local INT8 artifact. The second reader is the same model: its output is correlated, experimental, and uncalibrated. It does not repair fields, decide acceptance, or certify correctness.
 
+## Complete documents spanning multiple contexts
+
+Use [`fnlp candidate extract-semantic-map`](candidate-semantic-object-map.md)
+when extraction or a field's evidence spans multiple source chunks. It reconciles
+one root object under the original schema, then reviews each configured scalar
+claim against the complete original document. The extraction and all reviews
+share one native-work and compact-tokenizer allowance. Conflicts, missing
+required fields, or failed review preparation refuse the combined result.
+The original JSON stays unchanged beside experimental same-model diagnostics.
+
 ## Complete example
 
 The checked-in [schema](examples/int8-semantic/schema.json), [options](examples/int8-semantic/options.json), and [source](examples/int8-semantic/source.txt) demonstrate a revenue field and an exact source quote. The claim rule says what the integer means; the system does not infer a field's meaning from its name.

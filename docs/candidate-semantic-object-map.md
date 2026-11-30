@@ -1,0 +1,157 @@
+# INT8 complete-document semantic object extraction
+
+`fnlp candidate extract-semantic-map` extracts one root JSON object from a
+document that can span multiple native contexts, then reviews configured field
+claims against the complete original document. It combines the existing INT8
+root-object map/reconciler with the whole-source faithfulness judge.
+
+This is an explicit current-candidate command. Its field labels are
+same-model-correlated, uncalibrated diagnostics. They do not certify an
+extraction, provide independent evidence, or change ordinary extraction's
+acceptance policy.
+
+## Invocation
+
+Provide a local candidate INT8 artifact, an explicit process memory allowance,
+the original finite object schema, and a complete `Int8SemanticOptions` file.
+The options format and scalar claim rules are described in
+[candidate-semantic-extraction.md](candidate-semantic-extraction.md).
+
+```sh
+fnlp candidate extract-semantic-map document.txt \
+  --model local-candidate.fnlpq \
+  --memory-mib "$FNLP_MEMORY_MIB" \
+  --schema object.schema.json \
+  --semantic-options review.json \
+  --max-chunks 64 \
+  --review-max-chunks 64
+```
+
+Set `FNLP_MEMORY_MIB` to the process allowance you intend to grant. Admission
+prices the declared complete extraction and review frontier before reading the
+schema, source, or model. An allowance that cannot cover the chosen limits is
+refused. It is a modeled resource commitment rather than an operating-system
+RSS guarantee.
+
+Omit the positional source path, or use `-`, to read UTF-8 source from stdin.
+The schema and options must be bounded local files. The options file is read
+first under the caller's preparation reservation so that the remaining
+declarations can be admitted.
+
+Use `--source-membership` exactly when the original schema uses verbatim source
+annotations. The declaration is checked against the original schema; a mismatch
+is refused.
+
+## What a successful result means
+
+The command first covers the original document with bounded source chunks and
+runs real constrained INT8 extraction for each chunk. The root-object
+reconciler applies the original schema to the combined object. It refuses
+conflicting scalar values, missing required fields, invalid source membership,
+and exhausted structural limits.
+
+The reconciled original JSON remains an exact string. Numbers are not
+round-tripped through a floating-point JSON value, and field review never
+rewrites the object. Required properties are required in the final object;
+the intermediate chunk schema allows a chunk to omit properties that occur
+elsewhere in the document.
+
+Configured scalar claim rules render the actual returned fields. Every actual
+whole-source review is planned, bounded, and checked before the first review
+inference. Each reviewer examines the complete original document through its
+own bounded chunk map, rather than only the chunk that supplied the field.
+The existing aggregation policy preserves contradiction vetoes and explicit
+source coverage.
+
+The combined result retains the original extraction and per-field diagnostics:
+`entailed`, `contradicted`, `unsupported`, or `not_checked`. Null,
+verbatim, unmapped, and empty values remain explicitly unchecked. Absent optional
+properties are not invented. No failed stage emits a successful combined result.
+
+## One invocation, one budget
+
+The five native work ceilings in `Int8SemanticOptions.max_model_work` cover
+the original extraction reservation plus every field review:
+
+- forward positions;
+- projected logits;
+- attention pairs;
+- projection dot products;
+- projection multiply-accumulates.
+
+Early extraction EOS does not refund its maximum reservation for use by
+additional reviews. The output separately records reserved and actual work.
+
+`SemanticLimits.max_total_prompt_tokens` and
+`SemanticLimits.max_total_projected_logits` additionally cap all reviews
+combined. The five native-work ceilings above still include extraction. The
+semantic output limit bounds the complete serialized combined result.
+
+Byte fallback is the default. Explicit `--input-encoding safe-bpe-v1` selects
+the bounded compact encoder. Its declared tokenizer-work allowance covers
+extraction preparation, reconstruction, and every dynamic field review.
+Neither a chunk nor a field starts a fresh allowance. Extraction and review
+must use the same encoding declaration.
+
+The command also has independent finite limits for source partitioning,
+tokenizer calls, retained map values, root-object origins/properties/nodes,
+extraction verification, review retention, and final JSON/output sizes.
+Use `fnlp candidate extract-semantic-map --help` to inspect the exact flags.
+The source-byte cap remains explicit; chunking does not remove it.
+
+## Native execution schedules
+
+The same API and CLI support four schedules:
+
+| Flags | Schedule |
+| --- | --- |
+| Neither flag | Serial, sequential prompt processing |
+| `--prefill-rows ROWS` | Serial with bounded layer-major prompt morsels |
+| `--compute-threads N` | One persistent INT8 row team |
+| Both flags | One persistent team with layer-major prompt morsels |
+
+The selected team spans extraction and all review heads. Its workspace, the
+full native context, the retained source and plans, and the combined output
+are admitted together. Worker ownership persists until physical completion;
+the output reservation persists through serialization, delivery, and flush.
+
+The same cooperative deadline continues through input, planning, model
+loading, native work, publication, and flushing. A cancellation cause is
+preserved through hosted joins and scopes. Diagnostic messages report bounded
+error categories rather than private source, field, schema, or filesystem
+payloads.
+
+## Library and hosted entry points
+
+The core composition is
+`tasks::extract::semantic::int8::document::PreparedInt8SemanticObjectDocument`.
+It seals the original object-map request and every whole-source reviewer,
+verifies their completed bindings, and produces
+`Int8SemanticObjectDocumentRun`.
+
+The hosted API exports `Int8SemanticObjectDocumentHostLimits`,
+`Int8SemanticObjectDocumentRequirements`, and
+`int8_semantic_object_document_requirements`. `NlpEngine` exposes:
+
+- `extract_int8_semantic_object_document`;
+- `extract_int8_semantic_object_document_layer_major`;
+- `extract_int8_semantic_object_document_with_threads`;
+- `extract_int8_semantic_object_document_layer_major_with_threads`.
+
+All entry points use real constrained extraction and real full-vocabulary
+faithfulness heads. There is no synthetic success path, hidden retry, automatic
+model download, sampling, tool execution, or field repair.
+
+## Verification status
+
+The implementation includes model-free regression cases for exact object
+preservation, original-schema reconciliation, full-source reviewer binding,
+cumulative native/tokenizer budgets, private diagnostics, cancellation,
+schedule admission, and hosted memory quotes. These cases do not substitute
+for native model qualification.
+
+Static API, ownership, source-binding, and whitespace reviews were performed.
+Compilation, test execution, formatting, lint, deterministic-lab validation, and real-model
+quality/performance qualification remain pending the repository's required
+controller-selected DSR checkpoint. No release or production claim follows
+from this candidate route.
