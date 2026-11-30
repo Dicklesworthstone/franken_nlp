@@ -33,13 +33,13 @@ fn definition() -> clap::Command {
 }
 
 fn suppress_argument_values(args: &[OsString]) -> bool {
-    // Assay inputs and paths remain private even when an option precedes the
-    // subcommand or the root parser refuses before it resolves that command.
-    args.iter().skip(1).filter_map(|arg| arg.to_str())
-        .any(crate::assay_cli::AssayCommand::recognizes)
-        || args.windows(2).any(|pair| pair[0] == "schema" && pair[1] == "validate")
-        || args.get(1).and_then(|s| s.to_str()).is_some_and(|s| s == "redact" || s == "batch"
-            || s == "job" || s == "candidate" || crate::text_cli::TextCommand::recognizes(s))
+    // Parsing can fail on a private value or option before clap reaches
+    // the task name. At that point no resolved subcommand is available.
+    args.iter().skip(1).filter_map(|arg| arg.to_str()).any(|name| {
+        matches!(name, "redact" | "batch" | "job" | "candidate" | "schema")
+            || crate::text_cli::TextCommand::recognizes(name)
+            || crate::assay_cli::AssayCommand::recognizes(name)
+    })
 }
 
 pub fn cli_main() -> ExitCode {
@@ -142,9 +142,10 @@ pub fn cli_main() -> ExitCode {
 mod task_dispatch_tests {
     use super::*;
     #[test]
-    fn assay_parse_failures_do_not_expose_arguments_when_root_options_precede_the_command() {
-        for name in ["eval", "calibrate", "qualify"] {
-            for prefix in [vec![], vec!["--unrecognized-root-option"], vec!["--color", "never"]] {
+    fn task_parse_failures_hide_private_values_even_before_the_task_name() {
+        for name in ["eval", "calibrate", "qualify", "redact", "batch", "job", "candidate",
+            "schema", "tokens", "split", "normalize"] {
+            for prefix in [vec![], vec!["--private-customer-id"], vec!["private-document.txt"]] {
                 let mut args = vec![OsString::from("fnlp")];
                 args.extend(prefix.into_iter().map(OsString::from));
                 args.extend([name, "scored", "--unknown", "private-value-never-echo"].map(OsString::from));
@@ -152,7 +153,7 @@ mod task_dispatch_tests {
                 assert!(suppress_argument_values(&args));
             }
         }
-        assert!(!suppress_argument_values(&["fnlp", "licenses"].map(OsString::from)));
+        assert!(!suppress_argument_values(&["fnlp", "models", "--unknown"].map(OsString::from)));
     }
     #[test]
     fn new_task_and_existing_commands_share_root_help() {
