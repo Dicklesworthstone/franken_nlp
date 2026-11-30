@@ -12,6 +12,40 @@ struct Continue;
 impl DecodeStepControl for Continue {
     fn checkpoint(&mut self, _: usize) -> Option<DecodeCancellationKind> { None }
 }
+
+#[test]
+fn complete_memory_quote_prices_real_transport_frontier_and_final_output_owners() {
+    use super::memory::Int8SourceDocumentMemoryLimits;
+    for keyphrases in [false, true] { for reduce in [false, true] {
+        let c = config(keyphrases, reduce);
+        let transport = crate::batch::BatchLimits { max_line_bytes: 8192, max_document_bytes: 4096,
+            max_id_bytes: 128, max_epoch_ids: 64, max_epoch_id_bytes: 8192, max_json_depth: 16,
+            max_input_bytes: 1 << 20, max_requests: 64,
+            max_output_line_bytes: c.mapping.reduction.max_result_bytes + 4096,
+            max_output_bytes: 1 << 30,
+            max_work: BatchWork { forward_positions: c.max_model_work.forward_positions,
+                projected_logits: c.max_model_work.projected_logits } };
+        let limits = Int8SourceDocumentMemoryLimits { context_tokens: 8192,
+            allocator_reserve_bytes: 1 << 20, preparation_reserve_bytes: 1 << 20,
+            io_reserve_bytes: 65536, reduction_reserve_bytes: 1 << 20, encoding_workspace_bytes: 12345 };
+        let q = limits.requirements(&c, transport).unwrap();
+        assert_eq!(q.input_bytes, 8192 * 8 + transport.max_output_line_bytes as u64 * 4
+            + 64 * 128 + 8192 + (1 << 20) + 65536);
+        assert_eq!(q.document_workspace_bytes, c.workspace_bytes(1 << 20).unwrap());
+        assert_eq!(q.encoding_workspace_bytes, 12345);
+        assert_eq!(q.max_output_tokens, c.max_output_tokens().unwrap());
+        assert_eq!(q.output_reservation_bytes, q.max_output_bytes * 4 + q.max_output_tokens * 8 + 4096);
+        for axis in 0..7 {
+            let mut changed = limits; let mut t = transport;
+            match axis { 0 => changed.context_tokens += 1, 1 => changed.preparation_reserve_bytes = 0,
+                2 => changed.io_reserve_bytes = 0, 3 => changed.reduction_reserve_bytes = 0,
+                4 => changed.encoding_workspace_bytes = u64::MAX,
+                5 => t.max_document_bytes += 1,
+                _ => t.max_output_line_bytes = c.mapping.reduction.max_result_bytes - 1 }
+            assert!(changed.requirements(&c, t).is_err(), "axis {axis}");
+        }
+    }}
+}
 struct Stop(DecodeCancellationKind);
 impl DecodeStepControl for Stop {
     fn checkpoint(&mut self, _: usize) -> Option<DecodeCancellationKind> { Some(self.0) }

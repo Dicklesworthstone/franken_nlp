@@ -977,6 +977,33 @@ completion and delivery. See the [semantic extraction guide](docs/candidate-sema
 for the complete configuration, context/KV relationship, and Rust API. Rust and
 real-model qualification remain pending.
 
+## Implemented candidate INT8 complete-document entity and keyphrase corpora
+
+`fnlp candidate ner-corpus` and `fnlp candidate keyphrases-corpus` process
+complete original documents from ordered NDJSON with one resident INT8 model.
+Every record is losslessly partitioned within the pinned task's context budget;
+all chunks must finish before that document can produce a successful result.
+The default preserves independent chunk results and original coordinates.
+
+```sh
+fnlp candidate ner-corpus documents.ndjson \
+  --model ./model.fnlpq --memory-mib 32768 --reduce-entities
+
+fnlp candidate keyphrases-corpus documents.ndjson \
+  --model ./model.fnlpq --memory-mib 32768 \
+  --reduce-keyphrases --document-keyphrases 16
+```
+
+The entity reducer unions exact surface/type pairs and their original-source
+evidence. The keyphrase reducer retains the complete phrase/evidence union
+before its final document-wide ranking. Neither performs alias resolution or
+semantic merging. Document limits and invocation limits remain separate;
+failed records and flushes do not renew work. Compact input, bounded prompt
+prefill and persistent CPU teams compose through explicit options. See the
+[complete-document corpus guide](docs/INT8_SOURCE_DOCUMENT_CORPORA.md) for
+record shapes, resource controls and evidence boundaries. Compilation,
+executable regressions and model qualification remain pending.
+
 ## Implemented candidate INT8 semantic summaries and answers
 
 `fnlp candidate summarize-semantic` and `fnlp candidate answer-semantic` add

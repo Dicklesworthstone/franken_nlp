@@ -26,7 +26,8 @@ mod faithfulness_document;
 pub use faithfulness_document::{FaithfulnessDocumentCorpusConfig,
     int8_faithfulness_document_corpus_requirements};
 mod source;
-pub use source::SourceCorpusConfig;
+pub use source::{SourceCorpusConfig, Int8SourceDocumentCorpusRequirements,
+    int8_source_document_corpus_requirements};
 mod extraction_document;
 pub use extraction_document::{ExtractionDocumentCorpusConfig, Int8ObjectExtractionDocumentCorpusConfig};
 #[cfg(all(feature = "metadata-store", target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]

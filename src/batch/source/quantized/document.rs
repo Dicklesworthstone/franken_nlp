@@ -1,5 +1,6 @@
 //! Storage-neutral complete-document NER/keyphrase streams. Every successful
 //! record covers the original source; a chunk, failure or flush renews nothing.
+pub mod memory;
 use std::sync::Arc;
 use serde::Serialize;
 use crate::{

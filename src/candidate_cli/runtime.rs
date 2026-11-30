@@ -7,6 +7,7 @@ pub(super) mod sentiment_map;
 pub(super) mod sampled_sentiment;
 pub(super) mod question_corpus;
 pub(super) mod summary_corpus;
+pub(super) mod source_document_corpus;
 pub(super) mod classify_map;
 pub(super) mod extraction;
 pub(super) mod semantic;

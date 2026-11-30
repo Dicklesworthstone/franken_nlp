@@ -7,6 +7,7 @@ use crate::{
     tasks::{ir::TaskBudget, source_planning::{SourceTaskPlanner, SourcePlanningLimits}},
 };
 mod document;
+pub use document::{Int8SourceDocumentCorpusRequirements, int8_source_document_corpus_requirements};
 
 /// Fixed task/model/planner contract. Not deserializable execution authority;
 /// defaults may contain private evidence passages, so no Debug implementation.

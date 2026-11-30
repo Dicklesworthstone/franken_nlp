@@ -2,9 +2,49 @@
 use super::*;
 use crate::{
     batch::source::quantized::document::{Int8SourceDocumentBatchPlanner,
-        NativeInt8SourceDocumentBatch, SourceDocumentAdmission, SourceDocumentBatchAdmission},
+        Int8SourceDocumentBatchConfig, NativeInt8SourceDocumentBatch,
+        SourceDocumentAdmission, SourceDocumentBatchAdmission,
+        memory::{Int8SourceDocumentMemoryLimits, Int8SourceDocumentMemoryRequirement}},
     native_engine::{simd::Int8Kernel, strict_int8::{StrictInt8Engine, prefill::Int8PrefillLimits}},
 };
+
+/// Complete source-document ownership apart from immutable weights and the
+/// caller's separately retained preparation. Prompt/team buffers are additive.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Int8SourceDocumentCorpusRequirements {
+    pub document: Int8SourceDocumentMemoryRequirement,
+    pub team_workspace_bytes: u64,
+}
+impl Int8SourceDocumentCorpusRequirements {
+    pub fn total_bytes(self) -> Result<u64, HostedError> {
+        sum(&[self.document.total_bytes().map_err(HostedError::BatchSetup)?, self.team_workspace_bytes])
+    }
+}
+
+/// Pure admission quote usable before options, input records or model IO.
+/// The encoder declaration must match the actual immutable source planner.
+pub fn int8_source_document_corpus_requirements(config: &Int8SourceDocumentBatchConfig,
+    limits: CorpusLimits, reduction_reserve_bytes: u64, encoding_workspace_bytes: u64,
+    prefill: Option<Int8PrefillLimits>, compute_threads: Option<usize>)
+    -> Result<Int8SourceDocumentCorpusRequirements, HostedError> {
+    let transport_bytes = limits.reservation_bytes()?;
+    let mut document = Int8SourceDocumentMemoryLimits {
+        context_tokens: limits.native.context_tokens,
+        allocator_reserve_bytes: limits.native.allocator_reserve_bytes,
+        preparation_reserve_bytes: limits.preparation_reserve_bytes,
+        io_reserve_bytes: limits.io_reserve_bytes, reduction_reserve_bytes, encoding_workspace_bytes,
+    }.requirements(config, limits.transport).map_err(HostedError::BatchSetup)?;
+    if document.input_bytes != transport_bytes {
+        return Err(HostedError::Limits("source-document transport quote"));
+    }
+    document.workspace_bytes = crate::hosted::scored::scoring_scratch(document.workspace_bytes, prefill)?;
+    let team_workspace_bytes = compute_threads.map(|width|
+        dispatch::int8_prefill_team_workspace_bytes(width, prefill.map_or(1, |p| p.max_batch_rows)))
+        .transpose()?.unwrap_or(0);
+    let quote = Int8SourceDocumentCorpusRequirements { document, team_workspace_bytes };
+    quote.total_bytes()?;
+    Ok(quote)
+}
 
 impl NlpEngine {
     /// Cover every original UTF-8 byte, retaining all chunk-native output or
@@ -63,15 +103,10 @@ impl scored::CorpusTask for SourceDocumentStream {
         native: Int8MemoryRequirement) -> Result<u64, HostedError> {
         check_model_identity(model, self.identity())?;
         let config = self.planner.config();
-        config.validate().map_err(HostedError::BatchSetup)?;
-        if native.kv_bytes != config.budget.max_kv_bytes
-            || limits.native.context_tokens != config.planning.max_context_tokens
-            || limits.transport.max_document_bytes > config.mapping.chunks.max_input_bytes
-            || config.mapping.reduction.max_result_bytes > limits.transport.max_output_line_bytes {
-            return Err(HostedError::Limits("complete source document context, source and output envelope"));
-        }
-        sum(&[config.workspace_bytes(self.reduction_reserve_bytes).map_err(HostedError::BatchSetup)?,
-            self.planner.encoding_workspace_bytes().map_err(HostedError::BatchSetup)?])
+        let quote = int8_source_document_corpus_requirements(config, limits, self.reduction_reserve_bytes,
+            self.planner.encoding_workspace_bytes().map_err(HostedError::BatchSetup)?, None, None)?;
+        if quote.document.native != native { return Err(HostedError::Limits("source-document native quote")); }
+        sum(&[quote.document.document_workspace_bytes, quote.document.encoding_workspace_bytes])
     }
     #[allow(clippy::too_many_arguments)]
     fn execute<R: BufRead, W: Write>(self, engine: &mut StrictInt8Engine<'_>, admission: CorpusAdmission<'_>,

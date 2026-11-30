@@ -29,6 +29,7 @@ mod scored;
 mod sampled_sentiment;
 mod question_corpus;
 mod summary_corpus;
+mod source_document_corpus;
 mod sentiment_map;
 mod classify_map;
 mod scored_batch;
@@ -127,6 +128,7 @@ pub(crate) enum CandidateCommand {
     QuestionCorpus(question_corpus::QuestionCorpusCommand),
     QuestionDocumentJob(jobs::question_document::QuestionDocumentJobCommand),
     SummaryCorpus(summary_corpus::SummaryCorpusCommand),
+    SourceDocumentCorpus(source_document_corpus::SourceDocumentCorpusCommand),
     SummaryDocumentJob(jobs::summary_document::SummaryDocumentJobCommand),
     SentimentMap(sentiment_map::SentimentMapCommand),
     ClassifyMap(classify_map::ClassifyMapCommand),
@@ -166,6 +168,7 @@ pub(crate) fn definition() -> clap::Command {
         .subcommand(question_corpus::definition())
         .subcommand(jobs::question_document::definition())
         .subcommand(summary_corpus::definition())
+        .subcommands(source_document_corpus::definitions())
         .subcommand(jobs::summary_document::definition())
         .subcommand(sentiment_map::definition())
         .subcommand(classify_map::definition())
@@ -275,6 +278,10 @@ impl CandidateCommand {
         if matches!(name, "classify-corpus" | "sentiment-corpus") {
             return scored_documents::DocumentCorpusCommand::from_matches(name, matches).map(Self::DocumentCorpus);
         }
+        if matches!(name, "ner-corpus" | "keyphrases-corpus") {
+            return source_document_corpus::SourceDocumentCorpusCommand::from_matches(name, matches)
+                .map(Self::SourceDocumentCorpus);
+        }
         if name == "score-batch" {
             return scored_batch::ScoreBatchCommand::from_matches(matches).map(Self::ScoreBatch);
         }
@@ -323,6 +330,7 @@ impl CandidateCommand {
             Self::QuestionCorpus(command) => command.run_owned(io::stdin(), io::stdout(), &mut io::stderr()),
             Self::QuestionDocumentJob(command) => command.run_owned(io::stdin(), &mut io::stdout(), &mut io::stderr()),
             Self::SummaryCorpus(command) => command.run_owned(io::stdin(), io::stdout(), &mut io::stderr()),
+            Self::SourceDocumentCorpus(command) => command.run_owned(io::stdin(), io::stdout(), &mut io::stderr()),
             Self::SummaryDocumentJob(command) => command.run_owned(io::stdin(), &mut io::stdout(), &mut io::stderr()),
             Self::ScoreBatch(command) => command.run_owned(io::stdin(), io::stdout(), &mut io::stderr()),
             Self::DocumentCorpus(command) => command.run_owned(io::stdin(), io::stdout(), &mut io::stderr()),
@@ -382,7 +390,7 @@ impl CandidateCommand {
             Self::Batch(_) | Self::SampledSentimentBatch(_) | Self::SampledSentimentCorpus(_)
                 | Self::SampledSentimentDocumentJob(_) | Self::ScoreBatch(_) | Self::DocumentCorpus(_) | Self::FaithfulnessCorpus(_)
                 | Self::SemanticBatch(_) | Self::SemanticJob(_) | Self::QuestionCorpus(_) | Self::QuestionDocumentJob(_)
-                | Self::SummaryCorpus(_) | Self::SummaryDocumentJob(_)
+                | Self::SummaryCorpus(_) | Self::SummaryDocumentJob(_) | Self::SourceDocumentCorpus(_)
                 | Self::Job(_) | Self::ScoreJob(_) | Self::TextJob(_) | Self::SampledSentimentJob(_) | Self::Stream(_) => return Err(CandidateError::Arguments),
             Self::Text { task, args } => (task, args),
         };
