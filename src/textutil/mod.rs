@@ -2,7 +2,7 @@
 //! relocation or linguistic sentence-boundary claim is hidden in these APIs.
 use std::{error::Error, fmt, io::Read};
 use serde::{Deserialize, Serialize};
-use crate::{canonjson, validation::grounded_fields::VerifiedSourceSpan};
+use crate::validation::grounded_fields::VerifiedSourceSpan;
 
 mod token_split;
 pub use token_split::{split_by_tokens, TOKEN_SPLIT_PROFILE};
@@ -51,11 +51,32 @@ impl TextBudget {
         Ok(())
     }
     fn result(self, value: &impl Serialize) -> Result<(), TextError> {
-        if canonjson::canonical_bytes(value).map_err(|_| TextError::Serialization)?.len() > self.max_output_bytes {
-            return Err(TextError::OutputBudget);
-        }
-        Ok(())
+        bounded_json_len(value, self.max_output_bytes).map(|_| ())
     }
+}
+
+/// Count compact JSON without retaining a tree or output buffer. For the
+/// integer, boolean and string fields in our text reports, canonical key
+/// sorting changes the order of bytes but preserves this exact length.
+pub(crate) fn bounded_json_len(value: &impl Serialize, cap: usize) -> Result<usize, TextError> {
+    struct Counter { remaining: usize, exceeded: bool }
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > self.remaining {
+                self.exceeded = true;
+                return Err(std::io::Error::other("text output exceeds byte allowance"));
+            }
+            self.remaining -= bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+
+    let mut counter = Counter { remaining: cap, exceeded: false };
+    serde_json::to_writer(&mut counter, value).map_err(|_| {
+        if counter.exceeded { TextError::OutputBudget } else { TextError::Serialization }
+    })?;
+    Ok(cap - counter.remaining)
 }
 
 /// Bounded UTF-8 admission. Consume at most cap+1 bytes, retry Interrupted, and
@@ -139,7 +160,7 @@ pub fn normalize(source: &str, options: NormalizeOptions, budget: TextBudget) ->
     budget.admit(source)?;
     let mut text = String::new();
     text.try_reserve_exact(source.len().min(budget.max_output_bytes)).map_err(|_| TextError::AllocationRefused)?;
-    let mut edits = Vec::new(); let mut edit_bytes = 0_usize;
+    let mut edits = Vec::new(); let mut remaining_edit_bytes = budget.max_output_bytes;
     let (mut byte, mut original_scalar, mut normalized_scalar) = (0, 0, 0);
     let mut line_start = true;
     while byte < source.len() {
@@ -174,8 +195,7 @@ pub fn normalize(source: &str, options: NormalizeOptions, budget: TextBudget) ->
                 original: VerifiedSourceSpan { byte_start: start, byte_end: byte, scalar_start: original_scalar, scalar_end: original_end },
                 normalized: VerifiedSourceSpan { byte_start: text.len(), byte_end: output_end, scalar_start: normalized_scalar, scalar_end: normalized_end }, kind,
             };
-            edit_bytes = edit_bytes.checked_add(canonjson::canonical_bytes(&edit).map_err(|_| TextError::Serialization)?.len())
-                .filter(|&n| n <= budget.max_output_bytes).ok_or(TextError::OutputBudget)?;
+            remaining_edit_bytes -= bounded_json_len(&edit, remaining_edit_bytes)?;
             edits.push(edit);
         }
         text.try_reserve(replacement.len()).map_err(|_| TextError::AllocationRefused)?;
@@ -217,7 +237,7 @@ pub fn split(source: &str, options: SplitOptions, budget: TextBudget) -> Result<
     budget.admit(source)?;
     if !(4..=MAX_BYTES).contains(&options.max_chunk_bytes) { return Err(TextError::InvalidOptions); }
     if source.len() > budget.max_output_bytes { return Err(TextError::OutputBudget); }
-    let mut chunks = Vec::new(); let mut chunk_bytes = 0_usize; let (mut start, mut scalar) = (0, 0);
+    let mut chunks = Vec::new(); let mut remaining_chunk_bytes = budget.max_output_bytes; let (mut start, mut scalar) = (0, 0);
     while start < source.len() {
         if chunks.len() == budget.max_items { return Err(TextError::ItemBudget); }
         let mut end = start + options.max_chunk_bytes.min(source.len() - start);
@@ -236,8 +256,7 @@ pub fn split(source: &str, options: SplitOptions, budget: TextBudget) -> Result<
         let text = &source[start..end]; let next_scalar = scalar + text.chars().count();
         chunks.try_reserve(1).map_err(|_| TextError::AllocationRefused)?;
         let chunk = TextChunk { span: VerifiedSourceSpan { byte_start: start, byte_end: end, scalar_start: scalar, scalar_end: next_scalar }, text, tokens: None };
-        chunk_bytes = chunk_bytes.checked_add(canonjson::canonical_bytes(&chunk).map_err(|_| TextError::Serialization)?.len())
-            .filter(|&n| n <= budget.max_output_bytes).ok_or(TextError::OutputBudget)?;
+        remaining_chunk_bytes -= bounded_json_len(&chunk, remaining_chunk_bytes)?;
         chunks.push(chunk);
         start = end; scalar = next_scalar;
     }
@@ -310,6 +329,34 @@ mod tests {
         let budget = TextBudget { max_output_bytes: 1, ..TextBudget::default() };
         assert!(matches!(normalize("", NormalizeOptions::default(), budget), Err(TextError::OutputBudget)));
         assert!(matches!(split("", SplitOptions::default(), budget), Err(TextError::OutputBudget)));
+    }
+    #[test]
+    fn exact_canonical_budget_includes_escapes_coordinates_and_envelope() {
+        let source = "\"\0\\é\t\r\n😀\u{000c}";
+        let options = NormalizeOptions::default();
+        let geometry = SplitOptions { max_chunk_bytes: 5 };
+        let normalized = normalize(source, options, TextBudget::default()).unwrap();
+        let split_text = split(source, geometry, TextBudget::default()).unwrap();
+        let normalized_bytes = crate::canonjson::canonical_bytes(&normalized).unwrap().len();
+        let split_bytes = crate::canonjson::canonical_bytes(&split_text).unwrap().len();
+        let budget = |max_output_bytes| TextBudget { max_output_bytes, ..TextBudget::default() };
+        assert!(normalize(source, options, budget(normalized_bytes)).is_ok());
+        assert!(matches!(normalize(source, options, budget(normalized_bytes - 1)), Err(TextError::OutputBudget)));
+        assert!(split(source, geometry, budget(split_bytes)).is_ok());
+        assert!(matches!(split(source, geometry, budget(split_bytes - 1)), Err(TextError::OutputBudget)));
+    }
+    #[test]
+    fn sizing_stops_before_visiting_elements_past_the_byte_limit() {
+        struct Rows;
+        impl Serialize for Rows {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::SerializeSeq;
+                let mut seq = serializer.serialize_seq(None)?;
+                seq.serialize_element("oversized first row")?;
+                panic!("sizing visited a row past its budget")
+            }
+        }
+        assert_eq!(bounded_json_len(&Rows, 4), Err(TextError::OutputBudget));
     }
     #[test]
     fn reader_retries_interruptions_and_stops_one_byte_after_limit() {

@@ -88,8 +88,7 @@ pub(crate) fn split_by_tokens_cached<'s>(
     for candidate in plan.chunks() {
         if let Some(cause) = cancelled() { return Err(TextError::Cancelled(cause)); }
         let chunk = TextChunk { span: candidate.span(), text: candidate.text(), tokens: Some(candidate.tokens()) };
-        let size = crate::canonjson::canonical_bytes(&chunk).map_err(|_| TextError::Serialization)?.len();
-        remaining = remaining.checked_sub(size).ok_or(TextError::OutputBudget)?;
+        remaining -= super::bounded_json_len(&chunk, remaining)?;
         chunks.push(chunk);
     }
     let original_scalars = chunks.last().map_or(0, |chunk| chunk.span.scalar_end);

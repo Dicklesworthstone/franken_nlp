@@ -185,24 +185,9 @@ fn owned_result(task: &'static str, value: &impl Serialize, cap: usize) -> Resul
     #[derive(Serialize)]
     struct BorrowedOutput<'a, T: Serialize> { schema_version: u32, task: &'static str, result: &'a T }
     let borrowed = BorrowedOutput { schema_version: 1, task, result: value };
-    let mut counter = SizeCounter { remaining: cap, exceeded: false };
-    if serde_json::to_writer(&mut counter, &borrowed).is_err() {
-        return Err(BatchItemFailure::reject(if counter.exceeded { BatchCode::OutputLineLimit } else { BatchCode::Serialization }));
-    }
+    textutil::bounded_json_len(&borrowed, cap).map_err(text_failure)?;
     let result = serde_json::to_value(value).map_err(|_| BatchItemFailure::reject(BatchCode::Serialization))?;
     Ok(TextBatchOutput { schema_version: 1, task, result })
-}
-
-struct SizeCounter { remaining: usize, exceeded: bool }
-impl Write for SizeCounter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if bytes.len() > self.remaining {
-            self.exceeded = true;
-            return Err(std::io::Error::other("text batch output bound"));
-        }
-        self.remaining -= bytes.len(); Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
 }
 
 #[derive(Args)]
