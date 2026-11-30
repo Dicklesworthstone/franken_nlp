@@ -41,7 +41,7 @@ fn thirty_eight_digit_schema_constants_are_exact_in_prompt_and_identity() {
     assert_eq!(tokenizer.tokenizer().decode_bytes(tokens).unwrap(), schema.as_bytes());
     let prompt: usize = plan.task_plan().ir().prompt_segments().iter().map(|s| s.token_ids().len()).sum();
     assert_eq!(plan.planned_work().forward_positions, prompt as u64 + 63);
-    assert_eq!(plan.planned_work().projected_logits, (prompt as u64 + 63) * NANBEIGE_VOCAB_SIZE as u64);
+    assert_eq!(plan.planned_work().projected_logits, 64 * NANBEIGE_VOCAB_SIZE as u64);
 }
 #[test]
 fn schema_and_source_marker_spellings_never_emit_privileged_data_tokens() {

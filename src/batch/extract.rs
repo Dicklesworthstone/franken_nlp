@@ -191,11 +191,12 @@ impl ExtractionBatchPlanner {
             &self.controls, grounded.then_some((&source, self.source_limits)), "extract-v1", &encoding)
             .map_err(|e| if matches!(e, ExtractError::AllocationRefused) { BatchCode::Allocation } else { BatchCode::Planning })?;
         let identity = plan.bind_identity(self.identity.clone()).map_err(|_| BatchCode::Admission)?;
-        // Universal decoder currently projects every prompt/continuation
-        // forward. Reserve the maximum including EOS selection but no EOS feed.
-        let forward = prompt_tokens.checked_add(u64::from(task.ir().budget().max_output_tokens) - 1).ok_or(BatchCode::WorkLimit)?;
+        // Every prompt position advances KV. Only selection positions project
+        // the vocabulary, including the final EOS decision.
+        let selections = u64::from(task.ir().budget().max_output_tokens);
+        let forward = prompt_tokens.checked_add(selections - 1).ok_or(BatchCode::WorkLimit)?;
         let work = BatchWork { forward_positions: forward,
-            projected_logits: forward.checked_mul(NANBEIGE_VOCAB_SIZE as u64).ok_or(BatchCode::WorkLimit)? };
+            projected_logits: selections.checked_mul(NANBEIGE_VOCAB_SIZE as u64).ok_or(BatchCode::WorkLimit)? };
         Ok(PreparedBatchExtraction { plan, task, source, identity, work, prompt_tokens })
     }
     // Only raw prompt/schema/source construction is shared. Each backend
@@ -334,7 +335,7 @@ impl<A: ExtractionBatchAdmission> BatchProcessor for NativeExtractionBatch<'_, '
         let actual = &result.output;
         let positions = prepared.prompt_tokens.checked_add(actual.token_ids.len() as u64).and_then(|n| n.checked_sub(1));
         if positions != Some(actual.forward_positions) || actual.forward_positions > prepared.work.forward_positions
-            || actual.forward_positions.checked_mul(NANBEIGE_VOCAB_SIZE as u64) != Some(actual.projected_logits)
+            || (actual.token_ids.len() as u64).checked_mul(NANBEIGE_VOCAB_SIZE as u64) != Some(actual.projected_logits)
             || actual.projected_logits > prepared.work.projected_logits || actual.mask_node_visit_charge > self.masks.max_visits_per_item {
             return Err(BatchItemFailure::fatal(BatchCode::InvalidExecution));
         }

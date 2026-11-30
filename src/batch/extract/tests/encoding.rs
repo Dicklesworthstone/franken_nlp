@@ -70,7 +70,7 @@ fn actual_compact_tokens_fit_a_context_that_rejects_the_same_byte_input() {
     };
     let b = planner.prepare_with_document_encoding(bounded(tokens), &policy, &mut Control::continuing()).unwrap();
     assert_eq!(b.planned_work().forward_positions, tokens as u64 + 63);
-    assert_eq!(b.planned_work().projected_logits, (tokens as u64 + 63) * NANBEIGE_VOCAB_SIZE as u64);
+    assert_eq!(b.planned_work().projected_logits, 64 * NANBEIGE_VOCAB_SIZE as u64);
     assert!(planner.prepare(bounded(tokens)).is_err());
     assert!(planner.prepare_with_document_encoding(bounded(tokens - 1), &policy, &mut Control::continuing()).is_err());
     assert_eq!(planner.encoder.document_encoding(), &UntrustedEncoding::ByteFallback);

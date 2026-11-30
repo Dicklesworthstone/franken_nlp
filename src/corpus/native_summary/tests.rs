@@ -151,7 +151,7 @@ impl BatchProcessor for Mock {
             semantic_support: SummarySemanticSupport::NotAssessed, score_space: ScoreSpace::NotComputed,
             bullets: vec![CitedBullet { text: "claim".to_owned(), citations: vec![SourceCitation {
                 quote: "a".to_owned(), occurrence: SourceOccurrence::Ambiguous, spans }] }],
-            generated_token_ids: vec![1, 0], forward_positions: forward, projected_logits: forward * NANBEIGE_VOCAB_SIZE as u64,
+            generated_token_ids: vec![1, 0], forward_positions: forward, projected_logits: 2 * NANBEIGE_VOCAB_SIZE as u64,
             mask_node_visit_charge: 2 };
         self.live.set(self.live.get() + 1);
         Ok(GuardedOutput::new(SourceTaskResult::Summarize(summary), Guard(self.live.clone())))

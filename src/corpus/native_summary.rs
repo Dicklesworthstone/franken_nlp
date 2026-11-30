@@ -137,8 +137,12 @@ impl PreparedSummaryCorpus<'_, '_> {
         let BatchSummaryPass { guards, .. } = pass;
         let summary = reduced.into_value().into_ranked(self.config.max_bullets, self.config.max_result_bytes)
             .map_err(NativeCorpusSummaryError::Summary)?;
-        if summary.forward_positions > self.work.forward_positions || summary.projected_logits > self.work.projected_logits
-            || summary.forward_positions.checked_mul(NANBEIGE_VOCAB_SIZE as u64) != Some(summary.projected_logits)
+        // All prompt positions execute. Every unused output slot removes one
+        // continuation forward and exactly one full vocabulary projection.
+        let projected = self.work.forward_positions.checked_sub(summary.forward_positions)
+            .and_then(|unused| unused.checked_mul(NANBEIGE_VOCAB_SIZE as u64))
+            .and_then(|rows| self.work.projected_logits.checked_sub(rows));
+        if projected != Some(summary.projected_logits)
             || summary.mask_node_visit_charge > self.reserved_mask_visits {
             return Err(NativeCorpusSummaryError::Accounting);
         }
@@ -248,7 +252,7 @@ fn chunk_work(tokens: usize, scaffold: usize, output: u32) -> Result<BatchWork, 
     let forward = (tokens as u64).checked_add(scaffold as u64).and_then(|n| n.checked_add(u64::from(output)))
         .and_then(|n| n.checked_sub(1)).ok_or(BatchCode::WorkLimit)?;
     Ok(BatchWork { forward_positions: forward,
-        projected_logits: forward.checked_mul(NANBEIGE_VOCAB_SIZE as u64).ok_or(BatchCode::WorkLimit)? })
+        projected_logits: u64::from(output).checked_mul(NANBEIGE_VOCAB_SIZE as u64).ok_or(BatchCode::WorkLimit)? })
 }
 fn reserve(remaining: &mut BatchWork, charge: BatchWork) -> Result<(), BatchFault> {
     let next = BatchWork {

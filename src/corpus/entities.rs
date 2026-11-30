@@ -295,7 +295,7 @@ fn observed_ner(ner: &NerResult, reserved: BatchWork, config: &EntityCorpusConfi
     let work = BatchWork { forward_positions: ner.forward_positions, projected_logits: ner.projected_logits };
     if prompt == 0 || ner.generated_token_ids.is_empty() || ner.generated_token_ids.len() > config.ner_budget.max_output_tokens as usize
         || positions != Some(work.forward_positions) || !fits(work, reserved)
-        || work.forward_positions.checked_mul(NANBEIGE_VOCAB_SIZE as u64) != Some(work.projected_logits)
+        || (ner.generated_token_ids.len() as u64).checked_mul(NANBEIGE_VOCAB_SIZE as u64) != Some(work.projected_logits)
         || ner.mask_node_visit_charge > config.masks.max_visits_per_item {
         return Err(EntityCorpusError::Accounting);
     }

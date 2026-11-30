@@ -78,7 +78,7 @@ fn native_profiles_are_separate_before_any_prompt_can_be_compiled() {
 }
 
 #[test]
-fn identical_raw_prompt_keeps_eager_identity_inputs_but_not_projection_accounting() {
+fn int8_and_eager_share_prompt_and_projection_counts_with_distinct_execution_identities() {
     let (controls, eos, identity) = assets();
     let int8 = Int8ExtractionBatchPlanner::pinned(controls.template_controls(), eos, identity.clone(), budget(),
         CompileLimits::default(), SourceRuntimeLimits::default(), None).unwrap();
@@ -94,7 +94,7 @@ fn identical_raw_prompt_keeps_eager_identity_inputs_but_not_projection_accountin
     assert_eq!(a.planned_work().forward_positions, b.planned_work().forward_positions);
     assert_eq!(a.planned_work(), constrained_int8::planned_work(a.plan.prompt_tokens(), 64).unwrap());
     assert_eq!(a.planned_work().projected_logits, 64 * NANBEIGE_VOCAB_SIZE as u64);
-    assert!(a.planned_work().projected_logits < b.planned_work().projected_logits);
+    assert_eq!(a.planned_work().projected_logits, b.planned_work().projected_logits);
     assert!(a.planned_work().projections.multiply_accumulates > a.planned_work().projected_logits * 3072);
 }
 

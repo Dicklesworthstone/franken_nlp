@@ -53,7 +53,7 @@ fn all_four_source_families_prepare_real_native_plans_and_work_ceilings() {
         let c = compiler(&p, kind, false); let plan = c.prepare(document(Some(args(kind)))).unwrap();
         assert_eq!(plan.execution_identity().task_spec, kind.spec().identity());
         assert_eq!(plan.work.forward_positions, plan.plan.prompt_tokens() as u64 + u64::from(budget().max_output_tokens) - 1);
-        assert_eq!(plan.work.projected_logits, plan.work.forward_positions * NANBEIGE_VOCAB_SIZE as u64);
+        assert_eq!(plan.work.projected_logits, u64::from(budget().max_output_tokens) * NANBEIGE_VOCAB_SIZE as u64);
         plan.verify_identity(plan.execution_identity()).unwrap();
         let mut wrong = plan.execution_identity().clone(); wrong.logical_model_digest = Sha256Digest::of_bytes(b"wrong");
         assert_eq!(plan.verify_identity(&wrong).unwrap_err().code, BatchCode::Admission);
@@ -81,8 +81,8 @@ fn qa_question_is_batch_text_and_passages_are_separately_bound() {
 }
 #[test]
 fn native_accounting_rejects_every_mismatched_counter_and_missing_eos_slot() {
-    let ceiling = BatchWork { forward_positions: 10, projected_logits: 10 * NANBEIGE_VOCAB_SIZE as u64 };
-    let good = ObservedWork { tokens: 2, positions: 4, logits: 4 * NANBEIGE_VOCAB_SIZE as u64, mask_visits: 20 };
+    let ceiling = BatchWork { forward_positions: 10, projected_logits: 8 * NANBEIGE_VOCAB_SIZE as u64 };
+    let good = ObservedWork { tokens: 2, positions: 4, logits: 2 * NANBEIGE_VOCAB_SIZE as u64, mask_visits: 20 };
     assert!(check_accounting(3, 8, ceiling, good, 20).is_ok());
     for axis in 0..5 {
         let mut bad = good;

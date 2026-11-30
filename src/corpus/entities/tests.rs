@@ -57,7 +57,7 @@ fn planners() -> (SourceTaskPlanner, ResolutionPlanner, ExecutionIdentity, Execu
 fn input(id: &str, text: &str, c: &EntityCorpusConfig) -> PreparedDocument {
     let positions = 10 + u64::from(c.ner_budget.max_output_tokens) - 1;
     PreparedDocument { document: doc(id, text), identity: Sha256Digest::of_bytes(b"private-fixture"),
-        work: BatchWork { forward_positions: positions, projected_logits: positions * 166_144 } }
+        work: BatchWork { forward_positions: positions, projected_logits: u64::from(c.ner_budget.max_output_tokens) * 166_144 } }
 }
 fn ner(text: &str, surface: Option<&str>) -> NerResult {
     let entities = surface.into_iter().map(|s| {
@@ -68,7 +68,7 @@ fn ner(text: &str, surface: Option<&str>) -> NerResult {
     NerResult { schema_version: 1, task_spec_version: NER_TASK_VERSION.to_owned(),
         numerics_profile: HF_BF16_EAGER_PROFILE.to_owned(), score_space: ScoreSpace::NotComputed,
         grounding: ExtractionGrounding::SourceMembership, entities, generated_token_ids: vec![1, 2, 0],
-        forward_positions: 12, projected_logits: 12 * 166_144, mask_node_visit_charge: 10 }
+        forward_positions: 12, projected_logits: 3 * 166_144, mask_node_visit_charge: 10 }
 }
 struct Guard(Rc<Cell<usize>>);
 impl Guard { fn new(n: &Rc<Cell<usize>>) -> Self { n.set(n.get() + 1); Self(Rc::clone(n)) } }

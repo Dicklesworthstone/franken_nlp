@@ -94,7 +94,7 @@ impl<'p> SourceBatchPlanner<'p> {
         let plan = self.planner.plan(&request, &context, self.limits).map_err(preparation_failure)?;
         let forward = (plan.prompt_tokens() as u64).checked_add(u64::from(budget.max_output_tokens))
             .and_then(|n| n.checked_sub(1)).ok_or_else(|| BatchItemFailure::reject(BatchCode::WorkLimit))?;
-        let projected = forward.checked_mul(NANBEIGE_VOCAB_SIZE as u64)
+        let projected = u64::from(budget.max_output_tokens).checked_mul(NANBEIGE_VOCAB_SIZE as u64)
             .ok_or_else(|| BatchItemFailure::reject(BatchCode::WorkLimit))?;
         Ok(PreparedBatchSource { plan, budget, work: BatchWork { forward_positions: forward, projected_logits: projected } })
     }
@@ -174,7 +174,7 @@ fn check_accounting(prompt: u64, max_tokens: u32, ceiling: BatchWork, actual: Ob
     -> Result<(), BatchItemFailure> {
     let positions = prompt.checked_add(actual.tokens as u64).and_then(|n| n.checked_sub(1));
     if actual.tokens == 0 || actual.tokens > max_tokens as usize || positions != Some(actual.positions)
-        || actual.positions > ceiling.forward_positions || actual.positions.checked_mul(NANBEIGE_VOCAB_SIZE as u64) != Some(actual.logits)
+        || actual.positions > ceiling.forward_positions || (actual.tokens as u64).checked_mul(NANBEIGE_VOCAB_SIZE as u64) != Some(actual.logits)
         || actual.logits > ceiling.projected_logits || actual.mask_visits > mask_cap
     { return Err(BatchItemFailure::fatal(BatchCode::InvalidExecution)); }
     Ok(())
