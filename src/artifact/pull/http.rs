@@ -976,10 +976,10 @@ fn open_partial(part: usize, path: &Path, resume: bool) -> Result<File, NetworkP
         if metadata.file_type().is_symlink() || !metadata.is_file() {
             return Err(NetworkPullError::Staging { part, operation: "type-check", detail: "partial must be a non-symlink regular file".to_owned() });
         }
-        OpenOptions::new().read(true).write(true).open(path)
+        super::open_staging_writer(path, OpenOptions::new().read(true).write(true))
             .map_err(|error| staging_error(part, "open-resume", error))?
     } else {
-        OpenOptions::new().read(true).write(true).create_new(true).open(path)
+        super::open_staging_writer(path, OpenOptions::new().read(true).write(true).create_new(true))
             .map_err(|error| staging_error(part, "create-new", error))?
     };
     check_mutable_part(part, &file)?;
@@ -1151,6 +1151,29 @@ mod tests {
     }
 
     #[test]
+    fn network_and_local_writers_exclude_each_other_until_the_stage_is_released() {
+        let path = attempt_path();
+        let other = attempt_path();
+        let mut network = open_partial(0, &path, false).unwrap();
+        network.write_all(b"retained").unwrap();
+        assert!(open_partial(0, &path, true).is_err());
+        assert!(super::super::open_staging(&path, true).is_err());
+        let independent = super::super::open_staging(&other, false).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"retained");
+
+        drop(network);
+        let mut local = super::super::open_staging(&path, true).unwrap();
+        assert!(open_partial(0, &path, true).is_err());
+        local.write_all(b" suffix").unwrap();
+        drop(local);
+        let mut resumed = open_partial(0, &path, true).unwrap();
+        let mut actual = Vec::new();
+        resumed.read_to_end(&mut actual).unwrap();
+        assert_eq!(actual, b"retained suffix");
+        drop(independent);
+    }
+
+    #[test]
     fn published_part_staging_is_not_mutable_but_verified_final_stays_reusable() {
         let path = attempt_path();
         let final_path = path.with_extension("part");
@@ -1159,6 +1182,7 @@ mod tests {
         let part = ReleasePart { id: 0, name: "fixture.part00".to_owned(), bytes: 6,
             sha256: hex_lower(&Sha256::digest(b"abcdef")), mirrors: Vec::new() };
         publish_part(0, &path, &final_path).unwrap();
+        drop(file);
         assert!(matches!(open_partial(0, &path, true), Err(NetworkPullError::Staging {
             operation: "mutable-stage-ownership", ..
         })));

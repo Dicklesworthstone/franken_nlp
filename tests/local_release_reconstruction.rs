@@ -118,6 +118,32 @@ fn checked_source_handoff_keeps_its_authenticated_descriptor_after_path_replacem
 }
 
 #[test]
+fn competing_resume_cannot_publish_or_mutate_an_active_reconstruction() {
+    let fixture = Fixture::new("competing-resume");
+    let owner = fixture.request("owner");
+    let mut contender = owner.clone();
+    contender.output = fixture.root.join("competing-final.fnlpq");
+    let mut attempted = false;
+    reconstruct_local_release_with_options(&owner, &LocalReconstructOptions::default(), |progress| {
+        if progress.phase == LocalReconstructPhase::Copy && !attempted {
+            attempted = true;
+            let before = fs::read(&owner.staging_output).unwrap();
+            let result = reconstruct_local_release_with_options(
+                &contender, &resume_options(None), |_| None,
+            );
+            assert!(matches!(result, Err(PullError::Publish {
+                operation: "open existing resume staging", ..
+            })));
+            assert!(!contender.output.exists());
+            assert_eq!(fs::read(&owner.staging_output).unwrap(), before);
+        }
+        None
+    }).expect("the original writer retains ownership through publication");
+    assert!(attempted);
+    assert_eq!(fs::read(owner.output).unwrap(), fixture.artifact);
+}
+
+#[test]
 fn fresh_package_reconstruction_publishes_exact_checked_bytes() {
     let fixture = Fixture::new("fresh");
     let request = fixture.request("fresh");

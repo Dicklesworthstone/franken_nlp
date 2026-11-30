@@ -16,8 +16,10 @@
 //! for the invocation. This is not the hostile/shared-root transaction profile
 //! or a model activation capability; same-user concurrent mutation is outside
 //! this local candidate operation's authority.
-//! Mutable staging must have exactly one filesystem link. A retained stage
-//! that already aliases a published file may be read as a final cache entry,
+//! Cooperative acquisitions hold exclusive writer access to their staging file
+//! from open through verification, rollback, and publication. Independent stages
+//! can progress concurrently. Mutable staging must have exactly one filesystem
+//! link. A retained stage that aliases a published file may be read as a cache entry,
 //! but is never reopened for append or recovery.
 
 #[cfg(feature = "asupersync-runtime")]
@@ -606,6 +608,35 @@ fn finish_local_operation<T>(
     result
 }
 
+/// Take exclusive writer ownership without waiting on another acquisition's
+/// network or disk work. Keep the returned handle until publication or abort.
+/// Read-only observers (including verification of a newly linked final) are
+/// permitted. Close/process exit releases ownership without lockfile cleanup.
+fn open_staging_writer(
+    path: &Path,
+    options: &mut OpenOptions,
+) -> std::io::Result<File> {
+    #[cfg(windows)]
+    {
+        // A byte-range lock on Windows would also exclude ordinary readers,
+        // even through the published hard link. Deny sharing write access at
+        // open instead. Keep read and delete sharing for readers and links.
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_SHARE_DELETE: u32 = 0x4;
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+    }
+    let file = options.open(path)?;
+    #[cfg(not(windows))]
+    file.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => std::io::Error::new(
+            std::io::ErrorKind::WouldBlock, "another acquisition holds the staging file",
+        ),
+        std::fs::TryLockError::Error(error) => error,
+    })?;
+    Ok(file)
+}
+
 fn open_staging(path: &Path, resume: bool) -> Result<File, PullError> {
     let retained = if resume {
         let metadata = fs::symlink_metadata(path).map_err(|error| PullError::Publish {
@@ -621,11 +652,9 @@ fn open_staging(path: &Path, resume: bool) -> Result<File, PullError> {
     } else {
         None
     };
-    let file = OpenOptions::new()
-        .read(true)
-        .append(true)
-        .create_new(!resume)
-        .open(path)
+    let file = open_staging_writer(
+        path, OpenOptions::new().read(true).append(true).create_new(!resume),
+    )
         .map_err(|error| PullError::Publish {
             operation: if resume { "open existing resume staging" } else { "create-new staging output" },
             detail: error.to_string(),
