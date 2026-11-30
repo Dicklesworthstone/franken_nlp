@@ -551,6 +551,37 @@ impl HfBf16EagerEngine {
     /// Decodes one token through `22 layers -> norm -> 22 layers -> norm`.
     pub fn decode(&mut self, token_id: u32) -> Result<HfBf16EagerForward, HfBf16EagerError> {
         let position = self.sequence_len()?;
+        let mut taps = EagerTaps {
+            layer_outputs: Vec::with_capacity(KV_SLOT_COUNT),
+            post_loop_norms: [Vec::new(), Vec::new()],
+        };
+        let hidden = self.forward_at(token_id, position, Some(&mut taps))?;
+        let logits = export_logits_f32(&hidden, &self.weights.lm_head)?;
+        let greedy_token = greedy_argmax(&logits).ok_or(HfBf16EagerError::EmptyLogits)?;
+        Ok(HfBf16EagerForward {
+            position,
+            layer_outputs: taps.layer_outputs,
+            post_loop_norms: taps.post_loop_norms,
+            logits,
+            greedy_token,
+        })
+    }
+
+    /// Advance all 44 cache slots and both loop norms. Only token-selection
+    /// positions need logits. Diagnostic taps are collected only by decode.
+    pub(crate) fn advance_for_selection(&mut self, token_id: u32, project: bool)
+        -> Result<Option<Vec<f32>>, HfBf16EagerError> {
+        let position = self.sequence_len()?;
+        let hidden = self.forward_at(token_id, position, None)?;
+        if project {
+            Ok(Some(export_logits_f32(&hidden, &self.weights.lm_head)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn forward_at(&mut self, token_id: u32, position: usize, taps: Option<&mut EagerTaps>)
+        -> Result<Vec<Bf16>, HfBf16EagerError> {
         let token = usize::try_from(token_id).map_err(|_| HfBf16EagerError::TokenOutOfRange {
             token_id,
             vocab_size: NANBEIGE_VOCAB_SIZE,
@@ -564,14 +595,11 @@ impl HfBf16EagerEngine {
 
         let mut hidden = embedding_row_stays_bf16(self.weights.embeddings.row(token)?);
         let runner = LoopRunner::from_layer_weights(&self.weights.layers);
-        let mut layer_outputs = Vec::with_capacity(KV_SLOT_COUNT);
-        let mut post_loop_norms = [Vec::new(), Vec::new()];
         let mut executor = HfBf16EagerExecutor {
             final_norm: &self.weights.final_norm,
             rope: &self.rope,
             completed_layers: 0,
-            layer_outputs: &mut layer_outputs,
-            post_loop_norms: &mut post_loop_norms,
+            taps,
         };
         runner.run_token(
             &mut executor,
@@ -579,15 +607,7 @@ impl HfBf16EagerEngine {
             PositionContext::at(position),
             &mut self.kv_cache,
         )?;
-        let logits = export_logits_f32(&hidden, &self.weights.lm_head)?;
-        let greedy_token = greedy_argmax(&logits).ok_or(HfBf16EagerError::EmptyLogits)?;
-        Ok(HfBf16EagerForward {
-            position,
-            layer_outputs,
-            post_loop_norms,
-            logits,
-            greedy_token,
-        })
+        Ok(hidden)
     }
 
     /// Prefills a nonempty prefix in strict token order, retaining all 44 K/V
@@ -621,12 +641,16 @@ impl HfBf16EagerEngine {
     }
 }
 
+struct EagerTaps {
+    layer_outputs: Vec<HfBf16EagerLayerOutput>,
+    post_loop_norms: [Vec<Bf16>; LOOP_COUNT],
+}
+
 struct HfBf16EagerExecutor<'a> {
     final_norm: &'a [Bf16],
     rope: &'a RopeTablesF32,
     completed_layers: usize,
-    layer_outputs: &'a mut Vec<HfBf16EagerLayerOutput>,
-    post_loop_norms: &'a mut [Vec<Bf16>; LOOP_COUNT],
+    taps: Option<&'a mut EagerTaps>,
 }
 
 impl LayerExecutor<HfBf16EagerLayerWeights> for HfBf16EagerExecutor<'_> {
@@ -650,12 +674,14 @@ impl LayerExecutor<HfBf16EagerLayerWeights> for HfBf16EagerExecutor<'_> {
             self.rope,
             kv_cache,
         )?;
-        self.layer_outputs.push(HfBf16EagerLayerOutput {
-            loop_index: binding.loop_index(),
-            layer_index: binding.layer_index(),
-            kv_slot: binding.kv_slot(),
-            hidden: hidden.clone(),
-        });
+        if let Some(taps) = &mut self.taps {
+            taps.layer_outputs.push(HfBf16EagerLayerOutput {
+                loop_index: binding.loop_index(),
+                layer_index: binding.layer_index(),
+                kv_slot: binding.kv_slot(),
+                hidden: hidden.clone(),
+            });
+        }
         self.completed_layers += 1;
         Ok(())
     }
@@ -674,7 +700,9 @@ impl LayerExecutor<HfBf16EagerLayerWeights> for HfBf16EagerExecutor<'_> {
         *hidden = rms_norm_f32_reduce_cast_back(hidden, self.final_norm, RMS_NORM_EPSILON)
             .map_err(HfBf16LayerError::from)
             .map_err(HfBf16EagerError::from)?;
-        self.post_loop_norms[loop_index] = hidden.clone();
+        if let Some(taps) = &mut self.taps {
+            taps.post_loop_norms[loop_index] = hidden.clone();
+        }
         Ok(())
     }
 }
@@ -733,3 +761,70 @@ fn validate_matrix(
 }
 
 const _: () = assert!(NANBEIGE_KV_PROJECTION_SIZE == KV_ELEMENTS_PER_POSITION);
+
+#[cfg(test)]
+mod generation_forward_tests {
+    use super::*;
+
+    // Keep the real 44-slot schedule, GQA geometry, attention and cast points.
+    // Only the residual, MLP and vocabulary dimensions shrink for this fixture.
+    fn matrix(rows: usize, columns: usize, offset: usize) -> Bf16Matrix {
+        let values = (0..rows * columns).map(|index| {
+            let centered = ((index + offset) % 13) as f32 - 6.0;
+            Bf16::from_f32(centered / 128.0)
+        }).collect();
+        Bf16Matrix::new(rows, columns, values).unwrap()
+    }
+
+    fn small_engine() -> HfBf16EagerEngine {
+        let hidden = 3;
+        let query = NANBEIGE_Q_PROJECTION_SIZE;
+        let kv = NANBEIGE_KV_PROJECTION_SIZE;
+        let norm = vec![Bf16::from_f32(1.0); hidden];
+        let weights = HfBf16EagerWeights {
+            embeddings: matrix(7, hidden, 1),
+            layers: std::array::from_fn(|layer| HfBf16EagerLayerWeights {
+                input_norm: norm.clone(),
+                q_proj: matrix(query, hidden, layer),
+                k_proj: matrix(kv, hidden, layer + 1),
+                v_proj: matrix(kv, hidden, layer + 2),
+                o_proj: matrix(hidden, query, layer + 3),
+                post_attention_norm: norm.clone(),
+                gate_proj: matrix(5, hidden, layer + 4),
+                up_proj: matrix(5, hidden, layer + 5),
+                down_proj: matrix(hidden, 5, layer + 6),
+            }),
+            final_norm: norm,
+            lm_head: matrix(7, hidden, 7),
+        };
+        // The public constructor correctly requires full production geometry.
+        HfBf16EagerEngine {
+            weights,
+            kv_cache: KvCache::try_with_capacity(3).unwrap(),
+            rope: RopeTablesF32::nanbeige(3).unwrap(),
+        }
+    }
+
+    #[test]
+    fn untapped_prefill_matches_diagnostic_hidden_logits_and_all_cache_slots() {
+        let mut diagnostic = small_engine();
+        let mut untapped = diagnostic.clone();
+        // A one-token prompt requests its first head. Then skip an intermediate
+        // head and verify that the next selected position still agrees exactly.
+        for (position, (token, project)) in [(2, true), (4, false), (3, true)].into_iter().enumerate() {
+            let expected = diagnostic.decode(token).unwrap();
+            let actual = untapped.advance_for_selection(token, project).unwrap();
+            assert_eq!(actual.as_ref(), project.then_some(&expected.logits));
+            assert_eq!(untapped.sequence_len(), Ok(position + 1));
+            for slot in 0..KV_SLOT_COUNT {
+                assert_eq!(untapped.kv_cache.key_at(slot, position), diagnostic.kv_cache.key_at(slot, position));
+                assert_eq!(untapped.kv_cache.value_at(slot, position), diagnostic.kv_cache.value_at(slot, position));
+            }
+            // Replay just this position without taps and inspect its final
+            // loop norm, including the position whose head was skipped.
+            untapped.kv_cache.rewind_completed(position).unwrap();
+            let hidden = untapped.forward_at(token, position, None).unwrap();
+            assert_eq!(hidden, expected.post_loop_norms[LOOP_COUNT - 1]);
+        }
+    }
+}

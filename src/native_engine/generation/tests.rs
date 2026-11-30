@@ -1,6 +1,19 @@
 //! Synthetic projection/transport tests, not native-model qualification.
 use super::*;
 
+// Scalar oracle for the cursor tests. Its fake model supplies a row at every
+// position while the driver consumes it only at selection positions.
+impl GenerationPlan {
+    pub(super) fn run<D: DecodeByteDecoder, S: DecodeEventSink, C: DecodeStepControl,
+        F: FnMut(u32) -> Result<Vec<f32>, GenerationError>>(
+        &self, decoder: &D, request_seq: u64, sink: &mut S, control: &mut C, mut forward: F,
+    ) -> Result<GeneratedSequence, GenerationError> {
+        self.run_with_projection(decoder, request_seq, sink, control, |token, project| {
+            Ok(project.then_some(forward(token)?))
+        })
+    }
+}
+
 pub(super) const CANCELLATION_KINDS: [DecodeCancellationKind; 11] = [
     DecodeCancellationKind::User, DecodeCancellationKind::Timeout,
     DecodeCancellationKind::Deadline, DecodeCancellationKind::PollQuota,
@@ -456,5 +469,27 @@ fn native_piece_delivery_matches_prefix_replay_at_every_commit() {
                 assert_eq!(event.decoded_bytes, deltas[index]);
             }
         }
+    }
+}
+
+#[test]
+fn eager_generation_charges_and_requests_only_selection_heads() {
+    for prompt in [vec![5], vec![5, 6, 7, 8]] {
+        let options = GenerationOptions::greedy(3, 100, 0);
+        let plan = GenerationPlan::compile(prompt.clone(), options, identity(), "head-rows", 0,
+            GenerationLimits::default()).unwrap();
+        let mut calls = Vec::new();
+        let output = plan.run_with_projection(&Decoder, 1, &mut Discard, &mut Continue, |token, project| {
+            calls.push((token, project));
+            Ok(project.then(|| row(1)))
+        }).unwrap();
+        let mut expected: Vec<_> = prompt.iter().enumerate()
+            .map(|(index, &token)| (token, index + 1 == prompt.len())).collect();
+        expected.extend([(1, true), (1, true)]);
+        assert_eq!(calls, expected);
+        assert_eq!(output.token_ids, [1, 1, 1]);
+        assert_eq!(output.native_work.forward_positions, prompt.len() as u64 + 2);
+        assert_eq!(output.native_work.projected_logits, 3 * NANBEIGE_VOCAB_SIZE as u64);
+        assert_eq!(plan.planned_work().projected_logits, output.native_work.projected_logits);
     }
 }

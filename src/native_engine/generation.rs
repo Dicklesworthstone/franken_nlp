@@ -228,7 +228,7 @@ impl GenerationPlan {
         options.banned_token_ids.sort_unstable(); options.banned_token_ids.dedup();
         let positions = prompt.len().checked_add(options.max_new_tokens - 1)
             .and_then(|n| u64::try_from(n).ok()).ok_or(GenerationError::Limit("positions"))?;
-        let head_positions = if backend == GenerationBackend::Eager { positions } else { options.max_new_tokens as u64 };
+        let head_positions = options.max_new_tokens as u64;
         let bound = GenerationWork { forward_positions: positions,
             projected_logits: head_positions.checked_mul(NANBEIGE_VOCAB_SIZE as u64).ok_or(GenerationError::Limit("logits"))?,
             sampled_steps: if matches!(&options.sampling, GenerationSampling::Seeded { .. }) { options.max_new_tokens as u64 } else { 0 } };
@@ -290,24 +290,29 @@ impl GenerationPlan {
         request_seq: u64, budget: GenerationBudget, sink: &mut S, control: &mut C) -> Result<GeneratedSequence, GenerationError> {
         self.preflight_eager(admitted, engine, budget)?;
         let guard = ClearCache(engine);
-        self.run(decoder, request_seq, sink, control, |token| {
-            guard.0.decode(token).map(|row| row.logits).map_err(GenerationError::Engine)
+        self.run_with_projection(decoder, request_seq, sink, control, |token, project| {
+            guard.0.advance_for_selection(token, project).map_err(GenerationError::Engine)
         })
     }
-    /// The scalar and grouped drivers share this exact cursor/sampler/stop
-    /// state machine. Scalar eager still projects every prompt position; the
-    /// grouped driver skips only intermediate prompt lm-heads and records that.
-    fn run<D: DecodeByteDecoder, S: DecodeEventSink, C: DecodeStepControl,
-        F: FnMut(u32) -> Result<Vec<f32>, GenerationError>>(&self, decoder: &D, request_seq: u64,
-        sink: &mut S, control: &mut C, mut forward: F) -> Result<GeneratedSequence, GenerationError> {
+
+    /// Every position advances KV. Request a full head only at selection.
+    fn run_with_projection<D: DecodeByteDecoder, S: DecodeEventSink, C: DecodeStepControl,
+        F: FnMut(u32, bool) -> Result<Option<Vec<f32>>, GenerationError>>(
+        &self, decoder: &D, request_seq: u64, sink: &mut S, control: &mut C, mut forward: F,
+    ) -> Result<GeneratedSequence, GenerationError> {
         let mut row = cursor::Cursor::new(self, request_seq, GENERATION_VERSION)?;
         while !row.done {
             row.before_forward(control)?;
             let (token, needs_selection) = row.next_token()?;
-            let logits = forward(token)?;
-            check_logits(&logits)?;
-            row.record_forward(true)?;
-            if needs_selection { row.emit_next(&logits, decoder, sink, control)?; }
+            let logits = forward(token, needs_selection)?;
+            if logits.is_some() != needs_selection {
+                return Err(GenerationError::Contract("unexpected projection at cursor position"));
+            }
+            row.record_forward(needs_selection)?;
+            if let Some(logits) = logits {
+                check_logits(&logits)?;
+                row.emit_next(&logits, decoder, sink, control)?;
+            }
         }
         row.finish()
     }
