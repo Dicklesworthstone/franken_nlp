@@ -207,6 +207,9 @@ pub(in crate::candidate_cli) fn task_name(kind: source::Kind) -> &'static str {
         _ => "unsupported-semantic-source" }
 }
 pub(in crate::candidate_cli) fn population_failure(error: CandidateError) -> Failure {
+    if let CandidateError::Classified { cancellation, .. } = error {
+        return Failure { exit: error.code(), code: "semantic_source_batch_typed_failure", cancellation };
+    }
     let (exit, code, cancellation) = match error {
         CandidateError::Arguments => (ErrorCode::Usage, "semantic_source_batch_options", None),
         CandidateError::Input => (ErrorCode::InputDecodeOrParse, "semantic_source_batch_input", None),

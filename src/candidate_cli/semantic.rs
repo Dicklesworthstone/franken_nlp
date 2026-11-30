@@ -60,6 +60,9 @@ pub(in crate::candidate_cli) fn fixed_request(command: &SemanticCommand, schema:
 }
 
 pub(in crate::candidate_cli) fn population_failure(error: CandidateError) -> stream::Failure {
+    if let CandidateError::Classified { cancellation, .. } = error {
+        return stream::Failure { exit: error.code(), code: "semantic_population_typed_failure", cancellation };
+    }
     let (exit, code) = match error {
         CandidateError::Arguments => (ErrorCode::Usage, "semantic_population_options"),
         CandidateError::Input => (ErrorCode::InputDecodeOrParse, "semantic_population_input"),

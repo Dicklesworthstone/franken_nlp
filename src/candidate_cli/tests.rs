@@ -1,5 +1,96 @@
 //! Model-free command/IO regressions; none simulates a successful native run.
 use super::*;
+
+#[test]
+fn candidate_failures_use_frozen_process_categories_without_private_payloads() {
+    for (error, expected) in [
+        (CandidateError::Arguments, ErrorCode::Usage),
+        (CandidateError::Input, ErrorCode::InputDecodeOrParse),
+        (CandidateError::Memory, ErrorCode::AdmissionOrResourceLimit),
+        (CandidateError::Model, ErrorCode::ArtifactIntegrityOrFormatOrVersion),
+        (CandidateError::Identity, ErrorCode::ArtifactIntegrityOrFormatOrVersion),
+        (CandidateError::Timeout, ErrorCode::BudgetOrTimeout),
+        (CandidateError::Execution, ErrorCode::Generic),
+        (CandidateError::Output, ErrorCode::Generic),
+        (CandidateError::classified(ErrorCode::ModelNotFound), ErrorCode::ModelNotFound),
+        (CandidateError::classified(ErrorCode::SchemaOrRecipeCompile), ErrorCode::SchemaOrRecipeCompile),
+        (CandidateError::classified(ErrorCode::StructuredTaskNoResult), ErrorCode::StructuredTaskNoResult),
+    ] {
+        assert_eq!(error.code(), expected);
+        assert_eq!(error.exit_code(), expected.as_process_exit());
+        let mut diagnostic = Vec::new(); error.write_diagnostic(&mut diagnostic).unwrap();
+        let diagnostic = String::from_utf8(diagnostic).unwrap();
+        assert!(diagnostic.starts_with("fnlp candidate: "));
+        assert!(diagnostic.contains(&format!("exit_code={}", expected.as_u8())));
+        assert_eq!(diagnostic.lines().count(), 1);
+    }
+}
+
+#[test]
+fn an_invalid_success_category_cannot_turn_a_failure_into_exit_zero() {
+    for error in [CandidateError::classified(ErrorCode::Ok),
+        CandidateError::Classified { code: ErrorCode::Ok, cancellation: None },
+        CandidateError::Classified { code: ErrorCode::Ok, cancellation: Some(DecodeCancellationKind::User) }] {
+        assert_eq!(error.code(), ErrorCode::Generic);
+        assert_ne!(error.exit_code(), ExitCode::SUCCESS);
+        for failure in [stream::Failure::from(error), semantic::population_failure(error),
+            source_semantic::corpus::population_failure(error)] {
+            assert_eq!(failure.exit, ErrorCode::Generic);
+            assert_eq!(failure.cancellation, error.cancellation());
+        }
+        assert_eq!(jobs::Failure::from(error).exit, ErrorCode::Generic);
+        #[cfg(feature = "asupersync-runtime")]
+        for failure in [runtime::summary_corpus::setup_failure(error), runtime::question_corpus::setup_failure(error)] {
+            assert_eq!(failure.exit, ErrorCode::Generic);
+            assert_eq!(failure.cancellation, error.cancellation());
+        }
+    }
+}
+
+#[test]
+fn every_typed_terminal_cause_survives_diagnostics_stream_adaptation_and_publication() {
+    use DecodeCancellationKind::*;
+    for cause in [User, Timeout, Deadline, PollQuota, CostBudget, FailFast,
+        RaceLost, ParentCancelled, ResourceUnavailable, Shutdown, LinkedExit] {
+        let error = CandidateError::cancelled(cause);
+        let expected = match cause {
+            Timeout | Deadline | PollQuota | CostBudget => ErrorCode::BudgetOrTimeout,
+            User | ParentCancelled | Shutdown => ErrorCode::Cancelled,
+            ResourceUnavailable => ErrorCode::AdmissionOrResourceLimit,
+            FailFast | LinkedExit | RaceLost => ErrorCode::Generic,
+        };
+        assert_eq!(error.code(), expected);
+        assert_eq!(error.cancellation(), Some(cause));
+        let mut diagnostic = Vec::new(); error.write_diagnostic(&mut diagnostic).unwrap();
+        let diagnostic = String::from_utf8(diagnostic).unwrap();
+        assert!(diagnostic.contains(&format!("cancellation={}", CandidateError::boundary_kind(cause).as_str())));
+        assert_eq!(diagnostic.contains("crashpack_required=true"), cause == RaceLost);
+        let streamed = stream::Failure::from(error);
+        assert_eq!(streamed.exit, expected);
+        assert_eq!(streamed.cancellation, Some(cause));
+        for failure in [semantic::population_failure(error), source_semantic::corpus::population_failure(error)] {
+            assert_eq!(failure.exit, expected);
+            assert_eq!(failure.cancellation, Some(cause));
+        }
+        let retained = jobs::Failure::from(error);
+        assert_eq!(retained.exit, expected);
+        assert_eq!(retained.code, CandidateError::boundary_kind(cause).as_str());
+        let mut output = Vec::new();
+        assert_eq!(publish_checked(&"private-result", 128, &mut output, &|| Err(error)), Err(error));
+        assert!(output.is_empty());
+    }
+    assert_eq!(stream::Failure::from(CandidateError::Timeout).cancellation, Some(Deadline));
+}
+
+#[test]
+fn classified_cancellation_diagnostic_delivery_failures_are_still_errors() {
+    struct Refuses;
+    impl Write for Refuses {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> { Err(io::Error::other("private-destination")) }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    assert!(CandidateError::cancelled(DecodeCancellationKind::User).write_diagnostic(&mut Refuses).is_err());
+}
 use std::io::Cursor;
 
 pub(super) fn args(extra: &[&str]) -> CandidateArgs {

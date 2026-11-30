@@ -146,15 +146,17 @@ impl std::fmt::Display for Failure {
 impl From<CandidateError> for Failure {
     fn from(error: CandidateError) -> Self {
         let (exit, code) = match error {
+            CandidateError::Classified { cancellation, .. } => return Self {
+                exit: error.code(), code: "stream_candidate_refused", cancellation },
             CandidateError::Arguments => (ErrorCode::Usage, "stream_options"),
             CandidateError::Input => (ErrorCode::InputDecodeOrParse, "stream_input"),
             CandidateError::Planning => (ErrorCode::Usage, "stream_plan_refused"),
             CandidateError::Memory | CandidateError::Runtime => (ErrorCode::AdmissionOrResourceLimit, "stream_admission"),
-            CandidateError::Identity => (ErrorCode::ArtifactIntegrityOrFormatOrVersion, "stream_model_identity"),
+            CandidateError::Model | CandidateError::Identity => (ErrorCode::ArtifactIntegrityOrFormatOrVersion, "stream_model_identity"),
             CandidateError::Timeout => (ErrorCode::BudgetOrTimeout, "stream_invocation_deadline"),
             _ => (ErrorCode::Generic, "stream_setup_or_delivery"),
         };
-        Self { exit, code, cancellation: None }
+        Self { exit, code, cancellation: error.cancellation() }
     }
 }
 #[derive(Serialize)]

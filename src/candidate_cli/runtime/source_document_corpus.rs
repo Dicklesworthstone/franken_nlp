@@ -26,6 +26,9 @@ fn cancelled(cause: DecodeCancellationKind) -> Failure {
     Failure { exit, code, cancellation: Some(cause) }
 }
 fn setup_failure(error: CandidateError) -> Failure {
+    if let CandidateError::Classified { cancellation, .. } = error {
+        return Failure { exit: error.code(), code: "int8_source_corpus_typed_failure", cancellation };
+    }
     if error == CandidateError::Timeout { return cancelled(DecodeCancellationKind::Deadline); }
     let (exit, code) = match error {
         CandidateError::Arguments => (ErrorCode::Usage, "int8_source_corpus_options"),

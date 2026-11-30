@@ -384,6 +384,10 @@ impl Failure {
 }
 impl From<CandidateError> for Failure {
     fn from(error: CandidateError) -> Self {
+        if let CandidateError::Classified { cancellation, .. } = error {
+            return Self { exit: error.code(), code: cancellation.map_or("job_candidate_refused",
+                |cause| CandidateError::boundary_kind(cause).as_str()) };
+        }
         let (exit, code) = match error {
             CandidateError::Arguments => (ErrorCode::Usage, "invalid_job_options"),
             CandidateError::Input => (ErrorCode::InputDecodeOrParse, "job_configuration_input"),

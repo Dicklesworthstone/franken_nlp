@@ -114,6 +114,9 @@ fn session_failure(error: SessionStageError) -> Failure {
 }
 
 fn setup_failure(error: CandidateError) -> Failure {
+    if let CandidateError::Classified { cancellation, .. } = error {
+        return Failure { exit: error.code(), code: "int8_sampled_sentiment_typed_failure", cancellation };
+    }
     if error == CandidateError::Timeout { return cancelled(DecodeCancellationKind::Deadline); }
     let (exit, code) = match error {
         CandidateError::Arguments => (ErrorCode::Usage, "int8_sampled_sentiment_options"),

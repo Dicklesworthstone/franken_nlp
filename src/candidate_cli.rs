@@ -12,11 +12,14 @@ use clap::{Args, FromArgMatches};
 use serde::Serialize;
 use crate::{canonjson, error::ErrorCode,
     native_engine::{generation::{GenerationLimits, GenerationOptions, GenerationSampling},
+        decode::DecodeCancellationKind,
         strict_int8::Int8MemoryRequirement},
     tasks::chat::{ChatMessage, ChatRole}};
 
 #[cfg(feature = "asupersync-runtime")]
 mod runtime;
+#[cfg(feature = "asupersync-runtime")]
+mod failure;
 #[cfg(test)]
 mod tests;
 mod generation_policy;
@@ -373,7 +376,7 @@ impl CandidateCommand {
             Err(error) => {
                 // No nested parser, IO, artifact, runtime or model diagnostic
                 // may echo paths, argv values, prompts or generated content.
-                let _ = writeln!(diagnostics, "fnlp candidate: {}", error.message());
+                let _ = error.write_diagnostic(diagnostics);
                 error.exit_code()
             }
         }
@@ -596,6 +599,9 @@ enum CandidateError {
     #[cfg(not(feature = "asupersync-runtime"))]
     Unavailable,
     Input, Memory, Runtime, Model, Identity, Planning, Timeout, Execution, Output, Batch,
+    /// Retains the original terminal cause after native workers and their
+    /// runtime wrappers have drained. No private error payload is retained.
+    Classified { code: ErrorCode, cancellation: Option<DecodeCancellationKind> },
 }
 impl CandidateError {
     fn message(self) -> &'static str {
@@ -610,15 +616,71 @@ impl CandidateError {
             Self::Identity => "candidate model identity changed or is incompatible",
             Self::Planning => "prompt, schema or task contract refused",
             Self::Timeout => "cooperative request deadline expired; successful completion not confirmed",
-            Self::Execution => "native execution failed or was cancelled; successful completion not confirmed",
+            Self::Execution => "native execution failed; successful completion not confirmed",
             Self::Output => "completed result could not be delivered",
             Self::Batch => "corpus stopped or contains failed records; earlier completed frames may exist",
+            Self::Classified { code, .. } => match code {
+                ErrorCode::Usage => "invalid or inconsistent task options",
+                ErrorCode::ModelNotFound => "explicit local candidate model was not found",
+                ErrorCode::InputDecodeOrParse => "input decoding or parsing failed",
+                ErrorCode::BudgetOrTimeout => "execution allowance exhausted; successful completion not confirmed",
+                ErrorCode::Cancelled => "execution cancelled; successful completion not confirmed",
+                ErrorCode::ArtifactIntegrityOrFormatOrVersion => "candidate model or execution identity refused",
+                ErrorCode::SchemaOrRecipeCompile => "schema or task recipe compilation refused",
+                ErrorCode::AdmissionOrResourceLimit => "execution admission or resource limit refused",
+                ErrorCode::StructuredTaskNoResult => "structured task could not produce a valid result",
+                ErrorCode::Generic | ErrorCode::Ok => "native task or runtime invariant failed",
+            },
         }
     }
-    fn exit_code(self) -> ExitCode {
+    fn code(self) -> ErrorCode {
         match self {
-            Self::Arguments | Self::Input | Self::Planning => ErrorCode::Usage.as_process_exit(),
-            _ => ErrorCode::Generic.as_process_exit(),
+            Self::Arguments | Self::Planning => ErrorCode::Usage,
+            Self::Input => ErrorCode::InputDecodeOrParse,
+            Self::Memory => ErrorCode::AdmissionOrResourceLimit,
+            Self::Model | Self::Identity => ErrorCode::ArtifactIntegrityOrFormatOrVersion,
+            Self::Timeout => ErrorCode::BudgetOrTimeout,
+            Self::Classified { code: ErrorCode::Ok, .. } => ErrorCode::Generic,
+            Self::Classified { code, .. } => code,
+            _ => ErrorCode::Generic,
         }
+    }
+    fn exit_code(self) -> ExitCode { self.code().as_process_exit() }
+    fn classified(code: ErrorCode) -> Self {
+        Self::Classified { code: if code == ErrorCode::Ok { ErrorCode::Generic } else { code }, cancellation: None }
+    }
+    fn cancelled(cause: DecodeCancellationKind) -> Self {
+        let code = crate::error::Cancellation::new(Self::boundary_kind(cause)).exit_code();
+        Self::Classified { code, cancellation: Some(cause) }
+    }
+    fn cancellation(self) -> Option<DecodeCancellationKind> {
+        match self { Self::Classified { cancellation, .. } => cancellation,
+            Self::Timeout => Some(DecodeCancellationKind::Deadline), _ => None }
+    }
+    fn boundary_kind(cause: DecodeCancellationKind) -> crate::error::CancellationKind {
+        use crate::error::CancellationKind as Boundary;
+        match cause {
+            DecodeCancellationKind::User => Boundary::User,
+            DecodeCancellationKind::Timeout => Boundary::Timeout,
+            DecodeCancellationKind::Deadline => Boundary::Deadline,
+            DecodeCancellationKind::PollQuota => Boundary::PollQuota,
+            DecodeCancellationKind::CostBudget => Boundary::CostBudget,
+            DecodeCancellationKind::FailFast => Boundary::FailFast,
+            DecodeCancellationKind::RaceLost => Boundary::RaceLost,
+            DecodeCancellationKind::ParentCancelled => Boundary::ParentCancelled,
+            DecodeCancellationKind::ResourceUnavailable => Boundary::ResourceUnavailable,
+            DecodeCancellationKind::Shutdown => Boundary::Shutdown,
+            DecodeCancellationKind::LinkedExit => Boundary::LinkedExit,
+        }
+    }
+    fn write_diagnostic(self, output: &mut impl Write) -> io::Result<()> {
+        write!(output, "fnlp candidate: {}; exit_code={}", self.message(), self.code().as_u8())?;
+        if let Some(cause) = self.cancellation() {
+            write!(output, " cancellation={}", Self::boundary_kind(cause).as_str())?;
+            if cause == DecodeCancellationKind::RaceLost {
+                write!(output, " invariant_failure=race_lost_root crashpack_required=true")?;
+            }
+        }
+        writeln!(output)
     }
 }

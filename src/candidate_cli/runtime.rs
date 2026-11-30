@@ -60,7 +60,7 @@ pub(super) fn execute(task: Task, args: CandidateArgs, limits: Limits,
             Some(prefill) => session.engine.execute_int8_chat_layer_major_with_threads(&model, prepared, 1,
                 native, SAMPLER_BYTES, kernel, limits.compute.threads, prefill, cancellation),
         };
-        compute::Completion::Team(result.map_err(|_| CandidateError::Execution)?)
+        compute::Completion::Team(result.map_err(CandidateError::from)?)
     };
     session.remaining()?;
     let response = CandidateResponse { schema_version: 1,
@@ -89,7 +89,7 @@ pub(super) fn execute_chat(engine: &NlpEngine, model: &crate::hosted::ResidentIn
         Some(prefill) => engine.execute_int8_chat_layer_major(model, prepared, request_seq,
             native, SAMPLER_BYTES, prefill, cancellation),
         None => engine.execute_int8_chat(model, prepared, request_seq, native, SAMPLER_BYTES, cancellation),
-    }.map_err(|_| CandidateError::Execution)
+    }.map_err(CandidateError::from)
 }
 
 #[derive(Serialize)]

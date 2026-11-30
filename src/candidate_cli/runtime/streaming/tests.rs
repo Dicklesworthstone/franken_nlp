@@ -141,7 +141,7 @@ fn compact_preparation_keeps_the_original_deadline_during_bounded_encoding() {
     let (limits, _) = a.validate().unwrap(); let mut control = Expires { calls: 0 };
     let result = prepare(&a.common, limits, "The quick brown fox jumps over the lazy dog.".repeat(8),
         None, &facts(), &mut control);
-    assert!(matches!(result, Err(CandidateError::Timeout)));
+    assert!(matches!(result, Err(error) if error.cancellation() == Some(DecodeCancellationKind::Deadline)));
     assert_eq!(control.calls, 7);
 }
 #[test]

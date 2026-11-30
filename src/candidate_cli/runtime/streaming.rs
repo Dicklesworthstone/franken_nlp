@@ -41,10 +41,7 @@ pub(super) fn prepare<C: DecodeStepControl>(args: &CandidateArgs, limits: Limits
 }
 
 fn preparation_cancelled(cause: DecodeCancellationKind) -> CandidateError {
-    match cause {
-        DecodeCancellationKind::Deadline | DecodeCancellationKind::Timeout => CandidateError::Timeout,
-        _ => CandidateError::Execution,
-    }
+    CandidateError::cancelled(cause)
 }
 
 pub(in crate::candidate_cli) fn execute<W: Write + Send + 'static>(task: Task, args: CandidateArgs,

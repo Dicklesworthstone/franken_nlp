@@ -4,7 +4,7 @@ use std::{path::PathBuf, sync::{Arc, Mutex}};
 use crate::{CommittedMemory,
     hosted::{HostedError, ResidentInt8, SourceLimits},
     native_engine::{artifact_bridge::{ArtifactBridgeError, current_candidate_load_checkpoints},
-        strict_int8::{CurrentCandidateInt8Error, prefill::Int8PrefillLimits},
+        strict_int8::prefill::Int8PrefillLimits,
         decode::{DecodeCancellationKind, DecodeStepControl}},
     tasks::{BuiltInTask, extract::ExtractionVocabulary, ir::PlanContext,
         source_planning::{SourceTaskPlanner, SourceTaskRequest, quantized::PreparedInt8SourceTask}},
@@ -123,9 +123,9 @@ impl Session {
     }
 }
 
-/// Only the session's read/inspection/load stages use this boundary. Within
-/// those stages, Execution means an already observed native cancellation;
-/// incidental IO, integrity and reservation failures have separate variants.
+/// Only the session's read/inspection/load stages use this boundary. A typed
+/// cancellation preserves its exact cause; a generic execution error is not
+/// evidence that an earlier cancellation occurred.
 /// Always poll after the stage, but do not replace an earlier terminal cause
 /// when physical cleanup crosses the original invocation deadline.
 fn checked_session_stage<T>(stage: impl FnOnce() -> Result<T, CandidateError>,
@@ -133,7 +133,7 @@ fn checked_session_stage<T>(stage: impl FnOnce() -> Result<T, CandidateError>,
     check()?;
     let result = stage();
     let terminal = check();
-    if matches!(&result, Err(CandidateError::Timeout | CandidateError::Execution)) {
+    if result.as_ref().err().is_some_and(|error| error.cancellation().is_some()) {
         return result;
     }
     terminal?;
@@ -141,10 +141,7 @@ fn checked_session_stage<T>(stage: impl FnOnce() -> Result<T, CandidateError>,
 }
 
 fn cancelled(cause: DecodeCancellationKind) -> CandidateError {
-    match cause {
-        DecodeCancellationKind::Deadline | DecodeCancellationKind::Timeout => CandidateError::Timeout,
-        _ => CandidateError::Execution,
-    }
+    CandidateError::cancelled(cause)
 }
 fn session_stage_error(error: SessionStageError) -> CandidateError {
     match error {
@@ -154,17 +151,10 @@ fn session_stage_error(error: SessionStageError) -> CandidateError {
     }
 }
 fn artifact_error(error: ArtifactBridgeError) -> CandidateError {
-    match error { ArtifactBridgeError::Cancelled(cause) => cancelled(cause), _ => CandidateError::Model }
+    crate::candidate_cli::failure::artifact(error)
 }
 fn load_error(error: HostedError) -> CandidateError {
-    match error {
-        HostedError::Stopped { stop, .. } => cancelled(stop.kind),
-        HostedError::Join { physical_error: Some(error), .. }
-            | HostedError::Scope { physical_error: Some(error), .. } => load_error(*error),
-        HostedError::Model(CurrentCandidateInt8Error::Artifact(error)) => artifact_error(error),
-        HostedError::Reservation(_) => CandidateError::Memory,
-        _ => CandidateError::Model,
-    }
+    CandidateError::from(error)
 }
 
 #[cfg(test)]
@@ -178,7 +168,9 @@ fn inspect_stage(path: &std::path::Path, control: &mut impl DecodeStepControl)
         return Err(SessionStageError::Artifact(ArtifactBridgeError::Cancelled(cause)));
     }
     let metadata = std::fs::symlink_metadata(path)
-        .map_err(|_| SessionStageError::Setup(CandidateError::Model))?;
+        .map_err(|error| SessionStageError::Setup(if error.kind() == io::ErrorKind::NotFound {
+            CandidateError::classified(ErrorCode::ModelNotFound)
+        } else { CandidateError::Model }))?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(SessionStageError::Setup(CandidateError::Model));
     }
@@ -267,7 +259,7 @@ pub(in crate::candidate_cli) fn execute(command: SourceCommand, args: CandidateA
             Some(prefill) => session.engine.execute_int8_source_layer_major(&model, prepared,
                 vocabulary, native_limits, prefill, cancellation),
             None => session.engine.execute_int8_source(&model, prepared, vocabulary, native_limits, cancellation),
-        }.map_err(|_| CandidateError::Execution)?)
+        }.map_err(CandidateError::from)?)
     } else {
         let kernel = crate::native_engine::simd::config::process_kernel();
         compute::Completion::Team(match prefill {
@@ -275,7 +267,7 @@ pub(in crate::candidate_cli) fn execute(command: SourceCommand, args: CandidateA
                 vocabulary, native_limits, kernel, limits.compute.threads, prefill, cancellation),
             None => session.engine.execute_int8_source_with_threads(&model, prepared,
                 vocabulary, native_limits, kernel, limits.compute.threads, cancellation),
-        }.map_err(|_| CandidateError::Execution)?)
+        }.map_err(CandidateError::from)?)
     };
     session.remaining()?;
     let response = CandidateResponse { schema_version: 1, scope: "real-artifact-current-candidate",
@@ -295,6 +287,7 @@ pub(in crate::candidate_cli) fn execute(command: SourceCommand, args: CandidateA
 mod tests {
     use super::*;
     use crate::candidate_cli::source::Kind;
+    use crate::native_engine::strict_int8::CurrentCandidateInt8Error;
 
     #[test]
     fn bounded_input_always_checks_deadline_after_success_and_read_or_decode_failure() {
@@ -341,7 +334,7 @@ mod tests {
     #[test]
     fn incidental_session_failures_yield_to_deadline_and_keep_their_live_category() {
         for error in [CandidateError::Input, CandidateError::Model,
-            CandidateError::Identity, CandidateError::Memory] {
+            CandidateError::Identity, CandidateError::Memory, CandidateError::Execution] {
             for expire in [false, true] {
                 let mut polls = 0;
                 let result: Result<(), _> = checked_session_stage(|| Err(error), || {
@@ -373,6 +366,24 @@ mod tests {
                 assert_eq!(polls, 2, "terminal stage must still poll after cleanup");
                 assert_eq!(result, Err(cancelled(cause)), "{cause:?}");
             }
+        }
+    }
+
+    #[test]
+    fn supervised_root_category_survives_cleanup_after_the_session_deadline() {
+        for cause in [DecodeCancellationKind::FailFast, DecodeCancellationKind::LinkedExit] {
+            let original = load_error(HostedError::Stopped { stop: crate::hosted::RunStop {
+                kind: cause, runtime_reason: None, runtime_checkpoint_error: None },
+                task_error: Some(Box::new(HostedError::ModelIdentity)) });
+            let mut polls = 0;
+            let result: Result<(), _> = checked_session_stage(|| Err(original), || {
+                polls += 1;
+                if polls == 2 { Err(CandidateError::Timeout) } else { Ok(()) }
+            });
+            assert_eq!(polls, 2);
+            assert_eq!(result, Err(original));
+            assert_eq!(original.code(), ErrorCode::ArtifactIntegrityOrFormatOrVersion);
+            assert_eq!(original.cancellation(), Some(cause));
         }
     }
 
