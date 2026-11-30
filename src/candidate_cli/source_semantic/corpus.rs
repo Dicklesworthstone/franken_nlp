@@ -147,22 +147,7 @@ impl BatchCommand {
     pub(in crate::candidate_cli) fn load_task(&self, json: Option<&str>, budget: TaskBudget,
         planning: SourcePlanningLimits, options: &Int8SourceSemanticOptions)
         -> Result<Int8SemanticSourceBatchTask, CandidateError> {
-        let (task, schema) = match self.semantic.kind {
-            source::Kind::Summarize => {
-                let options: SummaryOptions = source::options(json)?;
-                let schema = options.schema_source().map_err(|_| CandidateError::Planning)?;
-                (Int8SemanticSourceBatchTask::Summarize { options, budget }, schema)
-            }
-            source::Kind::Answer => {
-                let options: AnswerOptions = source::options(json)?;
-                let schema = options.schema_source().map_err(|_| CandidateError::Planning)?;
-                (Int8SemanticSourceBatchTask::Answer { options, budget }, schema)
-            }
-            _ => return Err(CandidateError::Arguments),
-        };
-        task.validate_semantic(options).map_err(|_| CandidateError::Planning)?;
-        JsonValidationSchema::compile(&schema, planning.compiler).map_err(|_| CandidateError::Planning)?;
-        Ok(task)
+        load_task(self.semantic.kind, json, budget, planning, options)
     }
     pub(in crate::candidate_cli) fn run_owned<R: Read + Send + 'static, W: Write + Send + 'static>(
         self, input: R, output: W, diagnostics: &mut impl Write) -> ExitCode {
@@ -188,6 +173,29 @@ impl BatchCommand {
         #[cfg(not(feature = "asupersync-runtime"))]
         { let _ = (self, args, limits, input, output); Err(Failure::usage("semantic_source_batch_profile_unavailable")) }
     }
+}
+
+/// Live and retained populations compile the same fixed source declaration.
+/// A record cannot replace this policy or provide execution authority.
+pub(super) fn load_task(kind: source::Kind, json: Option<&str>, budget: TaskBudget,
+    planning: SourcePlanningLimits, options: &Int8SourceSemanticOptions)
+    -> Result<Int8SemanticSourceBatchTask, CandidateError> {
+    let (task, schema) = match kind {
+        source::Kind::Summarize => {
+            let options: SummaryOptions = source::options(json)?;
+            let schema = options.schema_source().map_err(|_| CandidateError::Planning)?;
+            (Int8SemanticSourceBatchTask::Summarize { options, budget }, schema)
+        }
+        source::Kind::Answer => {
+            let options: AnswerOptions = source::options(json)?;
+            let schema = options.schema_source().map_err(|_| CandidateError::Planning)?;
+            (Int8SemanticSourceBatchTask::Answer { options, budget }, schema)
+        }
+        _ => return Err(CandidateError::Arguments),
+    };
+    task.validate_semantic(options).map_err(|_| CandidateError::Planning)?;
+    JsonValidationSchema::compile(&schema, planning.compiler).map_err(|_| CandidateError::Planning)?;
+    Ok(task)
 }
 
 pub(in crate::candidate_cli) const PROTOCOL: &str = "fnlp-candidate-int8-semantic-source-batch-v1";

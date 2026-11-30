@@ -92,7 +92,7 @@ pub(in crate::candidate_cli) fn execute<R: Read + Send + 'static, W: Write + Sen
 
 /// A stage cannot hide the original invocation deadline behind a parse/IO
 /// error. An already observed typed stop retains precedence during cleanup.
-fn checked_stage<T>(session: &Session, stage: impl FnOnce() -> Result<T, Failure>) -> Result<T, Failure> {
+pub(super) fn checked_stage<T>(session: &Session, stage: impl FnOnce() -> Result<T, Failure>) -> Result<T, Failure> {
     check_stage(stage, || session.remaining().map(|_| ()).map_err(command::population_failure))
 }
 fn check_stage<T>(stage: impl FnOnce() -> Result<T, Failure>,
@@ -104,7 +104,7 @@ fn check_stage<T>(stage: impl FnOnce() -> Result<T, Failure>,
     terminal?;
     result
 }
-fn stage_failure(error: SessionStageError) -> Failure {
+pub(super) fn stage_failure(error: SessionStageError) -> Failure {
     match error {
         SessionStageError::Setup(error) => command::population_failure(error),
         SessionStageError::Artifact(ArtifactBridgeError::Cancelled(cause)) => cancelled(cause),
@@ -202,7 +202,7 @@ fn check_factory(command: &BatchCommand, limits: Limits, options: &Int8SourceSem
         (limits.compute.threads > 1).then_some(limits.compute.threads)).map_err(host_failure)
 }
 
-fn minimum_memory(args: &CandidateArgs, limits: Limits, quote: Int8SourceSemanticCorpusRequirements,
+pub(super) fn minimum_memory(args: &CandidateArgs, limits: Limits, quote: Int8SourceSemanticCorpusRequirements,
     prefill: Option<Int8PrefillLimits>) -> Result<u64, CandidateError> {
     let native = Int8MemoryRequirement::for_context(args.context_tokens).map_err(|_| CandidateError::Arguments)?;
     let extra = prefill.map(Int8PrefillLimits::validate).transpose()
@@ -228,7 +228,7 @@ fn admit_memory(args: &CandidateArgs, limits: Limits, quote: Int8SourceSemanticC
     Ok(())
 }
 
-fn cancelled(cause: DecodeCancellationKind) -> Failure {
+pub(super) fn cancelled(cause: DecodeCancellationKind) -> Failure {
     use DecodeCancellationKind::*;
     let (exit, code) = match cause {
         Timeout | Deadline | PollQuota | CostBudget => (ErrorCode::BudgetOrTimeout, "semantic_source_batch_budget"),
@@ -239,7 +239,7 @@ fn cancelled(cause: DecodeCancellationKind) -> Failure {
     };
     Failure { exit, code, cancellation: Some(cause) }
 }
-fn batch_failure(fault: BatchFault) -> Failure {
+pub(super) fn batch_failure(fault: BatchFault) -> Failure {
     if let Some(cause) = fault.cancellation { return cancelled(cause); }
     use BatchCode::*;
     let (exit, code) = match fault.code {
@@ -269,7 +269,7 @@ fn semantic_failure(error: Int8SourceSemanticError) -> Failure {
     };
     Failure { exit, code, cancellation: None }
 }
-fn host_failure(error: HostedError) -> Failure {
+pub(super) fn host_failure(error: HostedError) -> Failure {
     match error {
         HostedError::BatchSetup(fault) => batch_failure(fault),
         HostedError::Batch(error) => batch_failure(error.fault),

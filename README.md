@@ -1055,6 +1055,20 @@ Every source and review must fit the context. See the guide's
 [population section](docs/candidate-source-semantic.md#resident-summary-and-passage-answer-populations)
 for complete record contracts, work controls, scheduling and output framing.
 
+`fnlp candidate summarize-semantic-job` and `fnlp candidate answer-semantic-job`
+add explicit `start` and `resume` operations for durable populations. Each
+committed item retains the cited source result and complete-source review
+together. Resume authenticates the original inputs and fixed task policy,
+skips completed items and preserves spent native work, masks and attempts.
+Input retention is separately opted into; retained replay reads protected
+original records without falling back to stdin. Stdout contains completion
+metadata, while `--materialize` can publish verified ordered results after the
+whole job completes. Physical worker and prompt widths may change on resume.
+See the [durable semantic source jobs guide](docs/candidate-source-semantic-jobs.md)
+for storage setup, immutable work limits, original or retained replay, and the
+Linux `metadata-store`/`asupersync-runtime` execution requirements. Executable
+recovery, native equivalence and quality qualification remain pending.
+
 ## Implemented candidate INT8 complete-document sentiment
 
 `fnlp candidate sentiment-map` scores every chunk of a complete document with

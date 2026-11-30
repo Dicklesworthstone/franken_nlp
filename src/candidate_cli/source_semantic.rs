@@ -1,5 +1,6 @@
 //! Explicit INT8 source generation and complete-statement semantic review.
 pub(super) mod corpus;
+pub(super) mod jobs;
 use super::*;
 use crate::{
     native_engine::{lmhead::scoring::ScoringLimits, strict_int8::prefill::Int8PrefillLimits},
