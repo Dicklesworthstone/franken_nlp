@@ -115,11 +115,15 @@ impl TextCommand {
                 else { result.count.to_string().into_bytes() }
             }
             Self::Normalize(options) => {
-                let result = textutil::normalize(source, NormalizeOptions {
+                let transform = NormalizeOptions {
                     trim_ascii_horizontal: options.trim_ascii_horizontal,
                     collapse_ascii_horizontal: options.collapse_ascii_horizontal,
-                }, budget)?;
-                if json { canonical(&result)? } else { result.text().as_bytes().to_vec() }
+                };
+                if json {
+                    canonical(&textutil::normalize(source, transform, budget)?)?
+                } else {
+                    textutil::normalize_plain(source, transform, budget)?.into_bytes()
+                }
             }
             Self::Split(options) => {
                 let geometry = SplitOptions { max_chunk_bytes: options.max_chunk_bytes };
@@ -262,6 +266,23 @@ mod tests {
         let (_, out, _) = run(&["normalize", "--json"], b"a\r\nb");
         let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(v["text"], "a\nb"); assert_eq!(v["edits"].as_array().unwrap().len(), 1);
+    }
+    #[test]
+    fn plain_normalization_charges_only_emitted_bytes_and_still_limits_edits() {
+        let args = ["normalize", "--max-output-bytes", "3", "--max-items", "2"];
+        let (code, out, err) = run(&args, b"\ra\r\n");
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(out, b"\na\n");
+        assert!(err.is_empty());
+        for (args, source) in [
+            (vec!["normalize", "--max-output-bytes", "2"], b"\ra\r\n".as_slice()),
+            (vec!["normalize", "--max-items", "1"], b"\ra\r\n".as_slice()),
+            (vec!["normalize", "--max-output-bytes", "3", "--json"], b"\ra\r\n".as_slice()),
+        ] {
+            let (code, out, _) = run(&args, source);
+            assert_eq!(code, ErrorCode::AdmissionOrResourceLimit.as_process_exit());
+            assert!(out.is_empty());
+        }
     }
     #[test]
     fn split_ndjson_and_envelope_reconstruct_the_identical_source() {

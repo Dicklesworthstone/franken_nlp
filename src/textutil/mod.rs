@@ -157,10 +157,31 @@ impl NormalizedText<'_> {
 /// Always convert CRLF/CR to LF. Horizontal trim/collapse is opt-in; all other
 /// Unicode scalars, including NBSP, combining marks and zero-width text, survive.
 pub fn normalize(source: &str, options: NormalizeOptions, budget: TextBudget) -> Result<NormalizedText<'_>, TextError> {
+    let mut edits = Vec::new();
+    let mut remaining_edit_bytes = budget.max_output_bytes;
+    let (text, original_scalars) = normalize_runs(source, options, budget, |edit| {
+        remaining_edit_bytes -= bounded_json_len(&edit, remaining_edit_bytes)?;
+        edits.try_reserve(1).map_err(|_| TextError::AllocationRefused)?;
+        edits.push(edit);
+        Ok(())
+    })?;
+    let result = NormalizedText { schema_version: 1, profile: NORMALIZE_PROFILE, options, source,
+        original_bytes: source.len(), original_scalars, text, edits };
+    budget.result(&result)?; Ok(result)
+}
+
+/// Produce only the normalized UTF-8 bytes. The edit-count ceiling still
+/// applies, while the byte ceiling covers the actual plain output.
+pub fn normalize_plain(source: &str, options: NormalizeOptions, budget: TextBudget) -> Result<String, TextError> {
+    normalize_runs(source, options, budget, |_| Ok(())).map(|(text, _)| text)
+}
+
+fn normalize_runs(source: &str, options: NormalizeOptions, budget: TextBudget,
+    mut emit_edit: impl FnMut(NormalizationEdit) -> Result<(), TextError>) -> Result<(String, usize), TextError> {
     budget.admit(source)?;
     let mut text = String::new();
     text.try_reserve_exact(source.len().min(budget.max_output_bytes)).map_err(|_| TextError::AllocationRefused)?;
-    let mut edits = Vec::new(); let mut remaining_edit_bytes = budget.max_output_bytes;
+    let mut edit_count = 0;
     let (mut byte, mut original_scalar, mut normalized_scalar) = (0, 0, 0);
     let mut line_start = true;
     while byte < source.len() {
@@ -189,21 +210,17 @@ pub fn normalize(source: &str, options: NormalizeOptions, budget: TextBudget) ->
         let output_end = text.len().checked_add(replacement.len()).filter(|&n| n <= budget.max_output_bytes)
             .ok_or(TextError::OutputBudget)?;
         if original != replacement {
-            if edits.len() == budget.max_items { return Err(TextError::ItemBudget); }
-            edits.try_reserve(1).map_err(|_| TextError::AllocationRefused)?;
-            let edit = NormalizationEdit {
+            if edit_count == budget.max_items { return Err(TextError::ItemBudget); }
+            edit_count += 1;
+            emit_edit(NormalizationEdit {
                 original: VerifiedSourceSpan { byte_start: start, byte_end: byte, scalar_start: original_scalar, scalar_end: original_end },
                 normalized: VerifiedSourceSpan { byte_start: text.len(), byte_end: output_end, scalar_start: normalized_scalar, scalar_end: normalized_end }, kind,
-            };
-            remaining_edit_bytes -= bounded_json_len(&edit, remaining_edit_bytes)?;
-            edits.push(edit);
+            })?;
         }
         text.try_reserve(replacement.len()).map_err(|_| TextError::AllocationRefused)?;
         text.push_str(replacement); original_scalar = original_end; normalized_scalar = normalized_end;
     }
-    let result = NormalizedText { schema_version: 1, profile: NORMALIZE_PROFILE, options, source,
-        original_bytes: source.len(), original_scalars: original_scalar, text, edits };
-    budget.result(&result)?; Ok(result)
+    Ok((text, original_scalar))
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
