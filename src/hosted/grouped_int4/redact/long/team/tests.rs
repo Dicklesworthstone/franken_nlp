@@ -19,13 +19,13 @@ fn one_worker_workspace_is_reused_across_chunks_and_fresh_verification() {
                 config.request.verify = verify;
                 for chunks in [1, 3, 256] {
                     config.detector.mapping.chunks.max_chunks = chunks;
-                    assert_eq!(team_requirements(&config, width, threads).unwrap(), expected);
+                    assert_eq!(team_requirements(&config, width, threads, None).unwrap(), expected);
                 }
             }
             // The final edited document has its own charged result envelope;
             // neither a larger output nor a second detector stage grows the team.
             config.detector.max_result_bytes += 1;
-            assert_eq!(team_requirements(&config, width, threads).unwrap(), expected);
+            assert_eq!(team_requirements(&config, width, threads, None).unwrap(), expected);
         }
     }
 }
@@ -34,20 +34,60 @@ fn one_worker_workspace_is_reused_across_chunks_and_fresh_verification() {
 fn invalid_team_widths_cohort_mixtures_and_combined_scratch_overflow_refuse() {
     let mut config = config(32);
     for threads in [0, 1, 65, usize::MAX] {
-        assert!(team_requirements(&config, 32, threads).is_err());
+        assert!(team_requirements(&config, 32, threads, None).is_err());
     }
     for chunks in [0, 2, 64, usize::MAX] {
         config.detector.mapping.reduction.map_batch_chunks = chunks;
-        assert!(matches!(team_requirements(&config, 32, 2), Err(HostedError::Limits(
+        assert!(matches!(team_requirements(&config, 32, 2, None), Err(HostedError::Limits(
             "INT4 document redaction teams require serial chunk scheduling"))));
     }
     config.detector.mapping.reduction.map_batch_chunks = 1;
     config.native.allocator_reserve_bytes = u64::MAX;
-    assert!(team_requirements(&config, 32, 2).is_err());
+    assert!(team_requirements(&config, 32, 2, None).is_err());
     config.native.allocator_reserve_bytes = 65_536;
     for width in [0, crate::native_engine::quant_algebra::MAX_MODEL_K + 1, usize::MAX] {
-        assert!(team_requirements(&config, width, 2).is_err());
+        assert!(team_requirements(&config, width, 2, None).is_err());
     }
+}
+
+#[test]
+fn prompt_cap_prices_fixed_workers_and_coordinator_storage_independently() {
+    for width in [32, 127, 128] {
+        let mut config = config(width);
+        let native = Int4MemoryRequirement::for_context(config.native.context_tokens, width).unwrap();
+        let serial = document_scratch_bytes(&config, native, None).unwrap();
+        for threads in [2, 3, 4, 64] {
+            for rows in [1, 3, 64] {
+                let extra = Int4PrefillLimits::required_extra_scratch_bytes(rows).unwrap();
+                let prefill = Int4PrefillLimits { max_batch_rows: rows, max_extra_scratch_bytes: extra };
+                let workers = int4_chat_prefill_team_workspace_bytes(threads, width, rows).unwrap();
+                for verify in [false, true] {
+                    config.request.verify = verify;
+                    for chunks in [1, 3, 256] {
+                        config.detector.mapping.chunks.max_chunks = chunks;
+                        assert_eq!(team_requirements(&config, width, threads, Some(prefill)).unwrap(), workers);
+                        assert_eq!(document_scratch_bytes(&config, native, Some(prefill)).unwrap(), serial + extra);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn combined_prefill_team_storage_must_fit_even_when_each_component_fits() {
+    let mut config = config(32);
+    let native = Int4MemoryRequirement::for_context(config.native.context_tokens, 32).unwrap();
+    let extra = Int4PrefillLimits::required_extra_scratch_bytes(4).unwrap();
+    for (rows, bytes) in [(0, u64::MAX), (65, u64::MAX), (4, extra - 1)] {
+        assert!(team_requirements(&config, 32, 2, Some(Int4PrefillLimits {
+            max_batch_rows: rows, max_extra_scratch_bytes: bytes,
+        })).is_err());
+    }
+    let prefill = Int4PrefillLimits { max_batch_rows: 4, max_extra_scratch_bytes: extra };
+    config.native.allocator_reserve_bytes = u64::MAX - native.rope_bytes - native.scratch_payload_bound - extra;
+    assert_eq!(document_scratch_bytes(&config, native, Some(prefill)).unwrap(), u64::MAX);
+    assert!(team_requirements(&config, 32, 2, Some(prefill)).is_err());
 }
 
 #[test]
@@ -56,6 +96,7 @@ fn complete_edits_and_their_physical_receipt_have_one_sendable_owner() {
     send::<RedactInput<Int4LongRedactionConfig>>();
     send::<HostedInt4TeamResult<Int4LongRedactionRun>>();
     let _entry = NlpEngine::redact_int4_document_with_threads;
+    let _prefill = NlpEngine::redact_int4_document_layer_major_with_threads;
 }
 
 /// Exercise the real installed runtime and team dispatcher with tiny test
@@ -94,14 +135,27 @@ fn installed_envelope_cancellation_and_post_entry_planning_refusal_fully_drain()
     };
     let drained = || {
         assert_eq!(host.resources().memory_snapshot(), baseline);
-        assert_eq!(host.resources().outstanding_closure_snapshot().active_closures, 0);
+        let closures = host.resources().outstanding_closure_snapshot();
+        assert_eq!(closures.active_closures, 0);
+        assert_eq!(closures.wrapper_cancelled_closures, 0);
         assert_eq!(Arc::strong_count(&vocabulary), 1);
     };
     let source = "Alice visits Paris. Bob visits Tokyo.";
+    let invoke = |planner: Arc<SourceTaskPlanner>, config: RedactConfig<Int4LongRedactionConfig>,
+        threads, prefill, cancellation| {
+        match prefill {
+            None => host.redact_int4_document_with_threads(&model, source.to_owned(), planner,
+                Arc::clone(&vocabulary), config, None, PackedInt4Kernel::scalar(), threads, cancellation),
+            Some(prefill) => host.redact_int4_document_layer_major_with_threads(&model, source.to_owned(), planner,
+                Arc::clone(&vocabulary), config, None, PackedInt4Kernel::scalar(), threads, prefill, cancellation),
+        }
+    };
+    let prefill = Int4PrefillLimits { max_batch_rows: 4,
+        max_extra_scratch_bytes: Int4PrefillLimits::required_extra_scratch_bytes(4).unwrap() };
 
+    for prompt in [None, Some(prefill)] {
     let (planner, config) = make();
-    let error = host.redact_int4_document_with_threads(&model, source.to_owned(), Arc::clone(&planner),
-        Arc::clone(&vocabulary), config, None, PackedInt4Kernel::scalar(), 4, CancellationToken::default())
+    let error = invoke(Arc::clone(&planner), config, 4, prompt, CancellationToken::default())
         .err().expect("unadmitted team must fail");
     assert!(matches!(error, HostedError::Limits("INT4 team exceeds installed child envelope")));
     assert_eq!(Arc::strong_count(&planner), 1);
@@ -110,8 +164,7 @@ fn installed_envelope_cancellation_and_post_entry_planning_refusal_fully_drain()
     let (planner, config) = make();
     let cancelled = CancellationToken::default();
     cancelled.cancel(DecodeCancellationKind::ParentCancelled);
-    let error = host.redact_int4_document_with_threads(&model, source.to_owned(), Arc::clone(&planner),
-        Arc::clone(&vocabulary), config, None, PackedInt4Kernel::scalar(), 3, cancelled)
+    let error = invoke(Arc::clone(&planner), config, 3, prompt, cancelled)
         .err().expect("pre-cancelled document must fail");
     assert!(matches!(error, HostedError::Stopped { stop, .. }
         if stop.kind == DecodeCancellationKind::ParentCancelled));
@@ -120,8 +173,7 @@ fn installed_envelope_cancellation_and_post_entry_planning_refusal_fully_drain()
 
     let (planner, mut config) = make();
     config.detector.mapping.reduction.map_batch_chunks = 2;
-    let error = host.redact_int4_document_with_threads(&model, source.to_owned(), Arc::clone(&planner),
-        Arc::clone(&vocabulary), config, None, PackedInt4Kernel::scalar(), 3, CancellationToken::default())
+    let error = invoke(Arc::clone(&planner), config, 3, prompt, CancellationToken::default())
         .err().expect("independent-sequence scheduling cannot share this numerical team");
     assert!(matches!(error, HostedError::Limits(
         "INT4 document redaction teams require serial chunk scheduling")));
@@ -135,10 +187,10 @@ fn installed_envelope_cancellation_and_post_entry_planning_refusal_fully_drain()
     config.detector.per_chunk.max_input_tokens = 1;
     document_requirements(&config, source.len(), 32,
         planner.tokenizer_digest(), *planner.template_digest()).unwrap();
-    let error = host.redact_int4_document_with_threads(&model, source.to_owned(), Arc::clone(&planner),
-        Arc::clone(&vocabulary), config, None, PackedInt4Kernel::scalar(), 3, CancellationToken::default())
+    let error = invoke(Arc::clone(&planner), config, 3, prompt, CancellationToken::default())
         .err().expect("impossible complete source plan must fail before forward");
     assert!(matches!(error, HostedError::Int4(Int4HostError::SourceMap(_))));
     assert_eq!(Arc::strong_count(&planner), 1);
     drained();
+    }
 }

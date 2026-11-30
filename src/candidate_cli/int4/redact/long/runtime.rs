@@ -239,13 +239,20 @@ pub(super) fn execute(args: Int4Args, command: DocumentArgs, _admitted: Document
         publish_complete(&response, cap, output, &remaining)
     } else {
         let result = if common.compute.threads == 1 {
-            compute::Completion::serial(engine.redact_int4_document(&model, text,
-                Arc::clone(&planner), Arc::new(vocabulary), config, secret, common.kernel, cancellation)
-                .map_err(execution_error)?)
+            compute::Completion::serial(match common.prefill {
+                None => engine.redact_int4_document(&model, text, Arc::clone(&planner),
+                    Arc::new(vocabulary), config, secret, common.kernel, cancellation),
+                Some(prefill) => engine.redact_int4_document_layer_major(&model, text,
+                    Arc::clone(&planner), Arc::new(vocabulary), config, secret, common.kernel, prefill, cancellation),
+            }.map_err(execution_error)?)
         } else {
-            compute::Completion::Team(engine.redact_int4_document_with_threads(&model, text,
-                Arc::clone(&planner), Arc::new(vocabulary), config, secret, common.kernel,
-                common.compute.threads, cancellation).map_err(execution_error)?)
+            compute::Completion::Team(match common.prefill {
+                None => engine.redact_int4_document_with_threads(&model, text, Arc::clone(&planner),
+                    Arc::new(vocabulary), config, secret, common.kernel, common.compute.threads, cancellation),
+                Some(prefill) => engine.redact_int4_document_layer_major_with_threads(&model, text,
+                    Arc::clone(&planner), Arc::new(vocabulary), config, secret, common.kernel,
+                    common.compute.threads, prefill, cancellation),
+            }.map_err(execution_error)?)
         };
         check_completed_with_control(expected, result.result(), &request, &detector,
             expected_pseudonyms.as_ref(), &mut DeadlineControl { started, deadline })?;

@@ -158,6 +158,48 @@ fn one_stage(work: Int4Work) -> Int4LongRedactionPreflight {
 }
 
 #[test]
+fn document_prefill_refuses_bad_workspace_and_chunk_cohorts_before_compact_planning() {
+    use crate::{native_engine::strict_int4::{Int4MemoryBudget, Int4MemoryRequirement,
+        StrictInt4Error, weights::projection_fixture},
+        tokenizer::untrusted::{SafeBpeLimits, SafeBpeWorkLimits, UntrustedEncoding}};
+    let p = planner().with_map_document_encoding(UntrustedEncoding::SafeBpeV1(SafeBpeLimits {
+        max_input_bytes: 8192, max_output_tokens: 8192,
+        max_pair_checks: 1_000_000, max_pair_bytes: 32_000_000,
+    }), SafeBpeWorkLimits { max_input_bytes: 1_000_000, max_output_tokens: 1_000_000,
+        max_pair_checks: 10_000_000, max_pair_bytes: 1 << 30 }).unwrap();
+    let (weights, _) = projection_fixture(32);
+    let required = Int4MemoryRequirement::for_context(1, 32).unwrap();
+    let mut engine = StrictInt4Engine::new(&weights, 1, Int4MemoryBudget {
+        max_kv_bytes: required.kv_bytes, max_rope_bytes: required.rope_bytes,
+        max_scratch_payload_bytes: required.scratch_payload_bound,
+    }).unwrap();
+    let controls = pinned_controls::pinned().unwrap();
+    let vocabulary = ExtractionVocabulary::pinned(controls.template_controls()).unwrap();
+    let before = p.map_document_encoding_work().unwrap();
+    let extra = Int4PrefillLimits::required_extra_scratch_bytes(4).unwrap();
+    for (rows, bytes) in [(0, u64::MAX), (65, u64::MAX), (4, extra - 1)] {
+        let mut r = redactor(&p, 32); r.config.mapping.reduction.map_batch_chunks = 1;
+        let error = r.redact_layer_major("Alice Alice", &RedactionRequest::default(), None,
+            &mut engine, &vocabulary, Int4PrefillLimits { max_batch_rows: rows,
+                max_extra_scratch_bytes: bytes }, &mut Continue).err().unwrap();
+        assert!(matches!(error, Int4LongRedactionError::Redaction(
+            Int4RedactionError::Native(StrictInt4Error::Memory))));
+        assert_eq!(p.map_document_encoding_work().unwrap(), before);
+        assert!(!engine.is_poisoned()); assert!(engine.kv_cache().all_slots_have_len(0));
+    }
+    for chunks in [2, 3, 64] {
+        let mut r = redactor(&p, 32); r.config.mapping.reduction.map_batch_chunks = chunks;
+        let error = r.redact_layer_major("Alice Alice", &RedactionRequest::default(), None,
+            &mut engine, &vocabulary, Int4PrefillLimits { max_batch_rows: 4,
+                max_extra_scratch_bytes: extra }, &mut Continue).err().unwrap();
+        assert!(matches!(error, Int4LongRedactionError::Redaction(
+            Int4RedactionError::Redaction(RedactError::InvalidOptions))));
+        assert_eq!(p.map_document_encoding_work().unwrap(), before);
+        assert!(!engine.is_poisoned()); assert!(engine.kv_cache().all_slots_have_len(0));
+    }
+}
+
+#[test]
 fn native_profile_actual_group_and_pinned_assets_cannot_be_substituted() {
     let p = planner();
     for axis in 0..8 {

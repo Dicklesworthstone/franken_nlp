@@ -144,17 +144,20 @@ fn invalid_prefill_or_team_limits_refuse_before_document_and_secret_io() {
 }
 
 #[test]
-fn standalone_prompt_schedule_does_not_enable_document_or_corpus_prefill() {
-    for task in ["redact-document", "redact-corpus"] {
-        let mut flags = vec!["candidate", "source-int4", task, "--source-dir", "explicit-source",
-            "--source-manifest", "explicit-manifest", "--memory-mib", "8192", "--compute-threads", "2"];
-        let baseline = crate::candidate_cli::definition().try_get_matches_from(flags.clone()).unwrap();
-        CandidateCommand::from_matches(&baseline).expect("inherited threaded route must remain available");
-        flags.extend(["--prefill-rows", "4"]);
-        let matches = crate::candidate_cli::definition().try_get_matches_from(flags);
-        assert!(matches.and_then(|matches| CandidateCommand::from_matches(&matches)).is_err(),
-            "{task} keeps its independently admitted schedule");
-    }
+fn redaction_prompt_scheduling_keeps_native_chunk_cohorts_and_selected_rows_separate() {
+    let flags = ["candidate", "source-int4", "redact-document", "--source-dir", "explicit-source",
+        "--source-manifest", "explicit-manifest", "--memory-mib", "8192", "--compute-threads", "2",
+        "--prefill-rows", "4"];
+    let baseline = crate::candidate_cli::definition().try_get_matches_from(flags).unwrap();
+    let CandidateCommand::SourceInt4(selected) = CandidateCommand::from_matches(&baseline).unwrap()
+        else { panic!("document route required"); };
+    let Int4Task::RedactDocument(settings) = &selected.task else { panic!("document route required"); };
+    assert_eq!(settings.validate(&selected.args).unwrap().common.prefill.unwrap().max_batch_rows, 4);
+    let mut mixed = flags.to_vec(); mixed.extend(["--cohort-chunks", "1"]);
+    let matches = crate::candidate_cli::definition().try_get_matches_from(mixed).unwrap();
+    let CandidateCommand::SourceInt4(mixed) = CandidateCommand::from_matches(&matches).unwrap()
+        else { panic!("document route required"); };
+    assert_eq!(mixed.execute(&mut NoIo, &mut NoIo), Err(CandidateError::Arguments));
     // The standalone full-projection path cannot acquire selected-row semantics.
     assert!(parsed(&["--source-dir", "d", "--source-manifest", "m", "--max-selected-rows", "32"]).is_err());
 }
@@ -254,7 +257,7 @@ fn compact_redaction_admits_the_edited_peak_and_one_nonrenewable_pair_budget() {
     assert_eq!(complete.max_pair_checks, 65536);
     assert_eq!(complete.max_pair_bytes, 1048576);
     assert!(limits.common.preparation_bytes >= call.requirements().unwrap().workspace_bytes + 512);
-    assert!(selected.validate_input(&command.args, true).is_err(), "composed callers require their own admission");
+    assert!(selected.validate_document_input(&command.args, true).is_err(), "composed callers require their own admission");
 
     let mut no_verify = selected.clone(); no_verify.flags.no_verify = true;
     let (_, no_verify) = no_verify.encoding_policy(&command.args, limits).unwrap();

@@ -60,7 +60,8 @@ fn default_whole_document_route_preserves_shared_policy_and_both_model_inputs() 
 fn compact_document_input_admits_each_call_and_one_original_plus_edited_operation() {
     let byte = command(&[]);
     let ordinary = options(&byte).validate(&byte.args).unwrap();
-    for schedule in [vec![], vec!["--cohort-chunks", "2"], vec!["--compute-threads", "2"]] {
+    for schedule in [vec![], vec!["--cohort-chunks", "2"], vec!["--compute-threads", "2"],
+        vec!["--prefill-rows", "3"], vec!["--compute-threads", "2", "--prefill-rows", "3"]] {
         let mut flags = vec!["--input-encoding", "safe-bpe-v1", "--max-ner-chunk-bytes", "16384",
             "--max-tokenizer-pair-checks", "7777", "--max-tokenizer-pair-bytes", "65536",
             "--max-total-tokenizer-input-bytes", "40000000", "--max-total-tokenizer-output-tokens", "30000000",
@@ -142,6 +143,9 @@ fn invalid_document_bounds_and_generation_or_corpus_controls_refuse_before_io() 
         vec!["--max-source-fields", "0"], vec!["--max-source-evidence-spans", "1000001"],
         vec!["--max-source-scan-steps", "0"], vec!["--max-input-bytes", "3"],
         vec!["--edit-reserve-mib", "1"], vec!["--context-tokens", "512"],
+        vec!["--prefill-rows", "0"], vec!["--prefill-rows", "65"],
+        vec!["--prefill-rows", "3", "--cohort-chunks", "1"],
+        vec!["--prefill-rows", "3", "--cohort-chunks", "2", "--compute-threads", "2"],
         vec!["--cohort-chunks", "0"], vec!["--cohort-chunks", "65"],
         vec!["--cohort-chunks", "3", "--max-ner-chunks", "2"], vec!["--cohort-chunks", "64"]] {
         assert_eq!(command(&flags).execute(&mut NoIo, &mut NoIo), Err(CandidateError::Arguments));
@@ -410,7 +414,7 @@ fn document_teams_preserve_both_stage_authority_and_admit_one_worker_workspace()
 }
 
 #[test]
-fn mixed_or_short_document_team_schedules_refuse_before_any_private_io() {
+fn incompatible_document_team_schedules_refuse_before_any_private_io() {
     for flags in [vec!["--compute-threads", "0"], vec!["--compute-threads", "65"],
         vec!["--compute-threads", "18446744073709551615"],
         vec!["--compute-threads", "2", "--cohort-chunks", "1"],
@@ -422,7 +426,8 @@ fn mixed_or_short_document_team_schedules_refuse_before_any_private_io() {
     }
     let command = command(&["--compute-threads", "3"]);
     let settings = options(&command);
-    assert!(settings.redaction.validate(&command.args).is_err(), "short redaction retains its serial owner");
+    assert_eq!(settings.redaction.validate(&command.args).unwrap().common.compute.threads, 3,
+        "standalone redaction also admits its own complete two-pass team");
     for retained in [false, true] {
         let population = settings.validate_population(&command.args, retained).unwrap();
         assert_eq!(population.common.compute.threads, 3,
@@ -435,4 +440,86 @@ fn mixed_or_short_document_team_schedules_refuse_before_any_private_io() {
         "Workers join before", "Cannot combine with --cohort-chunks"] {
         assert!(help.contains(phrase), "missing {phrase}");
     }
+}
+
+#[test]
+fn document_prefill_and_workers_admit_one_simultaneous_peak_without_changing_semantic_limits() {
+    use crate::native_engine::strict_int4::projection::int4_prefill_team_workspace_bytes;
+    for compact in [false, true] {
+        let encoding = if compact { vec!["--input-encoding", "safe-bpe-v1"] } else { vec![] };
+        for group in [3, 128, 10752] {
+            let mut serial = command(&encoding);
+            serial.args.group_width = group;
+            serial.args.max_load_mib = 65536; serial.args.memory_mib = 65536;
+            let settings = options(&serial);
+            let baseline = settings.validate(&serial.args).unwrap();
+            let request = crate::canonjson::canonical_bytes(&settings.request(&serial.args, baseline)).unwrap();
+            let detector = settings.detector(&serial.args, baseline, NerOptions::default());
+            for (threads, rows) in [(1, 1), (1, 3), (2, 1), (4, 3), (4, 64)] {
+                let thread_text = threads.to_string(); let row_text = rows.to_string();
+                let mut flags = encoding.clone();
+                flags.extend(["--compute-threads", &thread_text, "--prefill-rows", &row_text]);
+                let mut scheduled = command(&flags);
+                scheduled.args.group_width = group;
+                scheduled.args.max_load_mib = 65536; scheduled.args.memory_mib = 65536;
+                let selected = options(&scheduled);
+                let limits = selected.validate(&scheduled.args).unwrap();
+                let prefill = limits.common.prefill.unwrap();
+                let prompt_bytes = Int4PrefillLimits::required_extra_scratch_bytes(rows).unwrap();
+                let worker_bytes = if threads == 1 { 0 }
+                    else { int4_prefill_team_workspace_bytes(threads, group, rows).unwrap() };
+                assert_eq!(prefill.max_batch_rows, rows);
+                assert_eq!(prefill.max_extra_scratch_bytes, prompt_bytes);
+                assert_eq!(limits.common.compute.threads, threads);
+                assert_eq!(limits.common.compute.workspace_bytes, worker_bytes);
+                assert_eq!(limits.common.native, baseline.common.native);
+                assert_eq!(limits.common.preparation_bytes, baseline.common.preparation_bytes);
+                assert_eq!(limits.workspace_bytes, baseline.workspace_bytes);
+                assert_eq!(limits.edit_bytes, baseline.edit_bytes);
+                assert!(limits.cohort.is_none());
+                assert_eq!(crate::canonjson::canonical_bytes(&selected.request(&scheduled.args, limits)).unwrap(), request);
+                let selected_detector = selected.detector(&scheduled.args, limits, NerOptions::default());
+                assert_eq!(selected_detector.per_chunk, detector.per_chunk);
+                assert_eq!(selected_detector.mapping.chunks, detector.mapping.chunks);
+                assert_eq!(selected_detector.mapping.max_model_work, detector.mapping.max_model_work);
+                assert_eq!(selected_detector.mapping.max_mask_visits, detector.mapping.max_mask_visits);
+                assert_eq!(selected_detector.mapping.verification, detector.mapping.verification);
+                assert_eq!(selected_detector.mapping.reduction.map_batch_chunks, 1);
+                // The load peak may already dominate execution. Each selected
+                // workspace is admitted once for all chunks and both stages.
+                assert!(limits.common.minimum_memory_bytes >= baseline.common.minimum_memory_bytes);
+                assert!(limits.common.minimum_memory_bytes <= baseline.common.minimum_memory_bytes
+                    + prompt_bytes + worker_bytes);
+                let mut narrow = scheduled.args.clone();
+                narrow.memory_mib = limits.common.minimum_memory_bytes.saturating_sub(1) / MIB;
+                assert!(selected.validate(&narrow).is_err());
+                narrow.memory_mib = limits.common.minimum_memory_bytes.div_ceil(MIB);
+                selected.validate(&narrow).unwrap();
+                if compact {
+                    let encoded = limits.encoding.unwrap(); let original = baseline.encoding.unwrap();
+                    assert_eq!(encoded.call, original.call);
+                    assert_eq!(encoded.complete, original.complete);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn document_prefill_keeps_original_reader_bounds_and_refuses_invalid_private_key_setup() {
+    let selected = command(&["--input-encoding", "safe-bpe-v1", "--compute-threads", "4",
+        "--prefill-rows", "3", "--max-input-bytes", "32", "--max-ner-chunk-bytes", "16"]);
+    let settings = options(&selected);
+    let limits = settings.validate(&selected.args).unwrap();
+    assert_eq!(selected.args.max_input_bytes, 32);
+    assert_eq!(limits.encoding.unwrap().call.max_input_bytes, 16);
+    assert_eq!(settings.detector(&selected.args, limits, NerOptions::default()).planning.max_input_bytes,
+        limits.common.result_bytes);
+    let pin = "ab".repeat(32);
+    let snapshot = parsed(&["--snapshot", "explicit.snapshot", "--expected-model-sha256", &pin,
+        "--compute-threads", "2", "--prefill-rows", "3"]).unwrap();
+    assert_eq!(options(&snapshot).validate(&snapshot.args).unwrap().common.prefill.unwrap().max_batch_rows, 3);
+    let no_source_file = command(&["--action", "pseudonymize", "--key-stdin", "--key-id", "k",
+        "--namespace", "n", "--prefill-rows", "3", "--compute-threads", "2"]);
+    assert_eq!(no_source_file.execute(&mut NoIo, &mut NoIo), Err(CandidateError::Arguments));
 }

@@ -4,7 +4,7 @@ use super::*;
 use crate::{hosted::Int4ComputeReceipt, tasks::redact::pseudonym::PseudonymKey};
 
 #[test]
-#[ignore = "requires controller-admitted independently pinned INT4 snapshot, kernel and memory; compares complete serial/2/4-thread redaction"]
+#[ignore = "requires controller-admitted independently pinned INT4 snapshot, kernel and memory; compares complete serial/prefill/team redaction"]
 fn model_present_document_team_preserves_edits_verification_and_all_owned_memory() {
     const CHILD: &str = "FNLP_INT4_REDACTION_DOCUMENT_TEAM_CHILD";
     const COMPLETE: &str = "FNLP_INT4_REDACTION_DOCUMENT_TEAM_COMPLETE";
@@ -27,8 +27,8 @@ fn model_present_document_team_preserves_edits_verification_and_all_owned_memory
         .parse().expect("memory ceiling must be MiB");
     let kernel = std::env::var("FNLP_INT4_TEST_KERNEL").expect("explicit supported kernel required");
     let group = std::env::var("FNLP_INT4_TEST_GROUP_WIDTH").unwrap_or_else(|_| "128".to_owned());
-    let make = |action, verify| {
-        let mut flags = vec!["private-document", "--compute-threads", "4",
+    let make = |action, verify, compact| {
+        let mut flags = vec!["private-document", "--compute-threads", "4", "--prefill-rows", "3",
             "--context-tokens", "2048", "--max-new-tokens", "512",
             "--max-ner-chunk-bytes", "32", "--max-ner-chunks", "64",
             "--group-width", &group, "--kernel", &kernel, "--timeout-seconds", "86400",
@@ -37,6 +37,7 @@ fn model_present_document_team_preserves_edits_verification_and_all_owned_memory
             flags.extend(["--key-stdin", "--key-id", "fixture", "--namespace", "fixture"]);
         }
         if !verify { flags.push("--no-verify"); }
+        if compact { flags.extend(["--input-encoding", "safe-bpe-v1"]); }
         let mut selected = command(&flags);
         selected.args.source_dir = None; selected.args.source_manifest = None;
         selected.args.snapshot = Some(PathBuf::from(&snapshot));
@@ -44,7 +45,7 @@ fn model_present_document_team_preserves_edits_verification_and_all_owned_memory
         selected.args.memory_mib = memory;
         selected
     };
-    let selected = make("placeholder", true);
+    let selected = make("placeholder", true, true);
     let common = options(&selected).validate(&selected.args).unwrap().common;
     let engine = NlpEngine::builder().resource_config(compute::resource_config(common)).build().unwrap();
     let idle = engine.resources().memory_snapshot();
@@ -53,16 +54,19 @@ fn model_present_document_team_preserves_edits_verification_and_all_owned_memory
         .unwrap().commit().unwrap();
     let model = crate::candidate_cli::int4::runtime::load_model(&engine, &selected.args, common,
         Duration::from_secs(3600), CancellationToken::default()).unwrap();
-    let (planner, vocabulary) = source::planner().unwrap();
-    let planner = Arc::new(planner); let vocabulary = Arc::new(vocabulary);
+    let (_, vocabulary) = source::planner().unwrap();
+    let vocabulary = Arc::new(vocabulary);
     let resident = engine.resources().memory_snapshot();
     let source = "é Contact a@example.org near 上海. Another a@example.org appears.\r\n";
     let key = Arc::new(PseudonymKey::from_bytes(&[0x80; 32], "fixture").unwrap());
 
-    for (action, verify) in [("mask", true), ("placeholder", true), ("pseudonymize", true), ("placeholder", false)] {
-        let selected = make(action, verify);
+    for (action, verify, compact) in [("mask", true, false), ("placeholder", true, false),
+        ("pseudonymize", true, false), ("placeholder", false, false), ("placeholder", true, true)] {
+        let selected = make(action, verify, compact);
         let settings = options(&selected);
         let limits = settings.validate(&selected.args).unwrap();
+        let (planner, _) = source::planner().unwrap();
+        let planner = Arc::new(encoding::configure(planner, limits.encoding).unwrap());
         let request = settings.request(&selected.args, limits);
         let detector = settings.detector(&selected.args, limits, NerOptions::default());
         let identity = source::identity(model.model_identity(), &planner, BuiltInTask::Ner).unwrap();
@@ -82,15 +86,34 @@ fn model_present_document_team_preserves_edits_verification_and_all_owned_memory
         assert!(expected.chunks > 1);
         drop(redactor);
         let mut serial = None;
-        for threads in [1, 2, 4] {
+        for (threads, rows) in [(1, None), (1, Some(3)), (2, None), (2, Some(1)), (4, Some(3))] {
+            // Each independent operation gets its own nonrenewable tokenizer
+            // ledger, including the same original-source preflight.
+            let (planner, _) = source::planner().unwrap();
+            let planner = Arc::new(encoding::configure(planner, limits.encoding).unwrap());
+            let redactor = Int4DocumentRedactor::new(&planner, identity.clone(), detector.clone(), model.model_identity()).unwrap();
+            assert_eq!(redactor.preflight(source, &mut DeadlineControl {
+                started: Instant::now(), deadline: Duration::from_secs(3600) }).unwrap(), expected);
+            drop(redactor);
+            let prefill = rows.map(|rows| Int4PrefillLimits { max_batch_rows: rows,
+                max_extra_scratch_bytes: Int4PrefillLimits::required_extra_scratch_bytes(rows).unwrap() });
             let result = if threads == 1 {
-                compute::Completion::serial(engine.redact_int4_document(&model, source.to_owned(),
-                    Arc::clone(&planner), Arc::clone(&vocabulary), config(), pseudonyms(),
-                    common.kernel, CancellationToken::default()).unwrap())
+                compute::Completion::serial(match prefill {
+                    None => engine.redact_int4_document(&model, source.to_owned(), Arc::clone(&planner),
+                        Arc::clone(&vocabulary), config(), pseudonyms(), common.kernel, CancellationToken::default()),
+                    Some(prefill) => engine.redact_int4_document_layer_major(&model, source.to_owned(),
+                        Arc::clone(&planner), Arc::clone(&vocabulary), config(), pseudonyms(), common.kernel,
+                        prefill, CancellationToken::default()),
+                }.unwrap())
             } else {
-                compute::Completion::Team(engine.redact_int4_document_with_threads(&model, source.to_owned(),
-                    Arc::clone(&planner), Arc::clone(&vocabulary), config(), pseudonyms(),
-                    common.kernel, threads, CancellationToken::default()).unwrap())
+                compute::Completion::Team(match prefill {
+                    None => engine.redact_int4_document_with_threads(&model, source.to_owned(),
+                        Arc::clone(&planner), Arc::clone(&vocabulary), config(), pseudonyms(), common.kernel,
+                        threads, CancellationToken::default()),
+                    Some(prefill) => engine.redact_int4_document_layer_major_with_threads(&model, source.to_owned(),
+                        Arc::clone(&planner), Arc::clone(&vocabulary), config(), pseudonyms(), common.kernel,
+                        threads, prefill, CancellationToken::default()),
+                }.unwrap())
             };
             check_completed(expected, result.result(), &request, &detector).unwrap();
             let output = result.result();
@@ -109,7 +132,8 @@ fn model_present_document_team_preserves_edits_verification_and_all_owned_memory
             let held = engine.resources().memory_snapshot();
             assert!(held.committed_bytes > resident.committed_bytes, "complete output retains its owner");
             let bytes = crate::canonjson::canonical_bytes(output).unwrap();
-            if let Some(original) = &serial { assert_eq!(&bytes, original, "action {action}, threads {threads}"); }
+            if let Some(original) = &serial { assert_eq!(&bytes, original,
+                "action {action}, compact {compact}, threads {threads}, rows {rows:?}"); }
             else { serial = Some(bytes); }
             if threads == 1 { assert!(result.compute().is_none()); }
             else { inspect_receipt(result.compute().unwrap(), threads, output); }
@@ -123,9 +147,10 @@ fn model_present_document_team_preserves_edits_verification_and_all_owned_memory
             // source must fail before inference, never obtain a second budget.
             let mut short = config();
             short.detector.mapping.max_model_work = expected.planned_model_work;
-            let error = engine.redact_int4_document_with_threads(&model, source.to_owned(),
+            let error = engine.redact_int4_document_layer_major_with_threads(&model, source.to_owned(),
                 Arc::clone(&planner), Arc::clone(&vocabulary), short, pseudonyms(),
-                common.kernel, 4, CancellationToken::default()).err().expect("verification must not renew work");
+                common.kernel, 4, limits.common.prefill.unwrap(), CancellationToken::default())
+                .err().expect("verification must not renew work");
             assert!(matches!(error, HostedError::Int4(Int4HostError::SourceMap(Int4SourceMapError::WorkLimit))));
             assert_eq!(engine.resources().memory_snapshot(), resident);
             assert_eq!(engine.resources().outstanding_closure_snapshot().active_closures, 0);
@@ -136,16 +161,17 @@ fn model_present_document_team_preserves_edits_verification_and_all_owned_memory
             let mut stopped = config();
             if cause == DecodeCancellationKind::PollQuota { stopped.native.run.max_checkpoints = 2; }
             else { cancellation.cancel(cause); }
-            let error = engine.redact_int4_document_with_threads(&model, source.to_owned(),
+            let error = engine.redact_int4_document_layer_major_with_threads(&model, source.to_owned(),
                 Arc::clone(&planner), Arc::clone(&vocabulary), stopped, pseudonyms(),
-                common.kernel, 4, cancellation).err().expect("stopped edit must not return output");
+                common.kernel, 4, limits.common.prefill.unwrap(), cancellation)
+                .err().expect("stopped edit must not return output");
             assert_eq!(stopped_kind(error), cause);
             assert_eq!(engine.resources().memory_snapshot(), resident);
             assert_eq!(engine.resources().outstanding_closure_snapshot().active_closures, 0);
         }
     }
     assert_eq!(Arc::strong_count(&key), 1);
-    drop(key); drop(vocabulary); drop(planner); drop(model); drop(preparation); drop(lease);
+    drop(key); drop(vocabulary); drop(model); drop(preparation); drop(lease);
     assert_eq!(engine.resources().memory_snapshot(), idle);
     println!("{COMPLETE}");
 }

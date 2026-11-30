@@ -20,12 +20,35 @@ impl NlpEngine {
         config: RedactConfig<Int4LongRedactionConfig>, pseudonyms: Option<RedactionPseudonyms>,
         kernel: PackedInt4Kernel, cancellation: CancellationToken)
         -> Result<HostedOutput<Int4LongRedactionRun>, HostedError> {
+        self.redact_int4_document_scheduled(model, source, planner, vocabulary, config,
+            pseudonyms, kernel, None, cancellation)
+    }
+    /// Apply bounded prompt prefill to each original and freshly edited NER
+    /// chunk, with one separately admitted workspace across the whole document.
+    /// Complete source coverage, verification and nonrenewable budgets remain
+    /// the same as the sequential prompt path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn redact_int4_document_layer_major(&self, model: &ResidentInt4, source: String,
+        planner: Arc<SourceTaskPlanner>, vocabulary: Arc<ExtractionVocabulary>,
+        config: RedactConfig<Int4LongRedactionConfig>, pseudonyms: Option<RedactionPseudonyms>,
+        kernel: PackedInt4Kernel, prefill: Int4PrefillLimits, cancellation: CancellationToken)
+        -> Result<HostedOutput<Int4LongRedactionRun>, HostedError> {
+        self.redact_int4_document_scheduled(model, source, planner, vocabulary, config,
+            pseudonyms, kernel, Some(prefill), cancellation)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn redact_int4_document_scheduled(&self, model: &ResidentInt4, source: String,
+        planner: Arc<SourceTaskPlanner>, vocabulary: Arc<ExtractionVocabulary>,
+        config: RedactConfig<Int4LongRedactionConfig>, pseudonyms: Option<RedactionPseudonyms>,
+        kernel: PackedInt4Kernel, prefill: Option<Int4PrefillLimits>, cancellation: CancellationToken)
+        -> Result<HostedOutput<Int4LongRedactionRun>, HostedError> {
         dispatch::preflight(self, config.native.run)?;
         if !Arc::ptr_eq(self.resources(), model.resources()) { return Err(HostedError::ResourceDomain); }
         redact_task::check_model(&config.ner_identity, model.model_identity()).map_err(redaction_error)?;
         let width = model.model_identity().group_width();
         let required = document_requirements(&config, source.len(), width,
             planner.tokenizer_digest(), *planner.template_digest())?;
+        let scratch_bytes = document_scratch_bytes(&config, required, prefill)?;
         let captured = input_bytes(&source, &config, pseudonyms.as_ref())?;
         let temporary_bytes = sum(&[document_temporary_bytes(&config)?, document_encoding_workspace(&planner)?])?;
         let run = config.native.run;
@@ -44,8 +67,7 @@ impl NlpEngine {
             let pseudonyms = pseudonym_context(input.value.pseudonyms.as_ref(), &config.request)?;
             let output = output_claim(&lease, config.detector.max_result_bytes, 0)?;
             let kv = Pending::reserve(&lease, MemoryClass::KvPages, required.kv_bytes)?;
-            let scratch = Pending::reserve(&lease, MemoryClass::ActivationScratch,
-                sum(&[required.rope_bytes, required.scratch_payload_bound, config.native.allocator_reserve_bytes])?)?;
+            let scratch = Pending::reserve(&lease, MemoryClass::ActivationScratch, scratch_bytes)?;
             let mut engine = allocate_native(kv, scratch, || {
                 StrictInt4Engine::new(&model.inner.loaded.value, config.native.context_tokens, Int4MemoryBudget {
                     max_kv_bytes: required.kv_bytes, max_rope_bytes: required.rope_bytes,
@@ -53,8 +75,12 @@ impl NlpEngine {
                 }).map(|engine| engine.with_kernel(kernel)).map_err(native_error)
             })?;
             let result = allocate(output, || {
-                let result = redactor.redact(&input.value.source, &config.request, pseudonyms.as_ref(),
-                    &mut engine.value, &input.value.vocabulary, control).map_err(document_error)?;
+                let result = match prefill {
+                    None => redactor.redact(&input.value.source, &config.request, pseudonyms.as_ref(),
+                        &mut engine.value, &input.value.vocabulary, control),
+                    Some(prefill) => redactor.redact_layer_major(&input.value.source, &config.request,
+                        pseudonyms.as_ref(), &mut engine.value, &input.value.vocabulary, prefill, control),
+                }.map_err(document_error)?;
                 redactor.verify_completed_with_control(&input.value.source, &config.request,
                     pseudonyms.as_ref().map(Pseudonyms::identity), &result, control).map_err(document_error)?;
                 validate_completed(&result, config, &input.value.source, width)?;
@@ -83,6 +109,15 @@ pub(super) fn document_error(error: Int4LongRedactionError) -> HostedError {
     }
 }
 fn invalid_result() -> HostedError { redaction_error(Int4RedactionError::InvalidResult) }
+
+fn document_scratch_bytes(config: &RedactConfig<Int4LongRedactionConfig>, required: Int4MemoryRequirement,
+    prefill: Option<Int4PrefillLimits>) -> Result<u64, HostedError> {
+    if prefill.is_some() && config.detector.mapping.reduction.map_batch_chunks != 1 {
+        return Err(HostedError::Limits("INT4 document redaction prefill requires serial chunk scheduling"));
+    }
+    prefill::with_extra_workspace(sum(&[required.rope_bytes, required.scratch_payload_bound,
+        config.native.allocator_reserve_bytes])?, prefill)
+}
 
 fn document_requirements(config: &RedactConfig<Int4LongRedactionConfig>, source_bytes: usize,
     width: usize, tokenizer: Sha256Digest, template: Sha256Digest)

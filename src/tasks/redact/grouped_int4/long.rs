@@ -6,7 +6,7 @@ use serde::Serialize;
 use crate::{
     canonjson, execution_identity::{ExecutionIdentity, Sha256Digest},
     native_engine::{constrained_int4, decode::{DecodeCancellationKind, DecodeStepControl},
-        strict_int4::{Int4ModelIdentity, Int4Work, StrictInt4Engine, STRICT_INT4_PROFILE}},
+        strict_int4::{prefill::Int4PrefillLimits, Int4ModelIdentity, Int4Work, StrictInt4Engine, STRICT_INT4_PROFILE}},
     tasks::{extract::ExtractionVocabulary, ir::{PlanContext, TaskBudget}, ner::{NerOptions, NER_TASK_VERSION},
         mapreduce::CHUNK_PROFILE, source_planning::{SourcePlanningLimits, SourceTaskPlanner, SourceTaskResult,
             grouped_int4::{Int4SourceError, long::{Int4SourceMapError, Int4SourceMapLimits,
@@ -219,9 +219,33 @@ impl<'p> Int4DocumentRedactor<'p> {
     pub fn redact<C: DecodeStepControl>(&self, source: &str, request: &RedactionRequest,
         pseudonyms: Option<&Pseudonyms<'_>>, engine: &mut StrictInt4Engine<'_>,
         vocabulary: &ExtractionVocabulary, control: &mut C) -> Result<Int4LongRedactionRun, Int4LongRedactionError> {
+        self.redact_scheduled(source, request, pseudonyms, engine, vocabulary, None, control)
+    }
+    /// Run bounded layer-major prompt rows for every original-source chunk and
+    /// every freshly planned edited-source verification chunk. One engine and
+    /// any attached numerical team retain the complete operation's allowances.
+    /// Independent chunk cohorts require their separate execution path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn redact_layer_major<C: DecodeStepControl>(&self, source: &str, request: &RedactionRequest,
+        pseudonyms: Option<&Pseudonyms<'_>>, engine: &mut StrictInt4Engine<'_>,
+        vocabulary: &ExtractionVocabulary, prefill: Int4PrefillLimits, control: &mut C)
+        -> Result<Int4LongRedactionRun, Int4LongRedactionError> {
+        self.redact_scheduled(source, request, pseudonyms, engine, vocabulary, Some(prefill), control)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn redact_scheduled<C: DecodeStepControl>(&self, source: &str, request: &RedactionRequest,
+        pseudonyms: Option<&Pseudonyms<'_>>, engine: &mut StrictInt4Engine<'_>,
+        vocabulary: &ExtractionVocabulary, prefill: Option<Int4PrefillLimits>, control: &mut C)
+        -> Result<Int4LongRedactionRun, Int4LongRedactionError> {
         poll(control)?;
+        if let Some(prefill) = prefill {
+            if self.config.mapping.reduction.map_batch_chunks != 1 {
+                return Err(RedactError::InvalidOptions.into());
+            }
+            prefill.validate().map_err(Int4RedactionError::from)?;
+        }
         check_engine(&self.identity, self.group_width, engine, self.config.per_chunk.max_kv_bytes)?;
-        self.run_pipeline(source, request, pseudonyms, &mut NativeDetection { engine, vocabulary, control })
+        self.run_pipeline(source, request, pseudonyms, &mut NativeDetection { engine, vocabulary, prefill, control })
     }
     fn run_pipeline<D: DetectionDriver>(&self, source: &str, request: &RedactionRequest,
         pseudonyms: Option<&Pseudonyms<'_>>, driver: &mut D) -> Result<Int4LongRedactionRun, Int4LongRedactionError> {
@@ -289,15 +313,18 @@ impl<'p> Int4DocumentRedactor<'p> {
     #[allow(clippy::too_many_arguments)]
     fn detect<'s, C: DecodeStepControl>(&self, source: &'s str, request: &RedactionRequest,
         engine: &mut StrictInt4Engine<'_>, vocabulary: &ExtractionVocabulary, accounting: &mut Accounting,
-        grounding: &mut GroundingBudget, control: &mut C)
+        grounding: &mut GroundingBudget, prefill: Option<Int4PrefillLimits>, control: &mut C)
         -> Result<(DetectedDocument<'s>, Int4LongRedactionStage), Int4LongRedactionError> {
         self.detect_with_map(source, request, accounting, grounding, control, |prepared, admitted, control| {
-            let mapped = prepared.execute_with_control(admitted, engine, vocabulary, control)?;
+            let mapped = match prefill {
+                None => prepared.execute_with_control(admitted, engine, vocabulary, control),
+                Some(prefill) => prepared.execute_layer_major_with_control(admitted, engine, vocabulary, prefill, control),
+            }?;
             check_engine(&self.identity, self.group_width, engine, self.config.per_chunk.max_kv_bytes)?;
             Ok(mapped)
         })
     }
-    /// Both native schedules enter the same whole-source detector, sealed map
+    /// All native schedules enter the same whole-source detector, sealed map
     /// proof, independent destructive-offset verification and stage ledger.
     /// No public callback can substitute a native map or authorize an edit.
     fn detect_with_map<'s, C: DecodeStepControl, F>(&self, source: &'s str, request: &RedactionRequest,
@@ -350,14 +377,15 @@ trait DetectionDriver {
         -> Result<(DetectedDocument<'s>, Int4LongRedactionStage), Int4LongRedactionError>;
 }
 struct NativeDetection<'a, 'w, C> {
-    engine: &'a mut StrictInt4Engine<'w>, vocabulary: &'a ExtractionVocabulary, control: &'a mut C,
+    engine: &'a mut StrictInt4Engine<'w>, vocabulary: &'a ExtractionVocabulary,
+    prefill: Option<Int4PrefillLimits>, control: &'a mut C,
 }
 impl<C: DecodeStepControl> DetectionDriver for NativeDetection<'_, '_, C> {
     fn checkpoint(&mut self) -> Result<(), Int4LongRedactionError> { poll(self.control) }
     fn detect<'s>(&mut self, recipe: &Int4DocumentRedactor<'_>, source: &'s str,
         request: &RedactionRequest, accounting: &mut Accounting, grounding: &mut GroundingBudget)
         -> Result<(DetectedDocument<'s>, Int4LongRedactionStage), Int4LongRedactionError> {
-        recipe.detect(source, request, self.engine, self.vocabulary, accounting, grounding, self.control)
+        recipe.detect(source, request, self.engine, self.vocabulary, accounting, grounding, self.prefill, self.control)
     }
 }
 fn require_clean(document: DetectedDocument<'_>, cap: u64) -> Result<(), Int4LongRedactionError> {

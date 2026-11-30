@@ -61,9 +61,8 @@ pub(super) fn definition() -> clap::Command {
         .mut_arg("max_result_bytes", |arg| arg.help("Complete final redaction and per-pass NER result byte ceiling"))
         .after_long_help("The standalone redact command accepts --input-encoding safe-bpe-v1 for lossless compact document tokens with template controls excluded. One nonrenewable tokenizer allowance spans original-source preflight, original execution planning and fresh edited-source verification. Pair-work flags constrain their total; byte and token totals are bounded by the declared per-pass peak times the admitted passes. Edited text must independently fit the same context and result envelope. Workspace is priced before key, document or model IO. Exhaustion returns no redacted result, without a reset or byte fallback. The exact encoding and cumulative limits are reported only when compact input is selected and enter the semantic policy digest. This changes prompt tokenization and does not claim unchanged model output, established detector recall or measured performance."))
 }
-/// Only the standalone operation owns bounded prompt prefill across both
-/// detector passes. Complete-document/corpus/job definitions retain their
-/// existing independent schedule admission.
+/// Standalone prompt scheduling is admitted across both detector passes.
+/// Complete-document/corpus/job definitions add their own whole-input limits.
 pub(super) fn one_off_definition() -> clap::Command {
     compute::definition(definition())
         .mut_arg("prefill_rows", |arg| arg.hide(false)
@@ -73,10 +72,6 @@ pub(super) fn one_off_definition() -> clap::Command {
 }
 
 impl RedactArgs {
-    pub(super) fn from_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
-        Ok(Self { source: source::SourceArgs::from_matches(matches)?,
-            flags: RedactionFlags::from_arg_matches(matches)? })
-    }
     pub(super) fn from_matches_with_prefill(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
         Ok(Self { source: source::SourceArgs::from_matches_with_prefill(matches)?,
             flags: RedactionFlags::from_arg_matches(matches)? })
@@ -125,19 +120,16 @@ impl RedactArgs {
         };
         Ok((policy, complete))
     }
-    fn validate_input(&self, args: &Int4Args, population_stdin: bool) -> Result<RedactLimits, CandidateError> {
-        let common = self.source.validate(args)?;
-        self.validate_redaction_input(args, population_stdin, common)
-    }
     // Complete-document owners keep one admitted team through original and
     // edited-source maps, including a whole resident corpus or job invocation.
-    // Their prompt schedule remains separate from the one-shot entrypoint.
-    fn validate_input_with_threads(&self, args: &Int4Args, population_stdin: bool)
+    // They price complete-operation compact encoding separately, while this
+    // byte baseline admits coordinator prompt scratch and worker buffers once.
+    fn validate_document_input(&self, args: &Int4Args, population_stdin: bool)
         -> Result<RedactLimits, CandidateError> {
-        if args.prefill()?.is_some() || !args.input_encoding.is_default() {
+        if !args.input_encoding.is_default() || self.source.selected_rows()?.is_some() {
             return Err(CandidateError::Arguments);
         }
-        let common = self.source.validate_batch_with_prefill(args)?;
+        let common = self.source.validate_population_with_threaded_prefill(args)?;
         self.validate_redaction_input(args, population_stdin, common)
     }
     fn validate_redaction_input(&self, args: &Int4Args, population_stdin: bool, mut common: Int4Limits)

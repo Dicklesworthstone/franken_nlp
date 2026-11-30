@@ -240,9 +240,10 @@ schema or compact input recipe. Physical counters do not establish speed,
 numerical parity or detector quality; the real-model comparison fixture remains
 a controller-only, ignored test until the required checkpoint executes it.
 
-These options describe the standalone one-context operation. The separately
-admitted INT4 `redact-document`, `redact-corpus` and retained-job routes keep
-their existing schedule restrictions. Embedders can call
+The complete-document `redact-document` route also supports these independent
+prompt and worker choices through every original and edited-source NER chunk;
+see the [long-document guide](candidate-document-redaction.md). Corpus and
+retained-job routes keep their separately admitted schedules. Embedders can call
 `NlpEngine::redact_int4_layer_major`, `redact_int4_with_threads` or
 `redact_int4_layer_major_with_threads`. Callers that already own an admitted
 native engine can use `Int4Redactor::redact_layer_major`.

@@ -1,6 +1,6 @@
 //! One native engine, complete preflight and independently verified lineage.
 use super::*;
-use crate::{native_engine::lmhead::NANBEIGE_VOCAB_SIZE,
+use crate::{native_engine::{lmhead::NANBEIGE_VOCAB_SIZE, strict_int4::prefill::Int4PrefillLimits},
     tasks::{keyphrases::KEYPHRASES_RANKING,
         summarize::{CitationGuarantee, SummarySemanticSupport}}};
 
@@ -36,17 +36,49 @@ impl<C: DecodeStepControl> SourceDriver for NativeDriver<'_, '_, '_, '_, C> {
     fn checkpoint(&mut self) -> Result<(), Int4SourceError> { checkpoint(self.control) }
     fn run(&mut self, plan: &PreparedInt4SourceTask, identity: &ExecutionIdentity)
         -> Result<Int4SourceTaskRun, Int4SourceError> {
+        self.run_scheduled(plan, identity, None)
+    }
+}
+impl<C: DecodeStepControl> NativeDriver<'_, '_, '_, '_, C> {
+    fn run_scheduled(&mut self, plan: &PreparedInt4SourceTask, identity: &ExecutionIdentity,
+        prefill: Option<Int4PrefillLimits>) -> Result<Int4SourceTaskRun, Int4SourceError> {
         if !self.clean() { return Err(Int4SourceError::InvalidResult); }
         let work = plan.planned_work();
-        let result = plan.execute_with_control(identity, self.engine, self.vocabulary, Int4JsonBudget {
+        let budget = Int4JsonBudget {
             native: Int4RunBudget::exact(work), json: JsonWorkBudget {
                 max_forward_positions: work.forward_positions, max_projected_logits: work.projected_logits,
                 max_kv_bytes: plan.max_kv_bytes(), max_total_mask_node_visits: self.limits.mask_visits_per_chunk,
                 mask_limits: self.limits.mask_limits,
             },
-        }, self.control)?;
+        };
+        let result = match prefill {
+            None => plan.execute_with_control(identity, self.engine, self.vocabulary, budget, self.control),
+            Some(prefill) => plan.execute_layer_major_with_control(identity, self.engine, self.vocabulary,
+                budget, prefill, self.control),
+        }?;
         if !self.clean() { return Err(Int4SourceError::InvalidResult); }
         Ok(result)
+    }
+}
+
+/// The ordinary serial driver remains shared by existing map consumers. This
+/// wrapper changes only the prompt schedule, retaining complete preflight,
+/// per-chunk verification and one native engine through the entire source.
+pub(super) struct PrefillDriver<'e, 'w, 'v, 'c, C> {
+    pub(super) native: NativeDriver<'e, 'w, 'v, 'c, C>,
+    pub(super) prefill: Int4PrefillLimits,
+}
+impl<C: DecodeStepControl> SourceDriver for PrefillDriver<'_, '_, '_, '_, C> {
+    fn capacity(&self) -> usize { self.native.capacity() }
+    fn group_width(&self) -> usize { self.native.group_width() }
+    fn clean(&self) -> bool { self.native.clean() }
+    fn check_model(&self, identity: &ExecutionIdentity) -> Result<(), Int4SourceError> {
+        self.native.check_model(identity)
+    }
+    fn checkpoint(&mut self) -> Result<(), Int4SourceError> { self.native.checkpoint() }
+    fn run(&mut self, plan: &PreparedInt4SourceTask, identity: &ExecutionIdentity)
+        -> Result<Int4SourceTaskRun, Int4SourceError> {
+        self.native.run_scheduled(plan, identity, Some(self.prefill))
     }
 }
 
@@ -95,6 +127,19 @@ impl PreparedInt4SourceMap<'_> {
         checkpoint(control)?;
         let limits = self.limits;
         self.execute_with_driver(admitted, NativeDriver { engine, vocabulary, control, limits })
+    }
+    /// Execute every exact source chunk with bounded layer-major prompt rows.
+    /// Chunks keep independent KV lifetimes and their existing native, mask and
+    /// grounding budgets. The caller owns the additional prefill reservation.
+    pub fn execute_layer_major_with_control<C: DecodeStepControl>(self, admitted: &[ExecutionIdentity],
+        engine: &mut StrictInt4Engine<'_>, vocabulary: &ExtractionVocabulary,
+        prefill: Int4PrefillLimits, control: &mut C) -> Result<Int4SourceMapRun, Int4SourceMapError> {
+        checkpoint(control)?;
+        prefill.validate().map_err(Int4JsonError::from).map_err(Int4SourceError::from)?;
+        let limits = self.limits;
+        self.execute_with_driver(admitted, PrefillDriver {
+            native: NativeDriver { engine, vocabulary, control, limits }, prefill,
+        })
     }
     pub(super) fn execute_with_driver<D: SourceDriver>(self, admitted: &[ExecutionIdentity], mut driver: D)
         -> Result<Int4SourceMapRun, Int4SourceMapError> {

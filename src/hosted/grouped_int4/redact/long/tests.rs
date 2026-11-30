@@ -78,6 +78,51 @@ fn document_exceeds_one_chunk_but_actual_group_and_full_resident_kv_still_bind()
 }
 
 #[test]
+fn document_prefill_reserves_one_exact_coordinator_peak_across_both_chunk_maps() {
+    for width in [32, 127, 128] {
+        let mut c = config(width); c.detector.mapping.reduction.map_batch_chunks = 1;
+        let required = check(&c, 256, width).unwrap();
+        let serial = sum(&[required.rope_bytes, required.scratch_payload_bound,
+            c.native.allocator_reserve_bytes]).unwrap();
+        assert_eq!(document_scratch_bytes(&c, required, None).unwrap(), serial);
+        for rows in [1, 4, 64] {
+            let extra = Int4PrefillLimits::required_extra_scratch_bytes(rows).unwrap();
+            let prefill = Int4PrefillLimits { max_batch_rows: rows, max_extra_scratch_bytes: extra + 1 };
+            for verify in [false, true] {
+                c.request.verify = verify;
+                for chunks in [1, 3, 256] {
+                    c.detector.mapping.chunks.max_chunks = chunks;
+                    assert_eq!(document_scratch_bytes(&c, required, Some(prefill)).unwrap(), serial + extra);
+                }
+            }
+        }
+    }
+    let _entry = NlpEngine::redact_int4_document_layer_major;
+}
+
+#[test]
+fn document_prefill_refuses_short_workspace_overflow_and_independent_chunk_cohorts() {
+    let mut c = config(32); c.detector.mapping.reduction.map_batch_chunks = 1;
+    let required = check(&c, 256, 32).unwrap();
+    let extra = Int4PrefillLimits::required_extra_scratch_bytes(4).unwrap();
+    for (rows, bytes) in [(0, u64::MAX), (65, u64::MAX), (4, extra - 1)] {
+        assert!(document_scratch_bytes(&c, required, Some(Int4PrefillLimits {
+            max_batch_rows: rows, max_extra_scratch_bytes: bytes,
+        })).is_err());
+    }
+    let prefill = Int4PrefillLimits { max_batch_rows: 4, max_extra_scratch_bytes: extra };
+    for chunks in [0, 2, 64, usize::MAX] {
+        c.detector.mapping.reduction.map_batch_chunks = chunks;
+        assert!(matches!(document_scratch_bytes(&c, required, Some(prefill)),
+            Err(HostedError::Limits("INT4 document redaction prefill requires serial chunk scheduling"))));
+    }
+    c.detector.mapping.reduction.map_batch_chunks = 1;
+    c.native.allocator_reserve_bytes = u64::MAX - required.rope_bytes - required.scratch_payload_bound;
+    assert_eq!(document_scratch_bytes(&c, required, None).unwrap(), u64::MAX);
+    assert!(document_scratch_bytes(&c, required, Some(prefill)).is_err());
+}
+
+#[test]
 fn task_profile_recipe_backend_and_assets_cannot_be_relabelled() {
     for axis in 0..5 {
         let mut c = config(127);

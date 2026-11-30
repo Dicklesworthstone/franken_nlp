@@ -77,21 +77,21 @@ pub(in crate::candidate_cli::int4) fn definition() -> clap::Command {
     serial_definition().arg(clap::Arg::new("cohort_chunks").long("cohort-chunks")
         .value_parser(clap::value_parser!(usize)).value_name("N")
         .help("Run up to N independent NER chunks together in BOTH stages (1..=64); admit the full window, never shrink or fall back"))
-        .after_long_help(format!("--compute-threads N instead keeps one persistent INT4 output-row team across every original-source chunk, the transactional edit, and every freshly partitioned verification chunk. Width 1 preserves serial execution; widths 2..64 admit one worker workspace and the process thread envelope before key/document/model IO. All native, mask, rule and grounding limits remain unchanged. Workers join before the complete guarded result and optional actual compute receipt can be published. Cannot combine with --cohort-chunks, --prefill-rows or selected output rows. Corpus and retained-job commands keep one team across their entire invocation; document and flush boundaries never create a new team. Physical worker count does not change semantic identity, and does not establish speed, NER quality or parity.\n\n{}", encoding::HELP))
+        .after_long_help(format!("--compute-threads N keeps one persistent INT4 output-row team across every original-source chunk, the transactional edit, and every freshly partitioned verification chunk. Width 1 preserves serial projections; widths 2..64 admit one worker workspace and the process thread envelope before key/document/model IO. Independently select --prefill-rows N for bounded layer-major prompt execution inside each chunk, including fresh verification; coordinator prompt scratch is additional to the worker workspace. All native, mask, rule and grounding limits remain unchanged. Workers join before the complete guarded result and optional actual compute receipt can be published. Cannot combine with --cohort-chunks or selected output rows. Corpus and retained-job commands keep one team across their entire invocation; document and flush boundaries never create a new team. Physical worker count and prompt rows do not change semantic identity, and do not establish speed, NER quality or parity.\n\n{}", encoding::HELP))
 }
 fn serial_definition() -> clap::Command {
-    encoding::definition(MappingFlags::augment_args(super::definition().name("redact-document")
+    prefill::definition(encoding::definition(MappingFlags::augment_args(super::definition().name("redact-document")
         .about("Redact a complete document with whole-source rules and native INT4 NER chunks")
         .long_about("Losslessly partition one complete UTF-8 document for source-grounded native INT4 NER while deterministic rules scan the WHOLE text, including patterns crossing neural chunk boundaries. Preflight every original chunk before the first forward. Independently rescan and lift all NER coordinates before one transactional edit. By default re-tokenize and re-partition the actual transformed bytes, then rerun the same NER/rule union. Both stages share five native work counters, mask work and independent verification pools; no allowance renews per chunk. Serial execution is the default. Explicit --cohort-chunks runs independent NER chunks in native cohorts in both stages, admitting the full declared window including the possible transformed-text peak; it never changes per-chunk KV authority or silently reduces the selected width. The result keeps separate physical cohort counters around the unchanged semantic redaction. Any failed chunk or residual detection publishes no redacted result. NER chunk boundaries may split entities; a clean declared-union scan does not establish recall or anonymity. Same mask/placeholder/full256-HMAC key contract as redact, with commitment checked before document IO. Source conversion and independently pinned snapshots share the actual-model path. No automatic download or backend fallback. Blocking IO observes the deadline cooperatively.")
         .mut_arg("input", |arg| arg.help("One complete UTF-8 document; '-' reads stdin unless stdin supplies the private key"))
         .mut_arg("max_input_bytes", |arg| arg.default_value("1048576").help("Maximum bytes of the COMPLETE original document"))
         .mut_arg("preparation_mib", |arg| arg.default_value("1024"))
         .mut_arg("max_mask_node_visits", |arg| arg.help("Per-chunk mask allowance; --max-total-mask-node-visits covers BOTH stages"))
-        .mut_arg("max_checkpoints", |arg| arg.help("Cooperative allowance for complete hosted planning, detection, editing and verification"))))
+        .mut_arg("max_checkpoints", |arg| arg.help("Cooperative allowance for complete hosted planning, detection, editing and verification")))))
 }
 impl DocumentArgs {
     pub(in crate::candidate_cli::int4) fn from_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
-        Ok(Self { redaction: RedactArgs::from_matches(matches)?, mapping: MappingFlags::from_arg_matches(matches)?,
+        Ok(Self { redaction: RedactArgs::from_matches_with_prefill(matches)?, mapping: MappingFlags::from_arg_matches(matches)?,
             cohort_chunks: matches.try_get_one::<usize>("cohort_chunks").ok().flatten().copied() })
     }
     pub(in crate::candidate_cli::int4) fn validate(&self, args: &Int4Args) -> Result<DocumentLimits, CandidateError> {
@@ -100,6 +100,7 @@ impl DocumentArgs {
     // Live and retained populations preserve the serial semantic result wire.
     // Only the standalone command publishes the physical cohort wrapper.
     fn validate_population(&self, args: &Int4Args, retained_input: bool) -> Result<DocumentLimits, CandidateError> {
+        if args.prefill()?.is_some() { return Err(CandidateError::Arguments); }
         self.validate_output(args, false, args.input.as_os_str() == "-" && !retained_input)
     }
     fn validate_output(&self, args: &Int4Args, cohort_envelope: bool, population_stdin: bool) -> Result<DocumentLimits, CandidateError> {
@@ -109,11 +110,10 @@ impl DocumentArgs {
         let mut baseline = args.clone();
         baseline.input_encoding = Default::default();
         let threaded = args.compute.threads() != 1;
-        if threaded && self.cohort_chunks.is_some() {
+        if self.cohort_chunks.is_some() && (threaded || args.prefill()?.is_some()) {
             return Err(CandidateError::Arguments);
         }
-        let short = if threaded { self.redaction.validate_input_with_threads(&baseline, population_stdin)? }
-            else { self.redaction.validate_input(&baseline, population_stdin)? };
+        let short = self.redaction.validate_document_input(&baseline, population_stdin)?;
         let mut common = short.common;
         let m = self.mapping;
         let encoding = m.encoding.limits(args, &m, common.result_bytes)?;

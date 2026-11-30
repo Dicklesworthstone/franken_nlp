@@ -365,24 +365,27 @@ run in this session. Shared physical-step counts are structural data, not a
 latency or throughput measurement. DSR compilation/tests, actual-model parity,
 NER quality and target-host performance remain pending.
 
-## Persistent numerical teams for INT4 document redaction
+## Bounded prompt prefill and persistent INT4 document workers
 
 The one-shot `source-int4 redact-document` command accepts
-`--compute-threads N`. Width one preserves serial execution; widths two
+`--compute-threads N` and independently selected `--prefill-rows M`. Width one preserves serial projections; widths two
 through 64 keep one numerical output-row team alive across every original
 NER chunk, transactional editing, and every newly partitioned verification
 chunk. The same native engine uses the selected checked integer kernel and
-resident weights throughout the operation.
+resident weights throughout the operation. Prompt rows from one through 64
+enable bounded layer-major prefill within each chunk, including every fresh
+verification chunk. Omitting prompt rows retains sequential prompt execution.
 
 ```sh
 fnlp candidate source-int4 redact-document report.txt \
   --snapshot ./model.int4 --expected-model-sha256 "$MODEL_SHA256" \
-  --memory-mib 24576 --compute-threads 4
+  --memory-mib 24576 --compute-threads 4 --prefill-rows 8
 ```
 
 The memory allowance remains illustrative. The CLI admits one reusable worker
-workspace and the process thread envelope before key, source, options or
-model IO. For width `N`, the configured process ceiling is `N + 1`: one
+workspace, coordinator prompt scratch, and the process thread envelope before
+key, source, options or model IO. Prompt and worker storage are separate
+reservations. For width `N`, the configured process ceiling is `N + 1`: one
 runtime thread, one coordinator, and `N - 1` worker children. Worker scratch
 does not multiply with chunk count or with the verification stage. Actual
 process RSS and OS thread-stack memory are not certified by this quote.
@@ -391,13 +394,15 @@ All five native work axes, mask visits, rule limits and both independent
 grounding pools retain their existing scopes. The transformed text still
 receives a fresh partition and detector scan under the remaining allowances.
 A new chunk or verification stage does not create a new team or renew work.
-The physical width does not change model, task, key or semantic identity.
+The physical width and prompt rows do not change model, task, key or semantic
+identity. Both schedules support compact `--input-encoding safe-bpe-v1` with
+the same one-operation tokenizer ledger and original input byte limit.
 
-Multiple workers cannot combine with any explicit `--cohort-chunks`,
-including a width of one. The CLI also refuses prompt prefill and selected
-output rows on this route. Unsupported widths and incompatible schedules
-refuse before private IO. The short `redact` command keeps its existing
-schedule. `redact-corpus` and `redact-job start|resume` also support a persistent
+Multiple workers or prompt prefill cannot combine with any explicit
+`--cohort-chunks`, including a width of one. Selected output rows remain
+unsupported on this route. Unsupported widths and incompatible schedules
+refuse before private IO. The short `redact` command supports the same
+independent prompt/worker choices. `redact-corpus` and `redact-job start|resume` also support a persistent
 team across their complete invocation; see the [corpus guide](candidate-redaction-corpus.md)
 and [job guide](candidate-redaction-jobs.md) for their population ownership,
 completion and immutable resume contracts.
@@ -410,20 +415,28 @@ responses omit it. These counters are not a throughput measurement, parity
 certificate or detector-quality claim. Residual detection and execution
 failure continue to prevent publication of a successful edited result.
 
-Embedding applications call `NlpEngine::redact_int4_document_with_threads`
+Embedding applications call `NlpEngine::redact_int4_document_layer_major`,
+`redact_int4_document_with_threads`, or
+`redact_int4_document_layer_major_with_threads`
 with the same source, planner, vocabulary, redaction configuration, optional
-pseudonym scope and kernel as the serial method, followed by explicit worker
-width and cancellation. It returns
-`HostedInt4TeamResult<Int4LongRedactionRun>`, retaining output ownership.
+pseudonym scope and kernel as the serial method, followed by the selected
+worker width and/or `Int4PrefillLimits`, then cancellation. Threaded methods
+return `HostedInt4TeamResult<Int4LongRedactionRun>`, retaining output ownership;
+serial-prefill results retain the ordinary `HostedOutput` guard.
 The host requires an installed thread envelope that can admit the selected
-width. `int4_task_team_workspace_bytes` quotes the additional worker scratch.
+width. `int4_chat_prefill_team_workspace_bytes` quotes the additional worker
+scratch for the declared prompt row capacity; coordinator prompt scratch is
+charged separately.
 The team dispatch joins every worker before returning the guarded result,
 including cancellation and error paths; the CLI retains it through complete
 serialization, writing and flushing.
 
 Source regression definitions cover command routing, incompatible schedules,
-one-workspace admission, process-thread capacity, typed failure handling and
-serial/parallel response framing. Model-present parity gates require the
+simultaneous prompt/worker admission, process-thread capacity, typed failure
+handling and serial/parallel response framing. The ignored model comparison
+covers serial, prefill, threaded and composed schedules, mask/placeholder/full256
+actions, verification opt-out and compact expanded-text verification.
+Model-present parity gates require the
 separately authorized execution environment. Compilation, executable tests,
 actual-model parity and performance remain **UNRUN** for this change.
 
