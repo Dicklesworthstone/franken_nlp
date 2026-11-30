@@ -125,7 +125,7 @@ fn competing_resume_cannot_publish_or_mutate_an_active_reconstruction() {
     contender.output = fixture.root.join("competing-final.fnlpq");
     let mut attempted = false;
     reconstruct_local_release_with_options(&owner, &LocalReconstructOptions::default(), |progress| {
-        if progress.phase == LocalReconstructPhase::Copy && !attempted {
+        if progress.phase == LocalReconstructPhase::Copy && progress.part_index.is_some() && !attempted {
             attempted = true;
             let before = fs::read(&owner.staging_output).unwrap();
             let result = reconstruct_local_release_with_options(

@@ -942,11 +942,16 @@ fn copy_remaining_parts(
         } else {
             partial.take().ok_or(PullError::StagingChanged("missing verified part suffix"))?
         };
-        loop {
+        let copied_before_part = progress.copied_bytes;
+        let integrity = loop {
             reconstruction_checkpoint(*progress, checkpoint)?;
-            let read = read_part_chunk(&mut source, &mut buffer, index, part, &mut part_bytes)?;
+            let read = match read_part_chunk(&mut source, &mut buffer, index, part, &mut part_bytes) {
+                Ok(bytes) => bytes,
+                Err(error @ PullError::PartLength { .. }) => break Err(error),
+                Err(error) => return Err(error),
+            };
             if read == 0 {
-                break;
+                break verify_part(index, part, part_bytes, hasher);
             }
             hasher.update(&buffer[..read]);
             let allowed = options.max_new_bytes
@@ -974,8 +979,31 @@ fn copy_remaining_parts(
                     artifact_bytes: manifest.artifact.bytes,
                 });
             }
+        };
+        if let Err(error) = integrity {
+            // A repaired source must be able to resume. Leave the invocation's
+            // original prefix and every earlier accepted part byte-for-byte
+            // intact, discarding only writes from this rejected source part.
+            if progress.copied_bytes > copied_before_part {
+                let expected = retained_bytes.checked_add(progress.copied_bytes)
+                    .ok_or(PullError::StagingChanged("copy length overflow before rollback"))?;
+                check_mutable_staging_file(staging)?;
+                let current = staging.metadata().map_err(|error| PullError::Publish {
+                    operation: "inspect rejected part staging", detail: error.to_string(),
+                })?.len();
+                if current != expected {
+                    return Err(PullError::StagingChanged("unexpected length before rejected part rollback"));
+                }
+                staging.set_len(part_start.max(retained_bytes)).map_err(|error| PullError::Publish {
+                    operation: "roll back rejected local part", detail: error.to_string(),
+                })?;
+                progress.copied_bytes = copied_before_part;
+                staging.sync_all().map_err(|error| PullError::Publish {
+                    operation: "sync rejected local part rollback", detail: error.to_string(),
+                })?;
+            }
+            return Err(error);
         }
-        verify_part(index, part, part_bytes, hasher)?;
         part_start = part_end;
     }
     let completed = retained_bytes.checked_add(progress.copied_bytes)
@@ -1351,6 +1379,83 @@ mod tests {
             &mut resumed, &mut |_| None,
         ).expect("finish remaining parts");
         assert_eq!(fs::read(&path).expect("read completed stage"), combined);
+    }
+
+    #[test]
+    fn rejected_fresh_part_retains_completed_parts_and_repaired_source_can_resume() {
+        let (root, manifest, combined) = transfer_fixture();
+        let path = root.join("fresh-corrupt-part.stage");
+        let source = root.join(&manifest.parts[2].name);
+        fs::write(&source, b"bad!!").unwrap();
+        let mut stage = open_staging(&path, false).unwrap();
+        let mut progress = transfer_progress(combined.len() as u64);
+        let result = copy_remaining_parts(&mut stage, &manifest, &root,
+            VerifiedPrefix { bytes: 0, partial: None }, &LocalReconstructOptions::default(),
+            &mut progress, &mut |_| None);
+        assert!(matches!(result, Err(PullError::PartDigest { part: 2, .. })));
+        assert_eq!(progress.copied_bytes, 7);
+        assert_eq!(fs::read(&path).unwrap(), combined[..7]);
+
+        fs::write(source, &combined[7..]).unwrap();
+        drop(stage);
+        let mut resumed = open_staging(&path, true).unwrap();
+        let mut progress = transfer_progress(combined.len() as u64);
+        let prefix = verify_retained_prefix(&mut resumed, &manifest,
+            PrefixSource::StagedCompleteParts(&root), 7, &mut [0; 2],
+            &mut progress, &mut |_| None).unwrap();
+        copy_remaining_parts(&mut resumed, &manifest, &root, prefix,
+            &LocalReconstructOptions::default(), &mut progress, &mut |_| None).unwrap();
+        assert_eq!(progress.copied_bytes, 5);
+        assert_eq!(fs::read(path).unwrap(), combined);
+    }
+
+    #[test]
+    fn newly_linked_stage_is_never_shortened_after_a_local_digest_rejection() {
+        let (root, manifest, combined) = transfer_fixture();
+        let path = root.join("rollback-alias.stage");
+        let published = root.join("concurrent-link");
+        fs::write(root.join(&manifest.parts[2].name), b"bad!!").unwrap();
+        let mut stage = open_staging(&path, false).unwrap();
+        let mut progress = transfer_progress(combined.len() as u64);
+        let mut linked = false;
+        let result = copy_remaining_parts(&mut stage, &manifest, &root,
+            VerifiedPrefix { bytes: 0, partial: None }, &LocalReconstructOptions::default(),
+            &mut progress, &mut |snapshot| {
+                if !linked && snapshot.copied_bytes == combined.len() as u64 {
+                    fs::hard_link(&path, &published).unwrap();
+                    linked = true;
+                }
+                None
+            });
+        assert!(linked);
+        assert!(matches!(result, Err(PullError::StagingChanged(_))));
+        assert_eq!(fs::read(path).unwrap(), b"abcDEFGbad!!");
+        assert_eq!(fs::read(published).unwrap(), b"abcDEFGbad!!");
+    }
+
+    #[test]
+    fn source_change_after_resume_authentication_rolls_back_only_the_new_suffix() {
+        for short in [false, true] {
+            let (root, manifest, combined) = transfer_fixture();
+            let path = root.join("partial-corrupt-part.stage");
+            let mut stage = open_staging(&path, false).unwrap();
+            stage.write_all(&combined[..8]).unwrap();
+            let mut progress = transfer_progress(combined.len() as u64);
+            let prefix = verify_retained_prefix(&mut stage, &manifest,
+                PrefixSource::StagedCompleteParts(&root), 8, &mut [0; 2],
+                &mut progress, &mut |_| None).unwrap();
+            let replacement: &[u8] = if short { b"hi" } else { b"hXXXl" };
+            fs::write(root.join(&manifest.parts[2].name), replacement).unwrap();
+            let result = copy_remaining_parts(&mut stage, &manifest, &root, prefix,
+                &LocalReconstructOptions::default(), &mut progress, &mut |_| None);
+            if short {
+                assert!(matches!(result, Err(PullError::PartLength { part: 2, .. })));
+            } else {
+                assert!(matches!(result, Err(PullError::PartDigest { part: 2, .. })));
+            }
+            assert_eq!(fs::read(path).unwrap(), combined[..8]);
+            assert_eq!(progress.copied_bytes, 0);
+        }
     }
 
     #[test]
