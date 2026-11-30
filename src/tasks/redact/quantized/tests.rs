@@ -62,12 +62,12 @@ fn ner(plan: &PreparedInt8SourceTask, text: &str, mention: &str) -> Int8SourceTa
 }
 struct Fake<'a, 'p> {
     recipe: &'a Int8Redactor<'p>, ledger: Ledger, seen: Vec<String>,
-    leak: bool, cancel_after: Option<usize>, corrupt: bool,
+    leak: bool, cancel_after: Option<usize>, first_cancellation: Option<DecodeCancellationKind>, corrupt: bool,
 }
 impl<'a, 'p> Fake<'a, 'p> {
     fn new(recipe: &'a Int8Redactor<'p>, verify: bool) -> Self {
         Self { recipe, ledger: Ledger::new(&recipe.config, verify).unwrap(), seen: vec![],
-            leak: false, cancel_after: None, corrupt: false }
+            leak: false, first_cancellation: None, cancel_after: None, corrupt: false }
     }
 }
 impl NerPass for Fake<'_, '_> {
@@ -89,8 +89,12 @@ impl NerPass for Fake<'_, '_> {
 }
 impl AccountedPass for Fake<'_, '_> {
     fn checkpoint(&mut self) -> Result<(), Int8RedactionError> {
-        if self.cancel_after.is_some_and(|n| self.seen.len() >= n) { Err(Int8RedactionError::Cancelled(DecodeCancellationKind::Deadline)) }
-        else { Ok(()) }
+        if self.cancel_after.is_some_and(|n| self.seen.len() >= n) {
+            if let Some(first) = self.first_cancellation.take() {
+                return Err(Int8RedactionError::Native(StrictInt8Error::Cancelled(first)));
+            }
+            Err(Int8RedactionError::Cancelled(DecodeCancellationKind::Deadline))
+        } else { Ok(()) }
     }
     fn ledger(&self) -> &Ledger { &self.ledger }
 }
@@ -391,5 +395,20 @@ fn compact_preparation_preserves_every_typed_stop_and_spent_tokenizer_work() {
         let after = compact.map_document_encoding_work().unwrap().unwrap();
         assert!(after.input_bytes() >= spent.input_bytes());
         assert!(after.pair_checks() >= spent.pair_checks());
+    }
+}
+
+#[test]
+fn native_cancellation_keeps_its_cause_if_the_outer_checkpoint_would_report_deadline() {
+    let p = planner();
+    let recipe = redactor(&p);
+    for (stage, cause) in [(1, DecodeCancellationKind::CostBudget), (2, DecodeCancellationKind::User)] {
+        let mut pass = Fake::new(&recipe, true);
+        pass.cancel_after = Some(stage);
+        pass.first_cancellation = Some(cause);
+        let error = recipe.run_pipeline("Alice", &RedactionRequest::default(), None, &mut pass).err().unwrap();
+        assert!(matches!(error, Int8RedactionError::Native(StrictInt8Error::Cancelled(original)) if original == cause));
+        assert_eq!(pass.seen.len(), stage);
+        assert_eq!(pass.checkpoint().unwrap_err().cancellation(), Some(DecodeCancellationKind::Deadline));
     }
 }

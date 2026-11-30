@@ -74,12 +74,12 @@ fn receipt(plan: &PreparedInt4SourceTask, source: &str, mention: &str) -> Int4So
 }
 struct FixturePass<'a, 'p> {
     recipe: &'a Int4Redactor<'p>, ledger: Ledger, seen: Vec<String>,
-    first_mention: &'static str, leak: bool, corrupt: bool, cancel_after: Option<usize>,
+    first_mention: &'static str, leak: bool, corrupt: bool, cancel_after: Option<usize>, first_cancellation: Option<DecodeCancellationKind>,
 }
 impl<'a, 'p> FixturePass<'a, 'p> {
     fn new(recipe: &'a Int4Redactor<'p>, verify: bool) -> Self {
         Self { recipe, ledger: Ledger::new(&recipe.config, verify).unwrap(), seen: Vec::new(),
-            first_mention: "Alice", leak: false, corrupt: false, cancel_after: None }
+            first_mention: "Alice", leak: false, corrupt: false, first_cancellation: None, cancel_after: None }
     }
 }
 impl NerPass for FixturePass<'_, '_> {
@@ -104,6 +104,9 @@ impl NerPass for FixturePass<'_, '_> {
 impl AccountedPass for FixturePass<'_, '_> {
     fn checkpoint(&mut self) -> Result<(), Int4RedactionError> {
         if self.cancel_after.is_some_and(|n| self.seen.len() >= n) {
+            if let Some(first) = self.first_cancellation.take() {
+                return Err(Int4RedactionError::Native(StrictInt4Error::Cancelled(first)));
+            }
             Err(Int4RedactionError::Cancelled(DecodeCancellationKind::Deadline))
         } else { Ok(()) }
     }
@@ -533,5 +536,20 @@ fn compact_preparation_preserves_every_typed_stop_and_spent_work() {
         let after = compact.map_document_encoding_work().unwrap().unwrap();
         assert!(after.input_bytes() >= spent.input_bytes());
         assert!(after.pair_checks() >= spent.pair_checks());
+    }
+}
+
+#[test]
+fn native_cancellation_keeps_its_cause_if_the_outer_checkpoint_would_report_deadline() {
+    let p = planner();
+    let recipe = redactor(&p, 127);
+    for (stage, cause) in [(1, DecodeCancellationKind::CostBudget), (2, DecodeCancellationKind::User)] {
+        let mut pass = FixturePass::new(&recipe, true);
+        pass.cancel_after = Some(stage);
+        pass.first_cancellation = Some(cause);
+        let error = recipe.run_pipeline("Alice", &RedactionRequest::default(), None, &mut pass).err().unwrap();
+        assert!(matches!(error, Int4RedactionError::Native(StrictInt4Error::Cancelled(original)) if original == cause));
+        assert_eq!(pass.seen.len(), stage);
+        assert_eq!(pass.checkpoint().unwrap_err().cancellation(), Some(DecodeCancellationKind::Deadline));
     }
 }

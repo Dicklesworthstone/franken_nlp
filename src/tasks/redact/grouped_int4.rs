@@ -198,7 +198,12 @@ impl<'p> Int4Redactor<'p> {
             return Err(RedactError::OutputBudget.into());
         }
         pass.checkpoint()?;
-        let result = pipeline::redact_with_profile(source, request, pseudonyms, pass, NerProfile::Int4);
+        // A native cancellation is already terminal. Polling again here can
+        // substitute a later deadline or parent cancellation for its cause.
+        let result = match pipeline::redact_with_profile(source, request, pseudonyms, pass, NerProfile::Int4) {
+            Err(PipelineError::Model(error)) if error.cancellation().is_some() => return Err(error),
+            other => other,
+        };
         pass.checkpoint()?;
         let mut result = result.map_err(Int4RedactionError::from)?;
         let ledger = pass.ledger();
