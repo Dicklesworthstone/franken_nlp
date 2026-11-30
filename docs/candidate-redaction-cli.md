@@ -136,6 +136,11 @@ Transformed byte admission is widened only up to the already priced result cap;
 exact native context checks remain independent. Complete-result size includes
 policy metadata and any opted-in coordinate map, not just edited text.
 
+Independent NER evidence checks share one allowance for entity fields, matched
+occurrences and scan steps across the original and edited text. Each rule scan
+runs before the corresponding NER forward, including on the expanded text.
+Exhausting either budget stops the request before it can publish edited text.
+
 Rule scans have a separately finite per-scan `--max-rule-work`. Detection and
 edit counts share `--max-detections` (4096 default, at most 16384). The hosted
 edit reserve (`--edit-reserve-mib`, 64 default) has a checked floor for region

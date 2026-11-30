@@ -45,13 +45,7 @@ impl<'s> Detections<'s> {
             if entity.text.is_empty() || entity.text.len() > text.len()
                 || entity.text.chars().count() > self.options.max_mention_scalars
                 || !self.options.types.contains(&entity.entity_type) { return Err(RedactError::InvalidNerEvidence); }
-            let spans = scan_occurrences(text, &entity.text, grounding).map_err(|error| match error {
-                crate::validation::grounded_fields::FieldGroundingError::AllocationRefused => RedactError::AllocationRefused,
-                crate::validation::grounded_fields::FieldGroundingError::WorkBudget => RedactError::WorkBudget,
-                crate::validation::grounded_fields::FieldGroundingError::MatchBudget
-                | crate::validation::grounded_fields::FieldGroundingError::FieldBudget => RedactError::DetectionBudget,
-                _ => RedactError::InvalidNerEvidence,
-            })?;
+            let spans = scan_occurrences(text, &entity.text, grounding)?;
             if spans.is_empty() || spans != entity.spans || entity.occurrence != (if spans.len() == 1 {
                 SourceOccurrence::Anchored } else { SourceOccurrence::Ambiguous }) { return Err(RedactError::InvalidNerEvidence); }
             if self.hits.len().checked_add(spans.len()).is_none_or(|n| n > self.max_detections) {

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     tasks::{extract::ExtractionGrounding, ir::ScoreSpace, ner::{EntityType, NerResult, NER_TASK_VERSION}},
     native_engine::hf_bf16_eager::HF_BF16_EAGER_PROFILE,
-    validation::grounded_fields::{GroundingBudget, SourceOccurrence, VerifiedSourceSpan, scan_occurrences},
+    validation::grounded_fields::{FieldGroundingError, GroundingBudget, SourceOccurrence, VerifiedSourceSpan, scan_occurrences},
 };
 use super::{Detection, Detector, PiiKind, RedactError, detectors::{RuleSet, RuleBudget, detect}};
 
@@ -44,6 +44,15 @@ pub struct DetectedDocument<'a> {
     pub(crate) model_types: BTreeSet<EntityType>,
     pub(crate) detection_count: usize,
 }
+/// Binds the deterministic scan to the same source and limits used for the
+/// subsequent model evidence. Scan admission can fail before a model forward.
+pub(super) struct RuleDetections<'s, 'r> {
+    source: &'s str,
+    rules: &'r RuleSet,
+    budget: RuleBudget,
+    hits: Vec<Detection>,
+}
+
 impl<'a> DetectedDocument<'a> {
     pub fn rules_only(source: &'a str, rules: &RuleSet, budget: RuleBudget) -> Result<Self, RedactError> {
         let hits = detect(source, rules, budget)?;
@@ -67,20 +76,35 @@ impl<'a> DetectedDocument<'a> {
         model_types: &BTreeSet<EntityType>, mut grounding: GroundingBudget,
         profile: NerProfile,
     ) -> Result<Self, RedactError> {
+        RuleDetections::scan(source, rules, budget)?.with_ner(result, model_types, &mut grounding, profile)
+    }
+
+    pub fn regions(&self) -> &[RedactionRegion] { &self.regions }
+    pub fn detection_count(&self) -> usize { self.detection_count }
+    pub fn model_types(&self) -> &BTreeSet<EntityType> { &self.model_types }
+}
+
+impl<'s, 'r> RuleDetections<'s, 'r> {
+    pub(super) fn scan(source: &'s str, rules: &'r RuleSet, budget: RuleBudget) -> Result<Self, RedactError> {
+        Ok(Self { source, rules, budget, hits: detect(source, rules, budget)? })
+    }
+
+    pub(super) fn with_ner(self, result: &NerResult, model_types: &BTreeSet<EntityType>,
+        grounding: &mut GroundingBudget, profile: NerProfile) -> Result<DetectedDocument<'s>, RedactError> {
+        let Self { source, rules, budget, mut hits } = self;
         if model_types.is_empty() || result.schema_version != 1
             || result.task_spec_version != NER_TASK_VERSION
             || result.numerics_profile != profile.label()
             || result.score_space != ScoreSpace::NotComputed
-            || result.grounding != ExtractionGrounding::SourceMembership
-            || result.entities.len() > grounding.max_fields {
+            || result.grounding != ExtractionGrounding::SourceMembership {
             return Err(RedactError::InvalidNerEvidence);
         }
-        let mut hits = detect(source, rules, budget)?;
+        grounding.max_fields = grounding.max_fields.checked_sub(result.entities.len())
+            .ok_or(RedactError::DetectionBudget)?;
         for entity in &result.entities {
             if entity.text.is_empty() || entity.text.len() > budget.max_input_bytes
                 || !model_types.contains(&entity.entity_type) { return Err(RedactError::InvalidNerEvidence); }
-            let spans = scan_occurrences(source, &entity.text, &mut grounding)
-                .map_err(|_| RedactError::InvalidNerEvidence)?;
+            let spans = scan_occurrences(source, &entity.text, grounding)?;
             let occurrence = if spans.len() == 1 { SourceOccurrence::Anchored } else { SourceOccurrence::Ambiguous };
             if spans != entity.spans || entity.occurrence != occurrence { return Err(RedactError::InvalidNerEvidence); }
             if hits.len().checked_add(spans.len()).is_none_or(|n| n > budget.max_detections) {
@@ -89,13 +113,20 @@ impl<'a> DetectedDocument<'a> {
             hits.try_reserve_exact(spans.len()).map_err(|_| RedactError::AllocationRefused)?;
             for span in spans { hits.push(Detection { kind: kind_for(entity.entity_type), detector: Detector::NerSourceV1, span }); }
         }
-        Ok(Self { source, regions: merge(&hits)?, detection_count: hits.len(),
+        Ok(DetectedDocument { source, regions: merge(&hits)?, detection_count: hits.len(),
             rule_set: rules.clone(), model_types: model_types.clone() })
     }
+}
 
-    pub fn regions(&self) -> &[RedactionRegion] { &self.regions }
-    pub fn detection_count(&self) -> usize { self.detection_count }
-    pub fn model_types(&self) -> &BTreeSet<EntityType> { &self.model_types }
+impl From<FieldGroundingError> for RedactError {
+    fn from(error: FieldGroundingError) -> Self {
+        match error {
+            FieldGroundingError::AllocationRefused => Self::AllocationRefused,
+            FieldGroundingError::WorkBudget => Self::WorkBudget,
+            FieldGroundingError::MatchBudget | FieldGroundingError::FieldBudget => Self::DetectionBudget,
+            FieldGroundingError::Shape | FieldGroundingError::Absent => Self::InvalidNerEvidence,
+        }
+    }
 }
 
 pub const fn kind_for(kind: EntityType) -> PiiKind {

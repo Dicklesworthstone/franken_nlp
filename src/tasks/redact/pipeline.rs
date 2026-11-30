@@ -5,7 +5,7 @@ use std::{collections::BTreeSet, error::Error, fmt};
 use serde::{Deserialize, Serialize};
 use crate::{tasks::ner::{EntityType, NerResult}, validation::grounded_fields::GroundingBudget};
 use super::{RedactError, actions::{ActionPolicy, EditBudget, RedactionResult, VerificationStatus, apply},
-    detectors::{RuleSet, RuleBudget}, pseudonym::Pseudonyms, union::{DetectedDocument, NerProfile, RedactionRegion}};
+    detectors::{RuleSet, RuleBudget}, pseudonym::Pseudonyms, union::{DetectedDocument, NerProfile, RedactionRegion, RuleDetections}};
 
 /// Static adapter contract, not a recipe/plugin execution hook. Each call must
 /// plan from the supplied source; the pipeline independently checks returned
@@ -50,6 +50,7 @@ pub struct RedactionRequest {
     pub rules: RuleSet,
     pub actions: ActionPolicy,
     pub rule_budget: RuleBudget,
+    /// Shared source-evidence allowance for the original and residual NER passes.
     pub grounding_budget: GroundingBudget,
     pub edit_budget: EditBudget,
     /// Rerun exactly the originally selected union; no implicit rules-only
@@ -89,22 +90,16 @@ pub(super) fn redact_with_profile<P: NerPass>(
     profile: NerProfile,
 ) -> Result<RedactionResult, PipelineError<P::Error>> {
     request.actions.check_key(pseudonyms)?;
-    request.rules.validate()?;
-    if source.len() > request.rule_budget.max_input_bytes { return Err(RedactError::InputBudget.into()); }
     let types = model.types().clone();
     if types.is_empty() { return Err(RedactError::InvalidOptions.into()); }
-    let first = model.run(source).map_err(PipelineError::Model)?;
-    if model.types() != &types { return Err(RedactError::InvalidNerEvidence.into()); }
-    let document = DetectedDocument::with_ner_profile(source, &request.rules, request.rule_budget, &first, &types, request.grounding_budget, profile)?;
-    drop(first);
+    let mut grounding = request.grounding_budget;
+    let document = detect_with_model(source, request, model, &types, &mut grounding, profile)?;
     let mut output = apply(&document, &request.actions, pseudonyms, request.edit_budget)?;
     drop(document);
     if request.verify {
         // Fresh source text goes through the model again. No old mention,
         // offset, or successful original-source receipt is reused.
-        let second = model.run(&output.text).map_err(PipelineError::Model)?;
-        if model.types() != &types { return Err(RedactError::InvalidNerEvidence.into()); }
-        let residual = DetectedDocument::with_ner_profile(&output.text, &request.rules, request.rule_budget, &second, &types, request.grounding_budget, profile)?;
+        let residual = detect_with_model(&output.text, request, model, &types, &mut grounding, profile)?;
         require_clean::<P::Error>(residual, request.edit_budget.max_output_bytes)?;
         output.verification = VerificationStatus::CleanDeclaredUnion;
     }
@@ -112,6 +107,15 @@ pub(super) fn redact_with_profile<P: NerPass>(
     output.check_size(request.edit_budget.max_output_bytes)?;
     Ok(output)
 }
+fn detect_with_model<'s, P: NerPass>(source: &'s str, request: &RedactionRequest, model: &mut P,
+    types: &BTreeSet<EntityType>, grounding: &mut GroundingBudget, profile: NerProfile,
+) -> Result<DetectedDocument<'s>, PipelineError<P::Error>> {
+    let rules = RuleDetections::scan(source, &request.rules, request.rule_budget)?;
+    let ner = model.run(source).map_err(PipelineError::Model)?;
+    if model.types() != types { return Err(RedactError::InvalidNerEvidence.into()); }
+    Ok(rules.with_ner(&ner, types, grounding, profile)?)
+}
+
 fn bind_request(output: &mut RedactionResult, request: &RedactionRequest) -> Result<(), RedactError> {
     // Public policy data only; never hash private source text for export.
     let binding = ("redact-pipeline-v1", output.policy_digest, request);
@@ -196,6 +200,45 @@ mod tests {
         assert!(!report.residuals.is_empty());
         let json = crate::canonjson::canonical_string(&report).unwrap();
         assert!(!json.contains("Alice")); assert!(!json.contains("text"));
+    }
+    #[test]
+    fn residual_ner_uses_only_the_remaining_source_evidence_allowance() {
+        let original = "Alice";
+        let edited = "[redacted:person]";
+        let scan_cost = |source: &str, mention: &str| 8 * (source.len() + mention.len() + 1) as u64;
+        let exact = GroundingBudget { max_fields: 2, max_matches: 2,
+            max_scan_steps: scan_cost(original, "Alice") + scan_cost(edited, "redacted") };
+        for (budget, expected) in [
+            (exact, None),
+            (GroundingBudget { max_fields: 1, ..exact }, Some(RedactError::DetectionBudget)),
+            (GroundingBudget { max_matches: 1, ..exact }, Some(RedactError::DetectionBudget)),
+            (GroundingBudget { max_scan_steps: exact.max_scan_steps - 1, ..exact }, Some(RedactError::WorkBudget)),
+        ] {
+            let mut m = model(); m.leak = true;
+            let request = RedactionRequest { grounding_budget: budget, ..RedactionRequest::default() };
+            let error = redact_with_ner(original, &request, None, &mut m).err().unwrap();
+            assert_eq!(m.seen, [original, edited]);
+            match expected {
+                None => assert!(matches!(error, PipelineError::Residual(_))),
+                Some(code) => assert!(matches!(error, PipelineError::Redaction(actual) if actual == code)),
+            }
+        }
+    }
+    #[test]
+    fn rule_admission_precedes_neural_inference_for_original_and_edited_bytes() {
+        let mut m = model();
+        let mut request = RedactionRequest::default();
+        request.rule_budget.max_detections = 0;
+        assert!(matches!(redact_with_ner("Alice", &request, None, &mut m),
+            Err(PipelineError::Redaction(RedactError::InvalidOptions))));
+        assert!(m.seen.is_empty());
+
+        // The first pass fits. Its replacement exceeds the input limit, so
+        // verification cannot start a second neural forward or return output.
+        request.rule_budget = RuleBudget { max_input_bytes: 5, ..RuleBudget::default() };
+        assert!(matches!(redact_with_ner("Alice", &request, None, &mut m),
+            Err(PipelineError::Redaction(RedactError::InputBudget))));
+        assert_eq!(m.seen, ["Alice"]);
     }
     #[test]
     fn model_failure_preserves_its_typed_cause() {
