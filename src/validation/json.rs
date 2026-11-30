@@ -3,7 +3,7 @@
 //! Deliberately do not route this through the grammar parser: the successful
 //! response gate needs an implementation that can disagree with grammar.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// Maximum significant decimal digits accepted by the validator.
@@ -382,9 +382,46 @@ pub(crate) struct JsonLocation {
     pub scalar_offset: usize,
 }
 
+/// Store each escaped pointer segment once per edge. Children share their
+/// parent's entry even when a long property name prefixes thousands of values.
+#[derive(Default)]
+pub(crate) struct JsonLocations {
+    nodes: Vec<LocationNode>,
+}
+
+struct LocationNode {
+    at: JsonLocation,
+    children: BTreeMap<Box<str>, usize>,
+}
+
+impl JsonLocations {
+    fn insert(&mut self, parent: Option<usize>, pointer: &str, at: JsonLocation) -> usize {
+        let id = self.nodes.len();
+        self.nodes.push(LocationNode { at, children: BTreeMap::new() });
+        if let Some(parent) = parent {
+            // Interior slashes in a key are already escaped as "~1".
+            let segment = pointer.rsplit('/').next().unwrap_or_default();
+            self.nodes[parent].children.insert(segment.into(), id);
+        }
+        id
+    }
+
+    /// Return the closest existing ancestor for missing required properties.
+    pub(super) fn nearest(&self, pointer: &str) -> Option<JsonLocation> {
+        let mut node = self.nodes.first()?;
+        if let Some(path) = pointer.strip_prefix('/') {
+            for segment in path.split('/') {
+                let Some(child) = node.children.get(segment) else { break };
+                node = &self.nodes[*child];
+            }
+        }
+        Some(node.at)
+    }
+}
+
 pub(crate) struct ParsedJson {
     pub value: JsonValue,
-    pub locations: BTreeMap<String, JsonLocation>,
+    pub locations: JsonLocations,
 }
 
 /// Parse one JSON document under the ordinary product bounds.
@@ -446,7 +483,7 @@ fn parse_json_bounded(
         limits,
         remaining_nodes,
         record_locations,
-        locations: BTreeMap::new(),
+        locations: JsonLocations::default(),
         location_cursor: JsonLocation { byte_offset: 0, scalar_offset: 0 },
         #[cfg(test)]
         location_scan_bytes: 0,
@@ -460,7 +497,7 @@ struct Parser<'a> {
     limits: JsonLimits,
     remaining_nodes: Option<usize>,
     record_locations: bool,
-    locations: BTreeMap<String, JsonLocation>,
+    locations: JsonLocations,
     // Parsing never backtracks. Count source scalars only between successive
     // value starts, rather than rescanning the whole prefix for every node.
     location_cursor: JsonLocation,
@@ -480,7 +517,7 @@ impl<'a> Parser<'a> {
 
     fn parse_document(mut self) -> Result<ParsedJson, JsonParseError> {
         self.skip_whitespace();
-        let value = self.parse_value(0, "$")?;
+        let value = self.parse_value(0, &mut String::new(), None)?;
         self.skip_whitespace();
         if self.offset != self.input.len() {
             return Err(self.error(
@@ -495,7 +532,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_value(&mut self, depth: usize, pointer: &str) -> Result<JsonValue, JsonParseError> {
+    fn parse_value(&mut self, depth: usize, pointer: &mut String, parent: Option<usize>) -> Result<JsonValue, JsonParseError> {
         if self.remaining_nodes == Some(0) {
             return Err(self.error(JsonParseErrorKind::Resource, pointer, "JSON node limit exceeded"));
         }
@@ -508,13 +545,13 @@ impl<'a> Parser<'a> {
             ));
         }
         self.skip_whitespace();
-        if self.record_locations {
+        let node = self.record_locations.then(|| {
             let location = self.current_location();
-            self.locations.entry(pointer.to_owned()).or_insert(location);
-        }
+            self.locations.insert(parent, pointer, location)
+        });
         match self.peek() {
-            Some(b'{') => self.parse_object(depth + 1, pointer),
-            Some(b'[') => self.parse_array(depth + 1, pointer),
+            Some(b'{') => self.parse_object(depth + 1, pointer, node),
+            Some(b'[') => self.parse_array(depth + 1, pointer, node),
             Some(b'"') => self.parse_string(pointer).map(JsonValue::String),
             Some(b't') => self.parse_literal("true", JsonValue::Boolean(true), pointer),
             Some(b'f') => self.parse_literal("false", JsonValue::Boolean(false), pointer),
@@ -531,11 +568,10 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_object(&mut self, depth: usize, pointer: &str) -> Result<JsonValue, JsonParseError> {
+    fn parse_object(&mut self, depth: usize, pointer: &mut String, parent: Option<usize>) -> Result<JsonValue, JsonParseError> {
         self.expect_byte(b'{', pointer)?;
         self.skip_whitespace();
         let mut entries = BTreeMap::new();
-        let mut seen = BTreeSet::new();
         if self.consume_byte(b'}') {
             return Ok(JsonValue::Object(entries));
         }
@@ -559,17 +595,19 @@ impl<'a> Parser<'a> {
                 ));
             }
             let key = self.parse_string(pointer)?;
-            let child_pointer = pointer_key(pointer, &key);
-            if !seen.insert(key.clone()) {
+            let parent_len = pointer.len();
+            push_pointer_key(pointer, &key);
+            if entries.contains_key(&key) {
                 return Err(self.error(
                     JsonParseErrorKind::DuplicateKey,
-                    &child_pointer,
+                    pointer,
                     "duplicate object key",
                 ));
             }
             self.skip_whitespace();
-            self.expect_byte(b':', &child_pointer)?;
-            let value = self.parse_value(depth, &child_pointer)?;
+            self.expect_byte(b':', pointer)?;
+            let value = self.parse_value(depth, pointer, parent)?;
+            pointer.truncate(parent_len);
             entries.insert(key, value);
             self.skip_whitespace();
             if self.consume_byte(b'}') {
@@ -580,7 +618,7 @@ impl<'a> Parser<'a> {
         Ok(JsonValue::Object(entries))
     }
 
-    fn parse_array(&mut self, depth: usize, pointer: &str) -> Result<JsonValue, JsonParseError> {
+    fn parse_array(&mut self, depth: usize, pointer: &mut String, parent: Option<usize>) -> Result<JsonValue, JsonParseError> {
         self.expect_byte(b'[', pointer)?;
         self.skip_whitespace();
         let mut values = Vec::new();
@@ -598,8 +636,11 @@ impl<'a> Parser<'a> {
                     ),
                 ));
             }
-            let child_pointer = pointer_index(pointer, values.len());
-            values.push(self.parse_value(depth, &child_pointer)?);
+            use std::fmt::Write as _;
+            let parent_len = pointer.len();
+            write!(pointer, "/{}", values.len()).expect("writing to a String");
+            values.push(self.parse_value(depth, pointer, parent)?);
+            pointer.truncate(parent_len);
             self.skip_whitespace();
             if self.consume_byte(b']') {
                 break;
@@ -900,27 +941,21 @@ impl<'a> Parser<'a> {
     ) -> JsonParseError {
         JsonParseError {
             kind,
-            pointer: pointer.to_owned(),
+            pointer: if pointer.is_empty() { "$" } else { pointer }.to_owned(),
             byte_offset: self.offset,
             reason: reason.into(),
         }
     }
 }
 
-fn pointer_key(parent: &str, key: &str) -> String {
-    let escaped = key.replace('~', "~0").replace('/', "~1");
-    if parent == "$" {
-        format!("/{escaped}")
-    } else {
-        format!("{parent}/{escaped}")
-    }
-}
-
-fn pointer_index(parent: &str, index: usize) -> String {
-    if parent == "$" {
-        format!("/{index}")
-    } else {
-        format!("{parent}/{index}")
+fn push_pointer_key(pointer: &mut String, key: &str) {
+    pointer.push('/');
+    for ch in key.chars() {
+        match ch {
+            '~' => pointer.push_str("~0"),
+            '/' => pointer.push_str("~1"),
+            ch => pointer.push(ch),
+        }
     }
 }
 
@@ -941,9 +976,9 @@ mod tests {
             ("/é~1~0/3", input.find("[]").unwrap()),
             ("/last", input.find("false").unwrap()),
         ];
-        assert_eq!(parsed.locations.len(), expected.len());
+        assert_eq!(parsed.locations.nodes.len(), expected.len());
         for (pointer, byte_offset) in expected {
-            assert_eq!(parsed.locations[pointer], JsonLocation {
+            assert_eq!(parsed.locations.nearest(pointer).unwrap(), JsonLocation {
                 byte_offset,
                 scalar_offset: input[..byte_offset].chars().count(),
             });
@@ -963,16 +998,16 @@ mod tests {
             limits: JsonLimits::default(),
             remaining_nodes: None,
             record_locations: true,
-            locations: BTreeMap::new(),
+            locations: JsonLocations::default(),
             location_cursor: JsonLocation { byte_offset: 0, scalar_offset: 0 },
             location_scan_bytes: 0,
         };
-        parser.parse_value(0, "$").unwrap();
+        parser.parse_value(0, &mut String::new(), None).unwrap();
         assert_eq!(parser.offset, input.len());
-        assert_eq!(parser.locations.len(), count + 1);
+        assert_eq!(parser.locations.nodes.len(), count + 1);
         for index in 0..count {
             let byte_offset = 1 + padding.len() + 2 * index;
-            assert_eq!(parser.locations[&format!("/{index}")], JsonLocation {
+            assert_eq!(parser.locations.nearest(&format!("/{index}")).unwrap(), JsonLocation {
                 byte_offset,
                 scalar_offset: byte_offset,
             });
@@ -986,6 +1021,23 @@ mod tests {
         assert_eq!(parser.location_scan_bytes, input.len());
         assert_eq!(parser.current_location(), end);
         assert_eq!(parser.location_scan_bytes, input.len());
+    }
+
+    #[test]
+    fn a_wide_array_shares_its_ancestor_key_and_preserves_missing_field_locations() {
+        let key = "é~/".repeat(256);
+        let width = 256;
+        let input = format!(r#"{{"{key}":[{}]}}"#, vec!["{}"; width].join(","));
+        let parsed = parse_json_with_locations(&input).unwrap();
+        let mut prefix = String::new();
+        push_pointer_key(&mut prefix, &key);
+        let bytes: usize = parsed.locations.nodes.iter()
+            .flat_map(|node| node.children.keys()).map(|key| key.len()).sum();
+        assert_eq!(bytes, prefix.len() - 1 + (0..width).map(|i| i.to_string().len()).sum::<usize>());
+        let last = parsed.locations.nearest(&format!("{prefix}/255/missing")).unwrap();
+        let offset = input.rfind("{}").unwrap();
+        assert_eq!(last.byte_offset, offset);
+        assert_eq!(last.scalar_offset, input[..offset].chars().count());
     }
 
     #[test]
@@ -1039,7 +1091,7 @@ mod tests {
         let input = r#"{"long/private~key":[{"n":12345678901234567890123456789012345678},null]}"#;
         let limits = JsonLimits::default();
         let parsed = parse_json_bounded(input, limits, Some(5), false).unwrap();
-        assert!(parsed.locations.is_empty());
+        assert!(parsed.locations.nodes.is_empty());
         assert_eq!(parsed.value, parse_json(input).unwrap());
         assert_eq!(parse_json_with_node_limit(input, limits, 4).unwrap_err().kind(), JsonParseErrorKind::Resource);
         assert_eq!(parse_json_with_node_limit("null", limits, 0).unwrap_err().kind(), JsonParseErrorKind::Resource);
@@ -1064,8 +1116,8 @@ mod tests {
         let input = r#"{"é":[1.00,12345678901234567890123456789012345678,"上海"]}"#;
         let located = parse_json_with_locations(input).unwrap();
         assert_eq!(parse_json_with_limits(input, JsonLimits::default()).unwrap(), located.value);
-        assert_eq!(located.locations.len(), 5);
-        assert!(located.locations.contains_key("/é/2"));
+        assert_eq!(located.locations.nodes.len(), 5);
+        assert_eq!(located.locations.nearest("/é/2").unwrap().byte_offset, input.find('上').unwrap() - 1);
         for malformed in [r#"{"é":[0,]}"#, r#"{"x":1,"x":2}"#, "1e309", "[null] trailing"] {
             let value_error = parse_json_with_limits(malformed, JsonLimits::default()).unwrap_err();
             let located_error = parse_json_with_locations(malformed).err().unwrap();
