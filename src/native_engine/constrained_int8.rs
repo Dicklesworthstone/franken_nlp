@@ -146,7 +146,7 @@ pub(crate) fn check_profile(identity: &ExecutionIdentity) -> Result<(), Int8Json
     }
     Ok(())
 }
-fn check_model(identity: &ExecutionIdentity, source: &ArtifactIdentity) -> Result<(), Int8JsonError> {
+pub(crate) fn check_model(identity: &ExecutionIdentity, source: &ArtifactIdentity) -> Result<(), Int8JsonError> {
     check_profile(identity)?;
     if source.model_id != "Nanbeige4.2-3B" || source.revision != identity.source_revision
         || source.recipe_id != identity.quant_recipe
