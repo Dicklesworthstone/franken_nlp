@@ -225,7 +225,7 @@ fn sampler_policy_storage_and_identity_fail_before_allocation_or_model_entry() {
     for axis in 0..6 {
         let mut s = sampling();
         match axis { 0 => s.temperature_milli = 0, 1 => s.temperature_milli = 100_001,
-            2 => s.top_k = Some(0), 3 => s.top_k = Some(MAX_TOP_K + 1),
+            2 => s.top_k = Some(0), 3 => s.top_k = Some(NANBEIGE_VOCAB_SIZE + 1),
             4 => s.top_p_ppm = 0, _ => s.top_p_ppm = 1_000_001 }
         assert!(s.validate().is_err());
         assert!(Sampled::new(&identity(), &[1], &p, &o, &s, u64::MAX).is_err());

@@ -273,7 +273,9 @@ There is no parse repair or retry with a different seed.
 Grammar legality and control-token exclusions are applied before temperature,
 top-k and top-p sampling. Temperature uses thousandths; nucleus probability
 uses millionths. With no `--top-k`, nucleus sampling covers the complete legal
-vocabulary. Explicit top-k accepts 1 through 20. Default temperature is 1000
+vocabulary. Explicit top-k accepts 1 through 166144. Widths through 20 use the
+stack sampler. Larger widths retain at most k legal tokens before applying
+top-p. Default temperature is 1000
 and default top-p is 1000000.
 
 The single-document output protocol is `fnlp-candidate-int4-sentiment-sampled-v1`. Its `output`

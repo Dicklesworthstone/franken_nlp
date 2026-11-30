@@ -9,7 +9,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 use crate::native_engine::{
     generation::{GenerationError, GenerationOptions, GenerationSampling, policy},
-    sampler::{MAX_TOP_K, SAMPLER_VERSION, StableRequestKey},
+    sampler::{SAMPLER_VERSION, StableRequestKey},
     strict_int8::prefill::Int8PrefillLimits,
 };
 
@@ -55,7 +55,7 @@ impl Int8JsonSamplingOptions {
     pub fn validate(&self) -> Result<(), Int8JsonError> {
         if !(1..=100_000).contains(&self.temperature_milli)
             || !(1..=1_000_000).contains(&self.top_p_ppm)
-            || self.top_k.is_some_and(|k| !(1..=MAX_TOP_K).contains(&k)) {
+            || self.top_k.is_some_and(|k| !(1..=NANBEIGE_VOCAB_SIZE).contains(&k)) {
             return Err(JsonDecodeError::InvalidRequest("JSON sampling temperature, top-k or top-p").into());
         }
         Ok(())

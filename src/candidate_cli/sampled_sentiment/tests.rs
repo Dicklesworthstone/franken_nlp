@@ -167,7 +167,7 @@ fn explicit_policy_is_preserved_and_out_of_range_sampling_is_never_clamped() {
         let mut invalid = super::tests::command(&[]);
         match axis {
             0 => invalid.temperature_milli = 100_001,
-            1 => invalid.top_k = Some(crate::native_engine::sampler::MAX_TOP_K + 1),
+            1 => invalid.top_k = Some(crate::native_engine::lmhead::NANBEIGE_VOCAB_SIZE + 1),
             2 => invalid.top_p_ppm = 0,
             _ => invalid.max_new_tokens = 1025,
         }

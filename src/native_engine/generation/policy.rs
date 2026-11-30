@@ -1,6 +1,6 @@
 //! Ordered processor stack and the existing pinned top-k/nucleus sampler.
 use super::*;
-use crate::native_engine::sampler::{DrawAddress, MAX_TOP_K, Nucleus, NucleusToken, TopK,
+use crate::native_engine::sampler::{DrawAddress, MAX_TOP_K, Nucleus, NucleusToken, TopK, WideTopK,
     SamplerError, SamplingCheckpoints, addressed_uniform};
 
 pub(super) fn validate(p: &GenerationOptions, limits: GenerationLimits) -> Result<(), GenerationError> {
@@ -24,7 +24,7 @@ pub(super) fn validate(p: &GenerationOptions, limits: GenerationLimits) -> Resul
     }
     if let GenerationSampling::Seeded { temperature_milli, top_k, top_p_ppm, .. } = &p.sampling {
         if !(1..=100_000).contains(temperature_milli) || !(1..=1_000_000).contains(top_p_ppm)
-            || top_k.is_some_and(|k| !(1..=MAX_TOP_K).contains(&k)) {
+            || top_k.is_some_and(|k| !(1..=NANBEIGE_VOCAB_SIZE).contains(&k)) {
             return Err(GenerationError::Contract("temperature, top-k or top-p"));
         }
     }
@@ -43,6 +43,13 @@ fn tracks_frequencies(p: &GenerationOptions) -> bool {
     p.repetition_penalty_milli != 1000 || p.presence_penalty_milli != 0 || p.frequency_penalty_milli != 0
 }
 
+fn wide_top_k(p: &GenerationOptions) -> usize {
+    match &p.sampling {
+        GenerationSampling::Seeded { top_k: Some(k), .. } if *k > MAX_TOP_K => *k,
+        _ => 0,
+    }
+}
+
 /// Generation binds the complete processor policy before allocating a cursor.
 /// Raw model logits and result storage are accounted for by the native caller.
 pub(super) fn generation_workspace_bytes(p: &GenerationOptions) -> Result<u64, GenerationError> {
@@ -51,14 +58,15 @@ pub(super) fn generation_workspace_bytes(p: &GenerationOptions) -> Result<u64, G
         per_row += size_of::<u32>() + size_of::<f32>() + size_of::<NucleusToken>();
     }
     // The fixed allowance covers the bounded top-k heap, ranked copy and
-    // at most MAX_TOP_K restricted nucleus entries when top-k is enabled.
+    // at most MAX_TOP_K restricted nucleus entries on the stack-heap path.
     (NANBEIGE_VOCAB_SIZE as u64).checked_mul(per_row as u64)
+        .and_then(|bytes| bytes.checked_add(WideTopK::workspace_bytes(wide_top_k(p))?))
         .and_then(|bytes| bytes.checked_add(4096)).ok_or(GenerationError::Limit("sampler accounting"))
 }
 
 pub(in crate::native_engine) struct Workspace {
     counts: Vec<u32>, ids: Vec<u32>, logits: Vec<f32>, last_selected_id: Option<u32>,
-    greedy_best: Option<(u32, f32)>, bounded_top: TopK,
+    greedy_best: Option<(u32, f32)>, bounded_top: TopK, wide_top: WideTopK,
 }
 impl Workspace {
     pub(in crate::native_engine) fn for_generation(prompt: &[u32], p: &GenerationOptions) -> Result<Self, GenerationError> {
@@ -70,7 +78,8 @@ impl Workspace {
         let mut counts = reserved(frequency_rows)?;
         counts.resize(frequency_rows, 0_u32);
         let mut result = Self { counts, ids: reserved(sampled_rows)?,
-            logits: reserved(sampled_rows)?, last_selected_id: None, greedy_best: None, bounded_top: TopK::empty() };
+            logits: reserved(sampled_rows)?, last_selected_id: None, greedy_best: None, bounded_top: TopK::empty(),
+            wide_top: WideTopK::new(wide_top_k(p)).map_err(sampler_error)? };
         for &id in prompt { result.commit(id)?; }
         Ok(result)
     }
@@ -134,7 +143,7 @@ impl Workspace {
     /// before finishing; this private seam never invents absent logits.
     pub(in crate::native_engine) fn begin_legal_rows(&mut self) {
         self.ids.clear(); self.logits.clear(); self.last_selected_id = None; self.greedy_best = None;
-        self.bounded_top.clear();
+        self.bounded_top.clear(); self.wide_top.clear();
     }
 
     /// Append a bounded projection block through the SAME ordered arithmetic
@@ -182,6 +191,10 @@ impl Workspace {
             return Ok(());
         }
         if let GenerationSampling::Seeded { top_k: Some(k), .. } = &p.sampling {
+            if *k > MAX_TOP_K {
+                self.wide_top.offer(id, processed);
+                return Ok(());
+            }
             return self.bounded_top.offer(id as usize, processed, *k).map_err(sampler_error);
         }
         // Compact IDs remain increasing, preserving the pinned sampler's
@@ -193,7 +206,7 @@ impl Workspace {
     /// Select only after the complete exact legal set has been projected.
     /// No native block, cap or physical schedule enters the addressed draw.
     pub(in crate::native_engine) fn finish_legal_rows_with_control<C: DecodeStepControl + ?Sized>(
-        &self, p: &GenerationOptions, key: StableRequestKey, sample_index: u64, step: usize,
+        &mut self, p: &GenerationOptions, key: StableRequestKey, sample_index: u64, step: usize,
         control: &mut C) -> Result<u32, GenerationError> {
         checkpoint(control, step)?;
         let selected = match &p.sampling {
@@ -203,6 +216,13 @@ impl Workspace {
                 let uniform = addressed_uniform(Seed256::from(*effective_seed), key,
                     DrawAddress::new(sample_index, step as u64, 0));
                 let p = f64::from(*top_p_ppm) / 1_000_000.0;
+                if top_k.is_some_and(|k| k > MAX_TOP_K) {
+                    let id = self.wide_top.select(p, uniform, control, step).map_err(|error| match error {
+                        SamplerError::EmptyLogits => GenerationError::NoLegalToken,
+                        other => sampler_error(other),
+                    })?;
+                    return u32::try_from(id).map_err(|_| GenerationError::InvalidLogits);
+                }
                 if top_k.is_some() {
                     let ranked = self.bounded_top.ranked_copy();
                     if ranked.as_slice().is_empty() { return Err(GenerationError::NoLegalToken); }
@@ -217,7 +237,7 @@ impl Workspace {
         self.ids.get(selected).copied().ok_or(GenerationError::InvalidLogits)
     }
     #[cfg(test)]
-    fn finish_legal_rows(&self, p: &GenerationOptions, key: StableRequestKey,
+    fn finish_legal_rows(&mut self, p: &GenerationOptions, key: StableRequestKey,
         sample_index: u64, step: u64) -> Result<u32, GenerationError> {
         self.finish_legal_rows_with_control(p, key, sample_index,
             usize::try_from(step).map_err(|_| GenerationError::Limit("decode step"))?, &mut Continue)
@@ -425,6 +445,48 @@ mod tests {
             }
             assert_eq!((workspace.ids.capacity(), workspace.logits.capacity()), (0, 0));
         } }
+    }
+
+    #[test]
+    fn wide_top_k_matches_sorted_legal_rows_and_its_admission_quote() {
+        let raw: Vec<_> = (0..511).map(|i| ((i * 31) % 13) as f32 - 6.0).collect();
+        let seed = [37; 32];
+        let key = StableRequestKey::from_canonical_digest([2; 32]);
+        for k in [21, 64, 512, NANBEIGE_VOCAB_SIZE] {
+            let mut ranked: Vec<_> = (0..raw.len()).filter(|i| i % 3 != 1).collect();
+            ranked.sort_unstable_by(|&a, &b| raw[b].total_cmp(&raw[a]).then(a.cmp(&b)));
+            ranked.truncate(k);
+            let logits: Vec<_> = ranked.iter().map(|&id| raw[id]).collect();
+            for ppm in [1, 730_000, 1_000_000] {
+                let mut options = GenerationOptions::greedy(1, 10, 0);
+                options.sampling = GenerationSampling::Seeded { effective_seed: seed,
+                    temperature_milli: 1000, top_k: Some(k), top_p_ppm: ppm };
+                let bytes = generation_workspace_bytes(&options).unwrap();
+                assert_eq!(bytes, 4096 + WideTopK::workspace_bytes(k).unwrap());
+                assert!(bytes <= workspace_bytes().unwrap());
+                assert!(options.validate(GenerationLimits { max_sampler_bytes: bytes, ..Default::default() }).is_ok());
+                assert!(options.validate(GenerationLimits { max_sampler_bytes: bytes - 1, ..Default::default() }).is_err());
+                let mut ws = Workspace::for_generation(&[], &options).unwrap();
+                let nucleus = Nucleus::exact_top_p(&logits, f64::from(ppm) / 1_000_000.0).unwrap();
+                for sample in 0..16 {
+                    let u = addressed_uniform(Seed256::from(seed), key, DrawAddress::new(sample, 0, 0));
+                    // With p=1 the frozen top-k path uses normalized weights
+                    // directly. For p<1 it renormalizes the retained nucleus.
+                    let index = if ppm == 1_000_000 {
+                        let mut mass = 0.0;
+                        nucleus.as_slice().iter().position(|entry| {
+                            mass += entry.probability();
+                            u < mass
+                        }).unwrap_or(ranked.len() - 1)
+                    } else {
+                        nucleus.select_uniform(u).unwrap()
+                    };
+                    let actual = ws.select_legal(&raw, &options, key, sample, 0, |id| id % 3 != 1).unwrap();
+                    assert_eq!(actual as usize, ranked[index]);
+                }
+                assert!(matches!(ws.select_legal(&raw, &options, key, 0, 0, |_| false), Err(GenerationError::NoLegalToken)));
+            }
+        }
     }
 
     #[test]

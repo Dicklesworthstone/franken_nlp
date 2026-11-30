@@ -12,6 +12,9 @@ use sha2::{Digest, Sha256};
 
 use super::{decode::{DecodeCancellationKind, DecodeStepControl}, lmhead};
 
+mod wide_top_k;
+pub(crate) use wide_top_k::WideTopK;
+
 /// Version of the frozen draw, ranking, and interval rules in this module.
 pub const SAMPLER_VERSION: &str = "fnlp-sampler-v1";
 /// The Nanbeige sampling preset's bounded selection width.

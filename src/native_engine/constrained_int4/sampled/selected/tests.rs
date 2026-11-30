@@ -140,7 +140,7 @@ fn original_ids_and_exact_nucleus_survive_multiple_projection_blocks() {
     let mut mask = DenseTokenMask::empty(100);
     for id in 1..100 { mask.set_legal(id).unwrap(); }
     let row = vec![0.0; 100];
-    for top_k in [None, Some(1), Some(MAX_TOP_K)] { for p_ppm in [1, 600_000, 1_000_000] {
+    for top_k in [None, Some(1), Some(crate::native_engine::sampler::MAX_TOP_K), Some(43)] { for p_ppm in [1, 600_000, 1_000_000] {
         for sample_index in 0..12 {
             let s = JsonSamplingOptions { sample_index, top_k, top_p_ppm: p_ppm, ..sampling() };
             let mut full = Sampled::new(&identity(), &[1], &p, &o, &s, json_sampling_workspace_bytes().unwrap()).unwrap();
