@@ -194,6 +194,29 @@ fn receipt_requires_every_identity_and_serializes_canonically() {
         Err(ConverterError::ReceiptParse { .. })
     ));
 
+    let empty_output = ConversionReceipt {
+        final_disk_bytes: 0,
+        measured_disk_bytes: 0,
+        output_len: 0,
+        ..receipt.clone()
+    };
+    assert_eq!(
+        empty_output.canonical_json(),
+        Err(ConverterError::ReceiptField {
+            field: "output_len",
+            detail: "must be non-zero for a completed artifact".to_owned(),
+        })
+    );
+    // Simulate a retained historical or externally supplied receipt without
+    // passing through the writer's validation. Parsing must enforce the same
+    // nonempty completion boundary.
+    let empty_json = franken_nlp::canonjson::canonical_string(&empty_output)
+        .expect("serialize hostile empty-artifact receipt");
+    assert!(matches!(
+        ConversionReceipt::parse_canonical_json(&empty_json),
+        Err(ConverterError::ReceiptField { field: "output_len", .. })
+    ));
+
     let undersized_disk = ConversionReceipt {
         output_len: 21,
         measured_disk_bytes: 21,

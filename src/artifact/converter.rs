@@ -1549,6 +1549,12 @@ impl ConversionReceipt {
                 detail: "must not exceed measured_peak_rss_bytes".to_owned(),
             });
         }
+        if self.output_len == 0 {
+            return Err(ConverterError::ReceiptField {
+                field: "output_len",
+                detail: "must be non-zero for a completed artifact".to_owned(),
+            });
+        }
         if self.measured_disk_bytes != self.output_len {
             return Err(ConverterError::ReceiptField {
                 field: "measured_disk_bytes",

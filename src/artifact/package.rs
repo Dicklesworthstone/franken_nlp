@@ -131,9 +131,17 @@ pub enum PackageError {
 /// Return the exact number of fixed-size v1 release parts for an artifact.
 ///
 /// This is a non-mutating preflight surface used by release tooling and the
-/// integration harness.  It applies the same 64-part cap as [`package_model`]
-/// before any file is opened or staging directory is created.
+/// integration harness. It rejects empty artifacts and applies the same
+/// 64-part cap as [`package_model`] before any file is opened or staging
+/// directory is created.
 pub fn release_part_count(artifact_bytes: u64) -> Result<usize, PackageError> {
+    if artifact_bytes == 0 {
+        return Err(PackageError::Integrity {
+            member: "release part layout".to_owned(),
+            detail: "artifact_bytes must be non-zero; an empty artifact has no release parts"
+                .to_owned(),
+        });
+    }
     let count = expected_part_count(artifact_bytes, RELEASE_PART_BYTES)?;
     if count > MAX_RELEASE_PARTS {
         return Err(PackageError::Integrity {
@@ -338,6 +346,9 @@ fn package_model_with_part_bytes(
         });
     }
     let expected_len = metadata_regular_file(&request.artifact)?.len();
+    // Reject an impossible package before reading sidecars or creating any
+    // staging state. The splitter repeats this check for source-length drift.
+    release_part_count(expected_len)?;
     let conversion_bytes = read_small_file(&request.conversion_receipt)?;
     let conversion = parse_conversion_receipt(&conversion_bytes)?;
     verify_conversion_length(&conversion, expected_len)?;

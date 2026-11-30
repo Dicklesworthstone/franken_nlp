@@ -21,8 +21,10 @@ use package::{
 const LOGICAL_NAME: &str = "tiny-release.fnlpq";
 
 #[test]
-fn fixed_part_layout_covers_zero_exact_boundary_one_over_tail_and_64_cap() {
-    assert_eq!(release_part_count(0).unwrap(), 0);
+fn fixed_part_layout_rejects_zero_and_covers_exact_boundary_one_over_tail_and_64_cap() {
+    let empty = release_part_count(0).expect_err("empty artifacts cannot form a release");
+    assert!(empty.to_string().contains("artifact_bytes must be non-zero"));
+    assert!(release_part_len(0, 0).is_err());
     assert_eq!(release_part_count(7).unwrap(), 1);
     assert_eq!(release_part_len(7, 0).unwrap(), 7);
 
@@ -49,8 +51,8 @@ fn fixed_part_layout_covers_zero_exact_boundary_one_over_tail_and_64_cap() {
 }
 
 #[test]
-fn zero_and_tail_artifacts_split_and_reassemble_byte_identically() {
-    for (label, source) in [("zero", Vec::new()), ("tail", vec![0, 1, 2, 3, 255])] {
+fn nonempty_tail_artifacts_split_and_reassemble_byte_identically() {
+    for (label, source) in [("single", vec![0]), ("tail", vec![0, 1, 2, 3, 255])] {
         let fixture = package_fixture(label, &source);
         let report = package_model(&fixture.request()).expect("package synthetic artifact");
         let verified = verify_model_package(&fixture.staging_dir).expect("verify package closure");
@@ -62,6 +64,46 @@ fn zero_and_tail_artifacts_split_and_reassemble_byte_identically() {
         });
         assert_eq!(reassembled.expect("read ordered parts"), source, "{label}");
     }
+}
+
+#[test]
+fn empty_artifact_rejects_before_reading_sidecars_or_creating_staging() {
+    let fixture = package_fixture("empty-before-sidecars", &[1]);
+    fs::write(&fixture.artifact, b"").expect("empty the isolated artifact fixture");
+    let mut request = fixture.request();
+    request.conversion_receipt = fixture.artifact.with_file_name("missing-conversion.json");
+    request.license_bundle_dir = fixture.artifact.with_file_name("missing-licenses");
+
+    let error = package_model(&request).expect_err("empty source cannot produce a package");
+    assert!(
+        error.to_string().contains("artifact_bytes must be non-zero"),
+        "{error}"
+    );
+    assert!(
+        !fixture.staging_dir.exists(),
+        "empty preflight must not create staging"
+    );
+    assert!(fs::read(&fixture.artifact).unwrap().is_empty());
+}
+
+#[test]
+fn retained_zero_part_receipt_rejects_before_package_member_checks() {
+    let fixture = package_fixture("retained-empty-receipt", &[1, 2, 3]);
+    package_model(&fixture.request()).expect("create nonempty retained package");
+    let mut receipt = read_receipt(&fixture.staging_dir);
+    receipt.artifact_bytes = 0;
+    receipt.parts.clear();
+    // Standard independent SHA-256 known answer for the empty byte stream.
+    receipt.fnlpq_file_sha256 =
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_owned();
+    write_receipt(&fixture.staging_dir, &receipt);
+
+    let error = verify_model_package(&fixture.staging_dir)
+        .expect_err("zero-part receipt cannot produce successful verification");
+    assert!(
+        error.to_string().contains("artifact_bytes must be non-zero"),
+        "shape refusal must precede inventory and member checks: {error}"
+    );
 }
 
 #[test]
