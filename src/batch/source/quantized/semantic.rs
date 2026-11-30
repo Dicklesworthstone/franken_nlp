@@ -284,6 +284,16 @@ impl<'e, 'w, 'v, A: Int8SemanticSourceBatchAdmission> NativeInt8SemanticSourceBa
         self.compiler.encoding_work_limits.map(|_| self.run.encoding)
     }
     pub fn is_poisoned(&self) -> bool { self.run.failed || !self.driver.clean() }
+    /// Durable adapters check the invocation owner before recording an attempt.
+    /// Already paid source work cannot transfer between native processors.
+    pub(crate) fn verify_prepared(&self, prepared: &PreparedInt8SemanticBatchSource)
+        -> Result<(), BatchItemFailure> {
+        self.run.ready()?;
+        if !self.driver.clean() || !Arc::ptr_eq(&prepared.seal, &self.run.seal) {
+            return Err(BatchItemFailure::fatal(BatchCode::Admission));
+        }
+        Ok(())
+    }
 }
 impl<A: Int8SemanticSourceBatchAdmission> BatchProcessor for NativeInt8SemanticSourceBatch<'_, '_, '_, A> {
     type Args = Int8SemanticSourceBatchArgs;

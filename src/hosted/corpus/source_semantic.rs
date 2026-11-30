@@ -93,14 +93,14 @@ fn semantic_host(limits: CorpusLimits, work: Int8SemanticSourceBatchLimits) -> I
 
 /// The compiler, vocabulary and output charge stay owned through serialization,
 /// flush and physical worker join, including formation failure and panic.
-struct SourceSemanticAssets {
-    planner: Arc<Int8SemanticSourceBatchPlanner>,
-    vocabulary: Arc<ExtractionVocabulary>,
+pub(super) struct SourceSemanticAssets {
+    pub(super) planner: Arc<Int8SemanticSourceBatchPlanner>,
+    pub(super) vocabulary: Arc<ExtractionVocabulary>,
     _output: Pending,
     _lease: EngineLease,
 }
 impl SourceSemanticAssets {
-    fn admit(host: &NlpEngine, planner: Arc<Int8SemanticSourceBatchPlanner>,
+    pub(super) fn admit(host: &NlpEngine, planner: Arc<Int8SemanticSourceBatchPlanner>,
         vocabulary: Arc<ExtractionVocabulary>, output_bytes: u64) -> Result<Arc<Self>, HostedError> {
         let lease = host.resources().acquire_lease();
         let output = Pending::reserve(&lease, MemoryClass::JobBuffers, output_bytes)?;
@@ -198,14 +198,14 @@ impl scored::CorpusTask for SourceSemanticStream {
     }
 }
 
-struct SourceSemanticAdmission<'a> {
-    inner: CorpusAdmission<'a>,
-    assets: Arc<SourceSemanticAssets>,
-    host: Int8SourceSemanticHostLimits,
-    input_ceiling: SourceSemanticInputFacts,
-    preparation_bytes: u64,
-    output_bytes: u64,
-    prefill: Option<Int8PrefillLimits>,
+pub(super) struct SourceSemanticAdmission<'a> {
+    pub(super) inner: CorpusAdmission<'a>,
+    pub(super) assets: Arc<SourceSemanticAssets>,
+    pub(super) host: Int8SourceSemanticHostLimits,
+    pub(super) input_ceiling: SourceSemanticInputFacts,
+    pub(super) preparation_bytes: u64,
+    pub(super) output_bytes: u64,
+    pub(super) prefill: Option<Int8PrefillLimits>,
 }
 impl Int8SemanticSourceBatchAdmission for SourceSemanticAdmission<'_> {
     type Guard = Arc<SourceSemanticAssets>;

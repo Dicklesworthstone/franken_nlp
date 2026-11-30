@@ -13,6 +13,7 @@ mod sampled_sentiment;
 pub use sampled_sentiment::{Int8SampledSentimentJobRequirements,
     int8_sampled_sentiment_job_requirements};
 pub mod semantic;
+pub mod source_semantic;
 mod source_document;
 mod question_document;
 pub use question_document::{Int8QuestionDocumentJobRequirements,
