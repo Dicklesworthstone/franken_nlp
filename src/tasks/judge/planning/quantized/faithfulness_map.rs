@@ -148,6 +148,12 @@ impl fmt::Debug for Int8FaithfulnessMapRun {
             .field("retained_result_bytes", &self.retained_result_bytes).finish_non_exhaustive()
     }
 }
+impl Int8FaithfulnessMapRun {
+    /// Private association for a consuming multi-stage task; never wire data.
+    pub(crate) fn completion_binding(&self) -> ([u8; 32], [u8; 32]) {
+        (self.request_binding, self.result_binding)
+    }
+}
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Int8FaithfulnessMapPreflight {
@@ -363,6 +369,12 @@ impl PreparedInt8FaithfulnessMap<'_> {
     pub fn max_head_count(&self) -> usize { self.expected.max_heads }
     pub fn planned_work(&self) -> Int8Work { self.expected.work }
     pub fn task_budget(&self) -> TaskBudget { self.task }
+    pub(crate) fn total_prompt_tokens(&self) -> Result<usize, Int8FaithfulnessMapError> {
+        self.plans.iter().try_fold(0_usize, |sum, plan| {
+            plan.inner.executable.bundle().heads.iter().try_fold(sum, |sum, head|
+                sum.checked_add(head.prompt_len).ok_or(Int8FaithfulnessMapError::Work))
+        })
+    }
     pub fn required_context(&self) -> usize {
         self.plans.iter().map(PreparedInt8Judge::required_context).max().unwrap_or(0)
     }
@@ -530,4 +542,4 @@ fn copy_text(text: &str) -> Result<String, Int8FaithfulnessMapError> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -17,6 +17,9 @@ use crate::{
 
 pub const INT8_SEMANTIC_EXECUTION: &str = "portable-int8-extraction-correlated-second-reader-v1";
 
+/// Reconciled original-schema objects with complete-source field diagnostics.
+pub mod document;
+
 /// Explicit, closed configuration; the complete native ceiling covers BOTH
 /// stages. The original extraction reservation is never refunded after EOS.
 #[derive(Clone, Deserialize, Serialize)]

@@ -135,7 +135,15 @@ impl Int8ObjectExtractionPlanner {
         }
         let request = ExtractionBatchArgs { schema: copy(schema.partial_schema())?,
             grounding: original_request.grounding, budget: original_request.budget };
+        let before = self.map_document_encoding_work().map_err(|_| Int8ObjectExtractionMapError::Admission)?;
         let mapped = self.inner.plan_document_with_control(source, &request, limits.mapping, control)?;
+        let after = self.map_document_encoding_work().map_err(|_| Int8ObjectExtractionMapError::Admission)?;
+        let encoding_work = match (before, after) {
+            (None, None) => None,
+            (Some(before), Some(after)) => Some(after.checked_sub(before)
+                .ok_or(Int8ObjectExtractionMapError::Admission)?),
+            _ => return Err(Int8ObjectExtractionMapError::Admission),
+        };
         let mapped_expected = mapped.preflight_metadata();
         // The parent's private commitment already covers exact source, partial
         // request, compiler/encoding policy, all limits and ordered real plans.
@@ -148,7 +156,8 @@ impl Int8ObjectExtractionPlanner {
             binding: Sha256Digest::of_bytes(&bytes), verification: limits.mapping.verification,
             max_result_bytes: mapped.max_result_bytes() };
         poll(control)?;
-        Ok(PreparedInt8ObjectExtractionMap { source, schema, mapped, limits, expected })
+        Ok(PreparedInt8ObjectExtractionMap { source, schema, mapped, limits, expected,
+            encoding: self.document_encoding().clone(), encoding_work })
     }
 }
 
@@ -223,9 +232,21 @@ pub struct PreparedInt8ObjectExtractionMap<'s> {
     mapped: PreparedInt8ExtractionMap<'s>,
     limits: Int8ObjectExtractionMapLimits,
     expected: Int8ObjectExtractionMapPreflight,
+    encoding: UntrustedEncoding,
+    // Actual work for this preparation, including schema and sizing probes.
+    // The planner separately retains its cumulative invocation allowance.
+    encoding_work: Option<SafeBpeWork>,
 }
-impl PreparedInt8ObjectExtractionMap<'_> {
+impl<'s> PreparedInt8ObjectExtractionMap<'s> {
     pub(crate) fn mapped(&self) -> &PreparedInt8ExtractionMap<'_> { &self.mapped }
+    pub(crate) fn original_source(&self) -> &'s str { self.source }
+    pub(crate) fn original_schema(&self) -> &crate::grammar::SchemaNode { self.schema.original_schema() }
+    pub(crate) fn task_budget(&self) -> Option<TaskBudget> {
+        self.mapped.plans.first().map(|plan| *plan.task_plan().ir().budget())
+    }
+    pub(crate) fn limits(&self) -> Int8ObjectExtractionMapLimits { self.limits }
+    pub(crate) fn document_encoding(&self) -> &UntrustedEncoding { &self.encoding }
+    pub(crate) fn input_encoding_work(&self) -> Option<SafeBpeWork> { self.encoding_work }
     pub fn preflight_metadata(&self) -> Int8ObjectExtractionMapPreflight { self.expected }
     pub fn execution_identities(&self) -> impl ExactSizeIterator<Item = &ExecutionIdentity> {
         self.mapped.execution_identities()
@@ -236,14 +257,14 @@ impl PreparedInt8ObjectExtractionMap<'_> {
     pub(super) fn execute_with_driver<D: Driver, C: DecodeStepControl>(self,
         admitted: &[ExecutionIdentity], driver: D, control: &mut C)
         -> Result<Int8ObjectExtractionMapRun, Int8ObjectExtractionMapError> {
-        let Self { source, schema, mapped, limits, expected } = self;
+        let Self { source, schema, mapped, limits, expected, .. } = self;
         let partial = mapped.execute_with_driver(admitted, driver, control)?;
         finish(source, schema, limits, expected, partial, control)
     }
     pub fn execute_with_control<C: DecodeStepControl>(self, admitted: &[ExecutionIdentity],
         engine: &mut StrictInt8Engine<'_>, vocabulary: &ExtractionVocabulary, control: &mut C)
         -> Result<Int8ObjectExtractionMapRun, Int8ObjectExtractionMapError> {
-        let Self { source, schema, mapped, limits, expected } = self;
+        let Self { source, schema, mapped, limits, expected, .. } = self;
         let partial = mapped.execute_with_control(admitted, engine, vocabulary, control)?;
         finish(source, schema, limits, expected, partial, control)
     }
@@ -252,13 +273,32 @@ impl PreparedInt8ObjectExtractionMap<'_> {
     pub fn execute_layer_major_with_control<C: DecodeStepControl>(self, admitted: &[ExecutionIdentity],
         engine: &mut StrictInt8Engine<'_>, vocabulary: &ExtractionVocabulary,
         prefill: Int8PrefillLimits, control: &mut C) -> Result<Int8ObjectExtractionMapRun, Int8ObjectExtractionMapError> {
-        let Self { source, schema, mapped, limits, expected } = self;
+        let Self { source, schema, mapped, limits, expected, .. } = self;
         let partial = mapped.execute_layer_major_with_control(admitted, engine, vocabulary, prefill, control)?;
         finish(source, schema, limits, expected, partial, control)
+    }
+    /// Consumed semantic composition retains the SAME original declaration;
+    /// it cannot substitute a caller-provided schema or saved extraction.
+    pub(crate) fn execute_with_original_schema<C: DecodeStepControl>(self,
+        admitted: &[ExecutionIdentity], engine: &mut StrictInt8Engine<'_>,
+        vocabulary: &ExtractionVocabulary, prefill: Option<Int8PrefillLimits>, control: &mut C)
+        -> Result<(Int8ObjectExtractionMapRun, RootObjectSchema), Int8ObjectExtractionMapError> {
+        let Self { source, schema, mapped, limits, expected, .. } = self;
+        let partial = match prefill {
+            None => mapped.execute_with_control(admitted, engine, vocabulary, control),
+            Some(prefill) => mapped.execute_layer_major_with_control(admitted, engine, vocabulary, prefill, control),
+        }?;
+        let run = finish_with_schema(source, &schema, limits, expected, partial, control)?;
+        Ok((run, schema))
     }
 }
 
 fn finish<C: DecodeStepControl>(source: &str, schema: RootObjectSchema, limits: Int8ObjectExtractionMapLimits,
+    expected: Int8ObjectExtractionMapPreflight, partial_map: Int8ExtractionMapRun, control: &mut C)
+    -> Result<Int8ObjectExtractionMapRun, Int8ObjectExtractionMapError> {
+    finish_with_schema(source, &schema, limits, expected, partial_map, control)
+}
+fn finish_with_schema<C: DecodeStepControl>(source: &str, schema: &RootObjectSchema, limits: Int8ObjectExtractionMapLimits,
     expected: Int8ObjectExtractionMapPreflight, partial_map: Int8ExtractionMapRun, control: &mut C)
     -> Result<Int8ObjectExtractionMapRun, Int8ObjectExtractionMapError> {
     poll(control)?;
@@ -270,7 +310,7 @@ fn finish<C: DecodeStepControl>(source: &str, schema: RootObjectSchema, limits: 
         max_matches: v.max_matches.checked_sub(used.matches).ok_or(Int8ObjectExtractionMapError::Admission)?,
         max_scan_steps: v.max_scan_steps.checked_sub(used.scan_steps).ok_or(Int8ObjectExtractionMapError::Admission)?,
     };
-    let object = object_reconcile::reconcile(&schema, source, expected.binding, limits.reconciliation,
+    let object = object_reconcile::reconcile(schema, source, expected.binding, limits.reconciliation,
         remaining, partial_map.grounding == ExtractionGrounding::SourceMembership,
         partial_map.mapped.root().value().chunks().map(object_chunk), control)?;
     let additional = object.verification_used();
@@ -308,4 +348,4 @@ fn poll(control: &mut impl DecodeStepControl) -> Result<(), RootObjectError> {
     control.prefill_checkpoint(0).map_or(Ok(()), |cause| Err(RootObjectError::Cancelled(cause)))
 }
 
-#[cfg(test)] mod tests;
+#[cfg(test)] pub(crate) mod tests;

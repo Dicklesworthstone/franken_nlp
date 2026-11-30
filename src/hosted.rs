@@ -97,7 +97,9 @@ mod extraction_team;
 mod extraction_map;
 pub use extraction_map::{ExtractionMapConfig, Int8ObjectExtractionMapConfig};
 mod semantic;
-pub use semantic::{Int8SemanticHostLimits, Int8SemanticHostRequirements};
+pub use semantic::{Int8SemanticHostLimits, Int8SemanticHostRequirements,
+    Int8SemanticObjectDocumentHostLimits, Int8SemanticObjectDocumentRequirements,
+    int8_semantic_object_document_requirements};
 mod source_semantic;
 pub use source_semantic::{Int8SourceSemanticHostLimits, Int8SourceSemanticHostRequirements};
 pub use source_map::SourceMapConfig;
@@ -172,6 +174,7 @@ pub enum HostedError {
     Extraction(Int8ExtractError),
     Int8ObjectExtractionMap(crate::batch::extract::quantized::long::object::Int8ObjectExtractionMapError),
     SemanticExtraction(crate::tasks::extract::semantic::int8::Int8SemanticError),
+    SemanticObjectDocument(crate::tasks::extract::semantic::int8::document::Int8SemanticObjectDocumentError),
     SourceSemantic(crate::tasks::source_planning::quantized::semantic::Int8SourceSemanticError),
     Classification(crate::tasks::classify::quantized::Int8ClassificationError),
     ClassificationMap(crate::tasks::classify::quantized::long::Int8ClassificationMapError),
@@ -212,6 +215,7 @@ impl fmt::Display for HostedError {
             Self::Extraction(_) => "hosted native extraction failed",
             Self::Int8ObjectExtractionMap(_) => "hosted native object document extraction failed",
             Self::SemanticExtraction(_) => "hosted native semantic extraction failed",
+            Self::SemanticObjectDocument(_) => "hosted native semantic object document failed",
             Self::SourceSemantic(_) => "hosted native source semantic review failed",
             Self::Classification(_) => "hosted native classification failed",
             Self::ClassificationMap(_) => "hosted native classification document failed",
@@ -243,6 +247,7 @@ impl Error for HostedError {
             Self::Int4(e) => Some(e),
             Self::Assay(e) => Some(e),
             Self::SemanticExtraction(e) => Some(e),
+            Self::SemanticObjectDocument(e) => Some(e),
             Self::SourceSemantic(e) => Some(e),
             Self::Int8ObjectExtractionMap(e) => Some(e),
             Self::SourceMap(e) => Some(e), Self::Resolution(e) => Some(e),

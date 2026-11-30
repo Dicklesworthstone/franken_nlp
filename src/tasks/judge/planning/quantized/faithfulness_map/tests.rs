@@ -85,6 +85,12 @@ fn finish(plan: &PreparedInt8FaithfulnessMap<'_>) -> Result<Int8FaithfulnessMapR
     plan.collect_with_control(&mut Continue, |_, row, _| Ok(run(row, None)))
 }
 
+/// Private synthetic logits still pass the real judgment and source reducers.
+pub(crate) fn semantic_composition_fixture<C: DecodeStepControl>(plan: &PreparedInt8FaithfulnessMap<'_>,
+    favorite: Option<&str>, control: &mut C) -> Result<Int8FaithfulnessMapRun, Int8FaithfulnessMapError> {
+    plan.collect_with_control(control, |_, row, _| Ok(run(row, favorite)))
+}
+
 #[test]
 fn complete_source_and_every_claim_preserve_utf8_crlf_and_literal_controls() {
     let request = request();

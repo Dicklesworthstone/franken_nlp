@@ -107,13 +107,28 @@ impl Driver for Script {
 }
 fn run<C: DecodeStepControl>(prepared: PreparedInt8ObjectExtractionMap<'_>, json: Vec<String>,
     calls: Rc<Cell<usize>>, control: &mut C) -> Result<Int8ObjectExtractionMapRun, Int8ObjectExtractionMapError> {
-    let PreparedInt8ObjectExtractionMap { source, schema, mapped, limits, expected } = prepared;
+    let PreparedInt8ObjectExtractionMap { source, schema, mapped, limits, expected, .. } = prepared;
     assert_eq!(json.len(), expected.chunk_count());
     let script = Script { schema: schema.partial_schema().to_owned(),
         grounded: schema.requires_source(), json, calls };
     let identities: Vec<_> = mapped.execution_identities().cloned().collect();
     let partial = mapped.execute_with_driver(&identities, script, control)?;
     finish(source, schema, limits, expected, partial, control)
+}
+
+/// Real sealed map/finalizer with a private scripted numerical boundary.
+/// This fixture is available only inside the crate's test configuration.
+pub(crate) fn semantic_composition_fixture<C: DecodeStepControl>(prepared: PreparedInt8ObjectExtractionMap<'_>,
+    json: Vec<String>, control: &mut C)
+    -> Result<(Int8ObjectExtractionMapRun, RootObjectSchema), Int8ObjectExtractionMapError> {
+    let PreparedInt8ObjectExtractionMap { source, schema, mapped, limits, expected, .. } = prepared;
+    assert_eq!(json.len(), expected.chunk_count());
+    let script = Script { schema: schema.partial_schema().to_owned(),
+        grounded: schema.requires_source(), json, calls: Rc::new(Cell::new(0)) };
+    let identities: Vec<_> = mapped.execution_identities().cloned().collect();
+    let partial = mapped.execute_with_driver(&identities, script, control)?;
+    let run = finish_with_schema(source, &schema, limits, expected, partial, control)?;
+    Ok((run, schema))
 }
 
 #[test]
