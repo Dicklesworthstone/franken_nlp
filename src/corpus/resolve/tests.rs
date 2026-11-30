@@ -146,3 +146,55 @@ fn cancellation_never_returns_a_prefix_snapshot() {
     assert!(matches!(ResolutionPlan::prepare(&docs, ResolveOptions::default(), ResolveLimits::default(), &mut Cancel), Err(ResolveError::Cancelled(DecodeCancellationKind::Deadline))));
     assert!(matches!(plan(&docs).finalize(vec![], &mut Cancel), Err(ResolveError::Cancelled(DecodeCancellationKind::Deadline))));
 }
+
+#[test]
+fn overlapping_late_unicode_anchors_share_one_prefix_scan() {
+    let prefix = "🙂".repeat(16_384);
+    let text = format!("{prefix}上海市!");
+    let anchor = |start: usize, end: usize, from: usize, to: usize| MentionInput {
+        entity_type: "PLACE".into(),
+        surface: text[prefix.len() + start..prefix.len() + end].into(),
+        span: VerifiedSourceSpan {
+            byte_start: prefix.len() + start, byte_end: prefix.len() + end,
+            scalar_start: 16_384 + from, scalar_end: 16_384 + to,
+        },
+    };
+    let mentions = vec![anchor(3, 9, 1, 3), anchor(0, 9, 0, 3), anchor(0, 6, 0, 2)];
+    let docs = [ResolutionDocument { id: "doc".into(), text, mentions }];
+    // Prefix through the latest start, plus three visits per surface byte.
+    let exact = (prefix.len() + 3 + 3 * (6 + 9 + 6)) as u64;
+    let limits = ResolveLimits { max_scan_steps: exact, ..ResolveLimits::default() };
+    let options = ResolveOptions { context_scalars: 1, ..ResolveOptions::default() };
+    let plan = ResolutionPlan::prepare(&docs, options, limits, &mut Continue).unwrap();
+    let contexts: Vec<_> = plan.mentions().iter().map(|m| m.context()).collect();
+    assert_eq!(contexts, ["🙂上海市", "🙂上海市!", "上海市!"]);
+    assert!(matches!(ResolutionPlan::prepare(&docs, options,
+        ResolveLimits { max_scan_steps: exact - 1, ..limits }, &mut Continue), Err(ResolveError::ScanBudget)));
+
+    // An overlapping, byte-correct surface still requires an independently
+    // valid end scalar, even after an earlier record shared its start.
+    let mut wrong = docs;
+    wrong[0].mentions[1].span.scalar_end -= 1;
+    assert!(matches!(ResolutionPlan::prepare(&wrong, options, limits, &mut Continue),
+        Err(ResolveError::InvalidAnchor)));
+}
+
+#[test]
+fn cancellation_during_a_long_prefix_precedes_an_invalid_scalar_verdict() {
+    struct CancelAfter(usize);
+    impl DecodeStepControl for CancelAfter {
+        fn checkpoint(&mut self, _: usize) -> Option<DecodeCancellationKind> {
+            self.0 = self.0.saturating_sub(1);
+            (self.0 == 0).then_some(DecodeCancellationKind::Deadline)
+        }
+    }
+    let mut d = document("doc", "Ada");
+    d.text = format!("{}Ada", "a".repeat(65_536));
+    d.mentions[0].span.byte_start = 65_536;
+    d.mentions[0].span.byte_end = 65_539;
+    let docs = [d];
+    assert!(matches!(ResolutionPlan::prepare(&docs, ResolveOptions::default(), ResolveLimits::default(), &mut Continue),
+        Err(ResolveError::InvalidAnchor)));
+    assert!(matches!(ResolutionPlan::prepare(&docs, ResolveOptions::default(), ResolveLimits::default(), &mut CancelAfter(8)),
+        Err(ResolveError::Cancelled(DecodeCancellationKind::Deadline))));
+}

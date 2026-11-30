@@ -11,8 +11,8 @@ use std::{collections::{BTreeMap, BTreeSet}, error::Error, fmt, io};
 use serde::{Deserialize, Serialize};
 use crate::{canonjson, execution_identity::Sha256Digest,
     native_engine::decode::{DecodeCancellationKind, DecodeStepControl},
-    tasks::ir::{DependencyScope, ScoreSpace},
-    validation::{SourceSpan, validate_source_span, grounded_fields::VerifiedSourceSpan}};
+    tasks::{ir::{DependencyScope, ScoreSpace}, mapreduce::count_scalars_with_checkpoints},
+    validation::grounded_fields::VerifiedSourceSpan};
 
 pub const RESOLVE_VERSION: &str = "resolve-v1";
 pub const BLOCKING_VERSION: &str = "exact-type-ascii-lexical-v1";
@@ -70,6 +70,9 @@ pub struct ResolveLimits {
     /// Includes duplicate pairs encountered through multiple lexical blocks.
     pub max_pair_visits: u64,
     pub max_cluster_checks: u64,
+    /// Anchor verification: bytes advanced through each document prefix plus three
+    /// byte visits per surface (content, exact equality, scalar count). Context
+    /// windows are separately bounded by context_scalars and max_mentions.
     pub max_scan_steps: u64,
     pub max_result_bytes: usize,
 }
@@ -201,31 +204,43 @@ impl<'s> ResolutionPlan<'s> {
             }
             bytes = add(bytes, add(document.id.len(), document.text.len())?)?;
             count = add(count, document.mentions.len())?;
+            if count > limits.max_mentions || bytes > limits.max_input_bytes { return Err(ResolveError::InputBudget); }
             for mention in &document.mentions {
                 bytes = add(bytes, add(mention.entity_type.len(), mention.surface.len())?)?;
             }
-            if count > limits.max_mentions || bytes > limits.max_input_bytes { return Err(ResolveError::InputBudget); }
+            if bytes > limits.max_input_bytes { return Err(ResolveError::InputBudget); }
         }
         let mut mentions = reserved(count)?; let mut scan = limits.max_scan_steps;
         let mut manifest = reserved(ordered.len())?;
         for document in ordered {
             checkpoint(control)?;
             manifest.push((document.id.as_str(), Sha256Digest::of_bytes(document.text.as_bytes())));
-            for mention in &document.mentions {
+            // Sorting references leaves the caller's snapshot untouched. The cursor
+            // advances to each START, so nested and overlapping mentions also work.
+            let mut by_start: Vec<&MentionInput> = reserved(document.mentions.len())?;
+            by_start.extend(&document.mentions);
+            by_start.sort_unstable_by_key(|m| m.span.byte_start);
+            let (mut byte_cursor, mut scalar_cursor) = (0, 0);
+            for mention in by_start {
                 checkpoint(control)?;
                 if !identifier(&mention.entity_type, 64) || mention.surface.is_empty()
-                    || mention.surface.len() > limits.max_surface_bytes || !mention.surface.chars().any(|c| !c.is_whitespace()) {
+                    || mention.surface.len() > limits.max_surface_bytes {
                     return Err(ResolveError::InvalidInput);
                 }
                 let s = mention.span;
-                if s.byte_start >= s.byte_end || document.text.get(s.byte_start..s.byte_end) != Some(mention.surface.as_str()) {
-                    return Err(ResolveError::InvalidAnchor);
-                }
-                let cost = (s.byte_end as u64).checked_mul(4).and_then(|n| n.checked_add(mention.surface.len() as u64))
-                    .ok_or(ResolveError::ScanBudget)?;
+                let surface = document.text.get(s.byte_start..s.byte_end).ok_or(ResolveError::InvalidAnchor)?;
+                if surface.len() != mention.surface.len() { return Err(ResolveError::InvalidAnchor); }
+                let prefix = &document.text[byte_cursor..s.byte_start];
+                let cost = prefix.len() as u64 + 3 * surface.len() as u64;
                 scan = scan.checked_sub(cost).ok_or(ResolveError::ScanBudget)?;
-                validate_source_span(&document.text, &mention.surface,
-                    SourceSpan::new(s.byte_start, s.byte_end, s.scalar_start, s.scalar_end)).map_err(|_| ResolveError::InvalidAnchor)?;
+                if !mention.surface.chars().any(|c| !c.is_whitespace()) { return Err(ResolveError::InvalidInput); }
+                if surface != mention.surface { return Err(ResolveError::InvalidAnchor); }
+                let mut poll = || checkpoint(control);
+                scalar_cursor += count_scalars_with_checkpoints(prefix, &mut poll)?;
+                byte_cursor = s.byte_start;
+                if s.scalar_start != scalar_cursor
+                    || s.scalar_end != scalar_cursor + count_scalars_with_checkpoints(surface, &mut poll)?
+                { return Err(ResolveError::InvalidAnchor); }
                 let start = document.text[..s.byte_start].char_indices().rev().take(options.context_scalars)
                     .last().map_or(s.byte_start, |(i, _)| i);
                 let end = document.text[s.byte_end..].char_indices().take(options.context_scalars)
