@@ -49,13 +49,13 @@ impl Int4JudgePlanner {
         self.compiler.faithfulness.source_capacity(claim, *policy, *budget, self.ceiling,
             self.limits, context_tokens).map_err(Into::into)
     }
-    pub(super) fn faithfulness_source_token_capacity_with_work<C: DecodeStepControl>(&self,
+    pub(super) fn faithfulness_source_budget_with_work<C: DecodeStepControl>(&self,
         request: &JudgeRequest, context_tokens: usize, work: &mut SafeBpeWork, control: &mut C)
-        -> Result<usize, Int4JudgeError> {
+        -> Result<super::super::faithfulness::FaithfulnessChunkBudget, Int4JudgeError> {
         let JudgeRequest::Faithfulness { claim, policy, budget, .. } = request else {
             return Err(JudgeError::Contract("faithfulness map requires faithfulness mode").into());
         };
-        self.compiler.faithfulness.source_token_capacity_with_work(claim, *policy, *budget,
+        self.compiler.faithfulness.source_budget_with_work(claim, *policy, *budget,
             self.ceiling, self.limits, context_tokens, self.document_encoding(), work, control).map_err(Into::into)
     }
     pub(super) fn faithfulness_source_byte_limit(&self, request: &JudgeRequest) -> Result<usize, Int4JudgeError> {

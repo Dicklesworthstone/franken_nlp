@@ -286,9 +286,10 @@ impl JudgePlanner {
             return Err(Int8FaithfulnessMapError::Limits);
         }
         let before = *encoding_work;
-        let capacity = self.faithfulness.source_token_capacity_with_work(claim, *policy, *budget,
+        let chunk_budget = self.faithfulness.source_budget_with_work(claim, *policy, *budget,
             *context.budget_ceiling(), planning, limits.chunks.context_tokens, self.document_encoding(),
             encoding_work, control)?;
+        let capacity = chunk_budget.capacity;
         let byte_capacity = FaithfulnessCompiler::source_byte_limit(*policy)?;
         let reserved_tokens = limits.chunks.context_tokens.checked_sub(capacity)
             .ok_or(Int8FaithfulnessMapError::Limits)?;
@@ -299,10 +300,11 @@ impl JudgePlanner {
         let error = RefCell::new(None);
         let chunks = {
             let control = RefCell::new(&mut *control);
-            ChunkPlan::build_with_checkpoints_and_byte_cap(source, chunk_limits,
+            ChunkPlan::build_with_task_probe(source, chunk_limits,
                 byte_capacity.min(chunk_limits.max_chunk_bytes),
                 |text| self.faithfulness.source_tokens_with_work(text, self.document_encoding(),
-                    encoding_work, &mut **control.borrow_mut()).map_err(|cause| {
+                    encoding_work, &mut **control.borrow_mut())
+                    .and_then(|tokens| chunk_budget.probe(text, tokens, self.document_encoding())).map_err(|cause| {
                         *error.borrow_mut() = Some(cause); MapReduceError::Tokenizer
                     }),
                 || match control.borrow_mut().prefill_checkpoint(0) {

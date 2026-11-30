@@ -5,6 +5,40 @@ use crate::{tasks::{extract::{SourceDocument, SourceDocumentEncoder, ExtractErro
     native_engine::{constrained::JsonDecodeError,
         hf_bf16_eager::candidate_scoring::PrefixScoringError, kv::KV_BYTES_PER_TOKEN}};
 
+/// Per-chunk costs of the pinned E/C/U language. Each head scores three
+/// distinct single-token labels plus EOS with four full-vocabulary prefixes.
+pub(super) struct FaithfulnessChunkBudget {
+    pub(super) capacity: usize,
+    fixed_prompt_tokens: usize,
+    policy: FaithfulnessPolicy,
+    limits: JudgeLimits,
+}
+impl FaithfulnessChunkBudget {
+    pub(super) fn probe(&self, source: &str, tokens: usize, encoding: &UntrustedEncoding)
+        -> Result<Option<usize>, JudgeError> {
+        if tokens > self.capacity || source.len() <= self.policy.evidence_window_bytes as usize {
+            return Ok(Some(tokens));
+        }
+        // Exact for bytes. For compact encoding, use one token per nonempty
+        // evidence window as a lower bound. Never split a previously fitting
+        // compact plan or spend extra tokenizer allowance on speculative heads.
+        let fits = |heads: usize, evidence_tokens: usize| {
+            heads as u128 * 6 <= self.limits.max_total_candidate_tokens as u128
+                && heads as u128 * 4 * NANBEIGE_VOCAB_SIZE as u128 <= u128::from(self.limits.max_total_projected_logits)
+                && heads as u128 * self.fixed_prompt_tokens as u128 + tokens as u128 + evidence_tokens as u128
+                    <= self.limits.max_total_prompt_tokens as u128
+        };
+        // All independently encoded windows together have at most one token
+        // per source byte. A loose budget needs no second partition scan.
+        if fits(1 + self.policy.max_evidence_windows as usize, source.len()) {
+            return Ok(Some(tokens));
+        }
+        let windows = partition_evidence(source, self.policy)?.len();
+        let evidence_tokens = if *encoding == UntrustedEncoding::ByteFallback { source.len() } else { windows };
+        Ok(fits(1 + windows, evidence_tokens).then_some(tokens))
+    }
+}
+
 pub(super) struct FaithfulnessCompiler {
     pub(super) fragments: Vec<Vec<u32>>,
     pub(super) candidates: Vec<Candidate>,
@@ -27,14 +61,15 @@ impl FaithfulnessCompiler {
     pub(super) fn source_capacity(&self, claim: &str, policy: FaithfulnessPolicy,
         budget: TaskBudget, ceiling: TaskBudget, limits: JudgeLimits, context_tokens: usize)
         -> Result<usize, JudgeError> {
-        self.source_token_capacity_with_work(claim, policy, budget, ceiling, limits,
+        self.source_budget_with_work(claim, policy, budget, ceiling, limits,
             context_tokens, &UntrustedEncoding::ByteFallback, &mut SafeBpeWork::default(), &mut Continue)
+            .map(|budget| budget.capacity)
     }
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn source_token_capacity_with_work<C: DecodeStepControl>(&self, claim: &str,
+    pub(super) fn source_budget_with_work<C: DecodeStepControl>(&self, claim: &str,
         policy: FaithfulnessPolicy, budget: TaskBudget, ceiling: TaskBudget, limits: JudgeLimits,
         context_tokens: usize, encoding: &UntrustedEncoding, work: &mut SafeBpeWork, control: &mut C)
-        -> Result<usize, JudgeError> {
+        -> Result<FaithfulnessChunkBudget, JudgeError> {
         planning_checkpoint(control)?;
         policy.validate()?;
         budget.validate().map_err(|_| JudgeError::Contract("judge task budget"))?;
@@ -56,7 +91,8 @@ impl FaithfulnessCompiler {
         let evidence_bytes = Self::source_byte_limit(policy)?;
         // Byte fallback's public capacity retains its exact original meaning.
         // Compact maps independently apply the evidence byte cap to chunks.
-        Ok(if *encoding == UntrustedEncoding::ByteFallback { capacity.min(evidence_bytes) } else { capacity })
+        let capacity = if *encoding == UntrustedEncoding::ByteFallback { capacity.min(evidence_bytes) } else { capacity };
+        Ok(FaithfulnessChunkBudget { capacity, fixed_prompt_tokens: fixed, policy, limits })
     }
     pub(super) fn source_byte_limit(policy: FaithfulnessPolicy) -> Result<usize, JudgeError> {
         policy.validate()?;

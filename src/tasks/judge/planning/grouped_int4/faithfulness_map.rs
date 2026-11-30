@@ -298,16 +298,19 @@ impl Int4JudgePlanner {
         checkpoint(control)?;
         limits.validate(request.budget())?;
         let before = *work;
-        let capacity = self.faithfulness_source_token_capacity_with_work(request,
+        let chunk_budget = self.faithfulness_source_budget_with_work(request,
             limits.chunks.context_tokens, work, control)?;
         let byte_capacity = match self.document_encoding() {
             UntrustedEncoding::ByteFallback => limits.chunks.max_chunk_bytes,
             UntrustedEncoding::SafeBpeV1(_) => self.faithfulness_source_byte_limit(request)?,
         };
-        PreparedInt4FaithfulnessMap::compile_encoded_with_work(request, limits, capacity,
+        PreparedInt4FaithfulnessMap::compile_encoded_with_work(request, limits, chunk_budget.capacity,
             byte_capacity, self.group_width(), self.semantic_configuration(), self.document_encoding(),
             work, before, control,
-            |source, control, work| self.source_tokens_with_work(source, work, control),
+            |source, control, work| {
+                let tokens = self.source_tokens_with_work(source, work, control)?;
+                chunk_budget.probe(source, tokens, self.document_encoding()).map_err(Into::into)
+            },
             |request, control, work| self.plan_with_encoding_work(request, control, work))
     }
 }
@@ -328,7 +331,7 @@ impl<'a> PreparedInt4FaithfulnessMap<'a> {
     where F: FnMut(&JudgeRequest, &mut C) -> Result<PreparedInt4Judge, Int4JudgeError> {
         Self::compile_encoded_with_work(request, limits, capacity, limits.chunks.max_chunk_bytes,
             width, authority, &UntrustedEncoding::ByteFallback, &mut SafeBpeWork::default(),
-            SafeBpeWork::default(), control, |text, _, _| Ok(text.len()),
+            SafeBpeWork::default(), control, |text, _, _| Ok(Some(text.len())),
             |request, control, _| prepare(request, control))
     }
     #[allow(clippy::too_many_arguments)]
@@ -337,7 +340,7 @@ impl<'a> PreparedInt4FaithfulnessMap<'a> {
         authority: (TaskBudget, JudgeLimits), encoding: &UntrustedEncoding, work: &mut SafeBpeWork,
         before: SafeBpeWork, control: &mut C, mut count: Count, mut prepare: Prepare)
         -> Result<Self, Int4FaithfulnessMapError>
-    where Count: FnMut(&str, &mut C, &mut SafeBpeWork) -> Result<usize, Int4JudgeError>,
+    where Count: FnMut(&str, &mut C, &mut SafeBpeWork) -> Result<Option<usize>, Int4JudgeError>,
         Prepare: FnMut(&JudgeRequest, &mut C, &mut SafeBpeWork) -> Result<PreparedInt4Judge, Int4JudgeError> {
         checkpoint(control)?;
         encoding.validate().map_err(|_| Int4FaithfulnessMapError::Limits)?;
@@ -357,7 +360,7 @@ impl<'a> PreparedInt4FaithfulnessMap<'a> {
         let error = RefCell::new(None);
         let chunks = {
             let control = RefCell::new(&mut *control);
-            ChunkPlan::build_with_checkpoints_and_byte_cap(source, chunk_limits,
+            ChunkPlan::build_with_task_probe(source, chunk_limits,
                 byte_capacity.min(chunk_limits.max_chunk_bytes),
                 |text| count(text, &mut **control.borrow_mut(), work).map_err(|cause| {
                     *error.borrow_mut() = Some(cause); MapReduceError::Tokenizer

@@ -459,3 +459,61 @@ fn every_typed_stop_survives_planning_late_collection_and_completion_verificatio
         assert_eq!(error.cancellation(), Some(cause));
     }
 }
+
+#[test]
+fn whole_source_splits_only_oversized_evidence_bundles() {
+    let mut request = request();
+    let JudgeRequest::Faithfulness { source, policy, .. } = &mut request else { unreachable!() };
+    *source = "abcdefghijklmnop".to_owned();
+    policy.evidence_window_bytes = 4;
+    let (planner, identity) = fixture();
+    let baseline = prepare(&request, mapping()).unwrap();
+    assert_eq!((baseline.chunk_count(), baseline.head_count()), (1, 5));
+    let full_prompt: usize = baseline.plans[0].inner.executable.bundle().heads.iter()
+        .map(|head| head.prompt_len).sum();
+    let full_logits = baseline.planned_work().projected_logits;
+    let exact = JudgeLimits { max_total_candidate_tokens: 30, max_total_prompt_tokens: full_prompt,
+        max_total_projected_logits: full_logits, ..JudgeLimits::default() };
+    let context = PlanContext::new(identity, request.budget()).unwrap();
+    let plan = |planning| planner.plan_int8_faithfulness_document_with_control(&request, &context,
+        planning, mapping(), &mut Continue).unwrap();
+    let same = plan(exact);
+    assert_eq!((same.chunk_count(), same.head_count()), (1, 5));
+    for planning in [JudgeLimits { max_total_prompt_tokens: full_prompt - 1, ..exact },
+        JudgeLimits { max_total_candidate_tokens: 29, ..exact },
+        JudgeLimits { max_total_projected_logits: full_logits - 1, ..exact }] {
+        let map = plan(planning);
+        assert_eq!(map.chunks.chunks().iter().map(|c| c.text()).collect::<String>(), "abcdefghijklmnop");
+        assert_eq!(map.chunk_count(), 2);
+        for row in &map.plans {
+            let heads = &row.inner.executable.bundle().heads;
+            assert!(heads.iter().map(|head| head.prompt_len).sum::<usize>() <= planning.max_total_prompt_tokens);
+            assert!(6 * heads.len() <= planning.max_total_candidate_tokens);
+            assert!(row.planned_work().projected_logits <= planning.max_total_projected_logits);
+        }
+    }
+}
+
+#[test]
+fn compact_evidence_splits_keep_real_token_counts_and_charge_rejected_probes() {
+    let mut request = request();
+    let JudgeRequest::Faithfulness { source, policy, .. } = &mut request else { unreachable!() };
+    *source = "the customer requested a refund ".repeat(3);
+    policy.evidence_window_bytes = 16;
+    let (planner, identity) = compact(compact_limits());
+    let context = PlanContext::new(&identity, request.budget()).unwrap();
+    let mut limits = mapping();
+    limits.chunks.max_chunk_bytes = 96;
+    let planning = JudgeLimits { max_total_candidate_tokens: 6, ..JudgeLimits::default() };
+    let plan = planner.plan_int8_faithfulness_document_with_control(&request, &context, planning,
+        limits, &mut Continue).unwrap();
+    assert!(plan.chunk_count() > 1);
+    assert_eq!(plan.max_head_count(), 1);
+    assert!(plan.chunks.tokenizer_calls() > plan.chunk_count());
+    assert!(plan.chunks.chunks().iter().any(|chunk| chunk.tokens() < chunk.text().len()));
+    let expected = plan.preflight_metadata();
+    assert!(expected.encoding_work.input_bytes() > plan.chunks.source_bytes());
+    limits.chunks.max_tokenizer_calls = plan.chunks.tokenizer_calls() - 1;
+    assert!(matches!(planner.plan_int8_faithfulness_document_with_control(&request, &context,
+        planning, limits, &mut Continue), Err(Int8FaithfulnessMapError::Chunk(MapReduceError::TokenizerBudget))));
+}

@@ -44,15 +44,17 @@ fn compile_with_work<'a, C: DecodeStepControl>(planner: &JudgePlanner, identity:
     };
     let planning = JudgeLimits::default();
     let before = *work;
-    let capacity = planner.faithfulness.source_token_capacity_with_work(claim, *policy, *budget,
+    let budgeted = planner.faithfulness.source_budget_with_work(claim, *policy, *budget,
         *budget, planning, limits.chunks.context_tokens, planner.document_encoding(), work, control)?;
     let bytes = if planner.document_encoding() == &UntrustedEncoding::ByteFallback {
         limits.chunks.max_chunk_bytes
     } else { FaithfulnessCompiler::source_byte_limit(*policy)? };
-    PreparedInt4FaithfulnessMap::compile_encoded_with_work(request, limits, capacity, bytes, 32,
+    PreparedInt4FaithfulnessMap::compile_encoded_with_work(request, limits, budgeted.capacity, bytes, 32,
         (*budget, planning), planner.document_encoding(), work, before, control,
-        |source, control, work| planner.faithfulness.source_tokens_with_work(source,
-            planner.document_encoding(), work, control).map_err(Into::into),
+        |source, control, work| {
+            let count = planner.faithfulness.source_tokens_with_work(source, planner.document_encoding(), work, control)?;
+            budgeted.probe(source, count, planner.document_encoding()).map_err(Into::into)
+        },
         |row, control, work| planner.compile_int4_with_work(row,
             &PlanContext::new(identity, *budget).unwrap(), planning, 32, control, work))
 }
@@ -281,7 +283,7 @@ fn cancellation_during_compact_probes_preserves_every_cause_before_any_head_is_p
     let (planner, identity) = compact_planner(compact_limits());
     let mapping = compact_mapping(); let planning = JudgeLimits::default();
     let mut initial = SafeBpeWork::default();
-    let capacity = planner.faithfulness.source_token_capacity_with_work(claim, *policy, *budget,
+    let budgeted = planner.faithfulness.source_budget_with_work(claim, *policy, *budget,
         *budget, planning, mapping.chunks.context_tokens, planner.document_encoding(), &mut initial, &mut Continue).unwrap();
     let bytes = FaithfulnessCompiler::source_byte_limit(*policy).unwrap();
     use DecodeCancellationKind::*;
@@ -290,10 +292,12 @@ fn cancellation_during_compact_probes_preserves_every_cause_before_any_head_is_p
         let mut stop = Stop { checks: 0, cause };
         let mut heads = 0;
         let mut work = initial;
-        let error = PreparedInt4FaithfulnessMap::compile_encoded_with_work(&request, mapping, capacity, bytes, 32,
+        let error = PreparedInt4FaithfulnessMap::compile_encoded_with_work(&request, mapping, budgeted.capacity, bytes, 32,
             (*budget, planning), planner.document_encoding(), &mut work, SafeBpeWork::default(), &mut stop,
-            |source, control, work| planner.faithfulness.source_tokens_with_work(source,
-                planner.document_encoding(), work, control).map_err(Into::into),
+            |source, control, work| {
+                let count = planner.faithfulness.source_tokens_with_work(source, planner.document_encoding(), work, control)?;
+                budgeted.probe(source, count, planner.document_encoding()).map_err(Into::into)
+            },
             |row, control, work| {
                 heads += 1;
                 planner.compile_int4_with_work(row, &PlanContext::new(&identity, *budget).unwrap(),

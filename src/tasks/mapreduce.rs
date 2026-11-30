@@ -166,10 +166,20 @@ impl<'a> ChunkPlan<'a> {
         limits: ChunkLimits,
         byte_cap: usize,
         mut count: F,
-        mut checkpoint: C,
+        checkpoint: C,
     ) -> Result<Self, MapReduceError>
     where
         F: FnMut(&str) -> Result<usize, MapReduceError>,
+        C: FnMut() -> Result<(), MapReduceError>,
+    {
+        Self::build_with_task_probe(source, limits, byte_cap, |text| count(text).map(Some), checkpoint)
+    }
+
+    /// A probe returns the exact token count, or None when the candidate's
+    /// task-specific work calls for a smaller chunk. Errors stay terminal.
+    pub(crate) fn build_with_task_probe<F, C>(source: &'a str, limits: ChunkLimits,
+        byte_cap: usize, mut probe: F, mut checkpoint: C) -> Result<Self, MapReduceError>
+    where F: FnMut(&str) -> Result<Option<usize>, MapReduceError>,
         C: FnMut() -> Result<(), MapReduceError>,
     {
         let token_limit = limits.effective_token_limit()?;
@@ -187,10 +197,13 @@ impl<'a> ChunkPlan<'a> {
                 checkpoint()?;
                 if calls == limits.max_tokenizer_calls { return Err(MapReduceError::TokenizerBudget); }
                 calls += 1;
-                let tokens = count(&source[start..end])?;
+                let measured = probe(&source[start..end])?;
                 checkpoint()?;
-                if tokens == 0 { return Err(MapReduceError::InvalidTokenCount); }
-                if tokens <= token_limit { break tokens; }
+                match measured {
+                    Some(0) => return Err(MapReduceError::InvalidTokenCount),
+                    Some(tokens) if tokens <= token_limit => break tokens,
+                    _ => {}
+                }
                 let mut smaller = aligned_end(source, start + (end - start) / 2);
                 if smaller <= start {
                     let first = source[start..].chars().next().ok_or(MapReduceError::InvalidSpan)?;
