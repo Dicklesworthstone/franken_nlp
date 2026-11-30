@@ -25,6 +25,53 @@ binding and prompting; it is never converted through floating-point JSON values.
 The decoder retains its 38-significant-digit decimal domain. The whole typed
 result includes the extracted JSON as a string, preserving its numeric lexemes.
 
+## Verify an extracted JSON value offline
+
+Use the original schema, the extracted JSON value and the exact source document
+to recover the evidence for each verbatim field. This command runs without
+model weights.
+
+```sh
+fnlp schema validate schema.json extracted.json --source document.txt --evidence
+```
+
+The optional `source_evidence` array gives the instance path and half-open
+byte and Unicode-scalar ranges in the source. A repeated quotation has
+`occurrence: "ambiguous"` and lists every exact match, including overlaps.
+A single match has `occurrence: "anchored"`. The path for a root string is
+`# Candidate user-schema extraction
+
+`fnlp candidate extract` connects exact local JSON schemas and source text to
+native constrained INT8 extraction. It requires `asupersync-runtime`, an
+explicit local current-candidate `.fnlpq` and a process memory ceiling. It does
+not download or activate a model, certify an artifact, or award task quality.
+
+```sh
+fnlp candidate extract document.txt --schema schema.json \
+  --model ./model.fnlpq --memory-mib 8192
+```
+
+Omit the document path or use `-` for stdin. The schema must be a separate local
+file, capped at 64 KiB. It is not a remote schema URL or a second stdin reader.
+Example schema:
+
+```json
+{"type":"object","properties":{"company":{"type":"string","maxLength":128}},"required":["company"],"additionalProperties":false}
+```
+
+The supported language is the existing bounded JSON grammar subset, not all of
+JSON Schema. Duplicate keys, unsupported keywords and remote `$ref` constructs
+are refused. The schema remains exact text throughout compilation, identity
+binding and prompting; it is never converted through floating-point JSON values.
+The decoder retains its 38-significant-digit decimal domain. The whole typed
+result includes the extracted JSON as a string, preserving its numeric lexemes.
+
+. Nested fields use slash-separated JSON Pointer escaping. Unannotated
+fields and absent optional fields contribute no entries. The report contains
+coordinates without copying field values. A missing quotation, an exhausted
+verification budget, or a report exceeding 4 MiB fails the complete check.
+Omit `--evidence` for the compact validation result.
+
 ## Explicit source membership
 
 Structural mode guarantees only schema validation. To require exact source

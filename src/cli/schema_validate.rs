@@ -12,7 +12,7 @@ use crate::{
     local_io,
     textutil::{TextError, read_utf8},
     validation::{self, JsonLimits, JsonParseErrorKind, grounded_fields::{
-        EvidenceMode, FieldGroundingError, GroundingBudget, GroundingScanError,
+        EvidenceMode, FieldGroundingError, GroundingBudget, GroundingScanError, SourceFieldEvidence,
         verify_source_fields_with_checkpoints,
     }},
 };
@@ -28,6 +28,10 @@ pub(super) struct Validate {
     /// Exact original UTF-8 document, required for schemas declaring verbatim fields.
     #[arg(long, value_name = "DOCUMENT")]
     source: Option<PathBuf>,
+    /// Include verified byte and Unicode-scalar spans for every verbatim field.
+    /// Repeated matches return every occurrence in original source order.
+    #[arg(long)]
+    evidence: bool,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -48,8 +52,19 @@ fn read(path: &Path, input: &mut impl Read, cap: usize) -> Result<String, Failur
     })
 }
 
-fn validate_instance(schema: &crate::grammar::CompiledSchema, instance: &str, source: Option<&str>)
-    -> Result<(), Failure> {
+const MAX_REPORT_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, serde::Serialize)]
+struct Report {
+    schema_version: u32,
+    valid: bool,
+    verbatim_schema_checked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_evidence: Option<Vec<SourceFieldEvidence>>,
+}
+
+fn validate_instance(schema: &crate::grammar::CompiledSchema, instance: &str, source: Option<&str>,
+    evidence: bool) -> Result<Report, Failure> {
     let value = validation::json::parse_json_with_node_limit(instance, JsonLimits::default(), 65_536)
         .map_err(|error| match error.kind() {
             JsonParseErrorKind::Resource => Failure(ErrorCode::AdmissionOrResourceLimit, "instance_limit"),
@@ -57,10 +72,13 @@ fn validate_instance(schema: &crate::grammar::CompiledSchema, instance: &str, so
         })?;
     validation::validate_value(schema.root(), &value)
         .map_err(|_| Failure(ErrorCode::StructuredTaskNoResult, "schema_constraint"))?;
-    if schema.requires_verbatim_source() {
+    let grounded = schema.requires_verbatim_source();
+    let fields = if grounded {
         let source = source.ok_or(Failure(ErrorCode::Usage, "verbatim_source_required"))?;
+        let mode = if evidence { EvidenceMode::RecoverBounded { max_pointer_bytes: MAX_REPORT_BYTES } }
+            else { EvidenceMode::CheckOnly };
         verify_source_fields_with_checkpoints(schema.root(), &value, source, GroundingBudget::default(),
-            EvidenceMode::CheckOnly, || Ok::<(), Infallible>(()))
+            mode, || Ok::<(), Infallible>(()))
             .map_err(|err| match err {
                 GroundingScanError::Checkpoint(never) => match never {},
                 GroundingScanError::Verification(FieldGroundingError::Absent) =>
@@ -69,13 +87,20 @@ fn validate_instance(schema: &crate::grammar::CompiledSchema, instance: &str, so
                     Failure(ErrorCode::Generic, "validator_shape_disagreement"),
                 GroundingScanError::Verification(_) =>
                     Failure(ErrorCode::AdmissionOrResourceLimit, "source_verification_limit"),
-            })?;
+            })?
+    } else { Vec::new() };
+    let report = Report { schema_version: 1, valid: true, verbatim_schema_checked: grounded,
+        source_evidence: evidence.then_some(fields) };
+    if evidence {
+        // Include the terminating newline and refuse before writing any report.
+        crate::textutil::bounded_json_len(&report, MAX_REPORT_BYTES - 1)
+            .map_err(|_| Failure(ErrorCode::AdmissionOrResourceLimit, "evidence_report_limit"))?;
     }
-    Ok(())
+    Ok(report)
 }
 
 impl Validate {
-    fn check(&self, input: &mut impl Read) -> Result<bool, Failure> {
+    fn check(&self, input: &mut impl Read) -> Result<Report, Failure> {
         let stdin_paths = [Some(self.schema.as_path()), Some(self.instance.as_path()), self.source.as_deref()]
             .into_iter().flatten().filter(|path| *path == Path::new("-")).count();
         if stdin_paths > 1 { return Err(Failure(ErrorCode::Usage, "inputs_share_stdin")); }
@@ -90,15 +115,14 @@ impl Validate {
         let instance = read(&self.instance, input, JsonLimits::default().max_input_bytes)?;
         let source = self.source.as_deref().map(|path|
             read(path, input, SourceRuntimeLimits::default().index.max_source_bytes)).transpose()?;
-        validate_instance(&schema, &instance, source.as_deref())?;
-        Ok(schema.requires_verbatim_source())
+        validate_instance(&schema, &instance, source.as_deref(), self.evidence)
     }
 
     pub(super) fn run(&self, input: &mut impl Read, out: &mut impl Write, err: &mut impl Write) -> ExitCode {
         match self.check(input) {
-            Ok(grounded) => {
-                if writeln!(out, "{{\"schema_version\":1,\"valid\":true,\"verbatim_schema_checked\":{grounded}}}")
-                    .and_then(|()| out.flush()).is_ok() {
+            Ok(report) => {
+                if serde_json::to_writer(&mut *out, &report).is_ok()
+                    && out.write_all(b"\n").and_then(|()| out.flush()).is_ok() {
                     ExitCode::SUCCESS
                 } else { ErrorCode::Generic.as_process_exit() }
             }
@@ -120,10 +144,10 @@ mod tests {
             r#"{"type":"array","maxItems":4,"items":{"type":"string","x-fnlp-source":"verbatim"}}"#,
             CompileLimits::default()).unwrap();
         let instance = r#"["\u00e9","fox"]"#;
-        assert_eq!(validate_instance(&schema, instance, Some("é fox é")), Ok(()));
-        assert_eq!(validate_instance(&schema, instance, Some("e fox")),
+        assert_eq!(validate_instance(&schema, instance, Some("é fox é"), false).map(|_| ()), Ok(()));
+        assert_eq!(validate_instance(&schema, instance, Some("e fox"), false),
             Err(Failure(ErrorCode::StructuredTaskNoResult, "verbatim_value_absent")));
-        assert_eq!(validate_instance(&schema, instance, None),
+        assert_eq!(validate_instance(&schema, instance, None, false),
             Err(Failure(ErrorCode::Usage, "verbatim_source_required")));
     }
 
@@ -131,16 +155,40 @@ mod tests {
     fn exact_numbers_duplicate_keys_and_schema_constraints_use_independent_validation() {
         let schema = compile_json_schema(r#"{"type":"object","properties":{"n":{"type":"integer","const":9007199254740993}},"required":["n"],"additionalProperties":false}"#,
             CompileLimits::default()).unwrap();
-        assert_eq!(validate_instance(&schema, r#"{"n":9007199254740993}"#, None), Ok(()));
-        assert_eq!(validate_instance(&schema, r#"{"n":9007199254740992}"#, None),
+        assert_eq!(validate_instance(&schema, r#"{"n":9007199254740993}"#, None, false).map(|_| ()), Ok(()));
+        assert_eq!(validate_instance(&schema, r#"{"n":9007199254740992}"#, None, false),
             Err(Failure(ErrorCode::StructuredTaskNoResult, "schema_constraint")));
-        assert_eq!(validate_instance(&schema, r#"{"n":1,"n":9007199254740993}"#, None),
+        assert_eq!(validate_instance(&schema, r#"{"n":1,"n":9007199254740993}"#, None, false),
             Err(Failure(ErrorCode::InputDecodeOrParse, "invalid_instance_json")));
     }
 
     #[test]
+    fn evidence_returns_original_coordinates_for_all_occurrences_without_field_values() {
+        let schema = compile_json_schema(
+            r#"{"type":"object","properties":{"a/b~":{"type":"array","maxItems":2,"items":{"type":"string","x-fnlp-source":"verbatim"}}},"required":["a/b~"],"additionalProperties":false}"#,
+            CompileLimits::default()).unwrap();
+        let instance = r#"{"a/b~":["狐狐"]}"#;
+        let src = "é狐狐狐";
+        let report = validate_instance(&schema, instance, Some(src), true).unwrap();
+        let json = serde_json::to_value(report).unwrap();
+        let entry = &json["source_evidence"][0];
+        assert_eq!(entry["json_pointer"], "/a~1b~0/0");
+        assert_eq!(entry["occurrence"], "ambiguous");
+        assert_eq!(entry["spans"], serde_json::json!([
+            {"byte_start":2,"byte_end":8,"scalar_start":1,"scalar_end":3},
+            {"byte_start":5,"byte_end":11,"scalar_start":2,"scalar_end":4}
+        ]));
+        assert!(!json.to_string().contains('狐'));
+        let plain = validate_instance(&schema, instance, Some(src), false).unwrap();
+        assert_eq!(serde_json::to_string(&plain).unwrap(),
+            r#"{"schema_version":1,"valid":true,"verbatim_schema_checked":true}"#);
+        assert_eq!(validate_instance(&schema, instance, Some("狐"), true),
+            Err(Failure(ErrorCode::StructuredTaskNoResult, "verbatim_value_absent")));
+    }
+
+    #[test]
     fn conflicting_stdin_roles_emit_no_result_and_consume_no_input() {
-        let command = Validate { schema: "-".into(), instance: "-".into(), source: None };
+        let command = Validate { schema: "-".into(), instance: "-".into(), source: None, evidence: true };
         let mut input = std::io::Cursor::new(b"untouched");
         let (mut out, mut err) = (Vec::new(), Vec::new());
         assert_eq!(command.run(&mut input, &mut out, &mut err), ErrorCode::Usage.as_process_exit());

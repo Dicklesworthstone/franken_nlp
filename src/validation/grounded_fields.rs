@@ -95,16 +95,25 @@ pub fn verify_source_fields(
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum EvidenceMode { Recover, CheckOnly }
+pub(crate) enum EvidenceMode {
+    Recover,
+    /// Bound the total retained pointer text for externally supplied schemas.
+    RecoverBounded { max_pointer_bytes: usize },
+    CheckOnly,
+}
 
 pub(crate) fn verify_source_fields_with_checkpoints<E>(
     schema: &SchemaNode, value: &JsonValue, source: &str, budget: GroundingBudget,
     mode: EvidenceMode,
     mut checkpoint: impl FnMut() -> Result<(), E>,
 ) -> Result<Vec<SourceFieldEvidence>, GroundingScanError<E>> {
-    let fields = match mode { EvidenceMode::Recover => Some(Vec::new()), EvidenceMode::CheckOnly => None };
-    let mut state = Verification { source, budget, fields };
-    state.walk(schema, value, "$", 0, &mut checkpoint)?;
+    let (fields, pointer_bytes_left) = match mode {
+        EvidenceMode::CheckOnly => (None, 0),
+        EvidenceMode::Recover => (Some(Vec::new()), usize::MAX),
+        EvidenceMode::RecoverBounded { max_pointer_bytes } => (Some(Vec::new()), max_pointer_bytes),
+    };
+    let mut state = Verification { source, budget, fields, pointer_bytes_left };
+    state.walk(schema, value, &mut String::new(), 0, &mut checkpoint)?;
     checkpoint().map_err(GroundingScanError::Checkpoint)?;
     Ok(state.fields.unwrap_or_default())
 }
@@ -113,34 +122,48 @@ struct Verification<'a> {
     source: &'a str,
     budget: GroundingBudget,
     fields: Option<Vec<SourceFieldEvidence>>,
+    pointer_bytes_left: usize,
 }
 impl Verification<'_> {
-    fn walk<E>(&mut self, schema: &SchemaNode, value: &JsonValue, path: &str, depth: usize,
+    fn walk<E>(&mut self, schema: &SchemaNode, value: &JsonValue, path: &mut String, depth: usize,
         checkpoint: &mut impl FnMut() -> Result<(), E>) -> Result<(), GroundingScanError<E>> {
         checkpoint().map_err(GroundingScanError::Checkpoint)?;
         if depth > 128 { return Err(FieldGroundingError::Shape.into()); }
         match (schema, value) {
             (SchemaNode::String { source: SourceAnnotation::Verbatim, .. }, JsonValue::String(text)) => {
                 self.budget.max_fields = self.budget.max_fields.checked_sub(1).ok_or(FieldGroundingError::FieldBudget)?;
+                if self.fields.is_some() {
+                    self.pointer_bytes_left = self.pointer_bytes_left.checked_sub(path.len().max(1))
+                        .ok_or(FieldGroundingError::AllocationRefused)?;
+                }
                 let mut spans = Vec::new();
                 scan(self.source, text, &mut self.budget, self.fields.is_some().then_some(&mut spans), &mut *checkpoint)?;
                 if let Some(fields) = &mut self.fields {
                     let occurrence = if spans.len() == 1 { SourceOccurrence::Anchored } else { SourceOccurrence::Ambiguous };
                     fields.try_reserve(1).map_err(|_| FieldGroundingError::AllocationRefused)?;
-                    fields.push(SourceFieldEvidence { json_pointer: path.to_owned(), occurrence, spans });
+                    // The established root-field spelling is "$"; child pointers start with '/'.
+                    let json_pointer = if depth == 0 { "$".to_owned() } else { path.clone() };
+                    fields.push(SourceFieldEvidence { json_pointer, occurrence, spans });
                 }
             }
             (SchemaNode::Object { properties, .. }, JsonValue::Object(values)) => {
                 for (name, value) in values {
                     let child = properties.get(name).ok_or(FieldGroundingError::Shape)?;
-                    let child_path = self.fields.is_some().then(|| pointer(path, &name.replace('~', "~0").replace('/', "~1")));
-                    self.walk(child, value, child_path.as_deref().unwrap_or(""), depth + 1, checkpoint)?;
+                    let parent_len = path.len();
+                    if self.fields.is_some() { push_pointer_key(path, name); }
+                    self.walk(child, value, path, depth + 1, checkpoint)?;
+                    path.truncate(parent_len);
                 }
             }
             (SchemaNode::Array { items, .. }, JsonValue::Array(values)) => {
                 for (i, value) in values.iter().enumerate() {
-                    let child_path = self.fields.is_some().then(|| pointer(path, &i.to_string()));
-                    self.walk(items, value, child_path.as_deref().unwrap_or(""), depth + 1, checkpoint)?;
+                    let parent_len = path.len();
+                    if self.fields.is_some() {
+                        path.push('/');
+                        path.push_str(&i.to_string());
+                    }
+                    self.walk(items, value, path, depth + 1, checkpoint)?;
+                    path.truncate(parent_len);
                 }
             }
             (SchemaNode::String { .. }, JsonValue::String(_))
@@ -152,8 +175,15 @@ impl Verification<'_> {
         Ok(())
     }
 }
-fn pointer(parent: &str, key: &str) -> String {
-    if parent == "$" { format!("/{key}") } else { format!("{parent}/{key}") }
+fn push_pointer_key(path: &mut String, key: &str) {
+    path.push('/');
+    for ch in key.chars() {
+        match ch {
+            '~' => path.push_str("~0"),
+            '/' => path.push_str("~1"),
+            _ => path.push(ch),
+        }
+    }
 }
 
 /// Independent exact matching, also useful for NER mention finalization.
@@ -264,6 +294,17 @@ const SCAN_CHECKPOINT_STEPS: usize = 4096;
 mod tests {
     use super::*;
     use crate::{grammar::{compile_json_schema, CompileLimits}, validation::{parse_json, validate_source_span, SourceSpan}};
+
+    #[test]
+    fn retained_pointer_bytes_are_budgeted_across_occurrences_of_array_items() {
+        let schema = compile_json_schema(r#"{"type":"array","maxItems":4,"items":{"type":"string","x-fnlp-source":"verbatim"}}"#,
+            CompileLimits::default()).unwrap();
+        let value = parse_json(r#"["a","b"]"#).unwrap();
+        let recover = |cap| verify_source_fields_with_checkpoints(schema.root(), &value, "ab",
+            GroundingBudget::default(), EvidenceMode::RecoverBounded { max_pointer_bytes: cap }, || Ok::<(), ()>(()));
+        assert_eq!(recover(4).unwrap().len(), 2);
+        assert_eq!(recover(3), Err(GroundingScanError::Verification(FieldGroundingError::AllocationRefused)));
+    }
 
     #[test]
     fn check_only_enforces_the_same_aggregate_field_match_and_scan_limits() {
