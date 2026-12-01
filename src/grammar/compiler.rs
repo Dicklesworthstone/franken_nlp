@@ -403,24 +403,23 @@ fn compile_node(
     }
     for operator in ["anyOf", "oneOf"] {
         if let Some(branches) = object.get(operator) {
-            return compile_nullable_union(operator, branches, object, pointer, limits);
+            return compile_union(operator, branches, object, pointer, limits);
         }
     }
-    let type_value = object
-        .get("type")
-        .ok_or_else(|| SchemaError::InvalidSchema {
-            pointer: pointer.to_owned(),
-            reason: "every schema node requires a type".to_owned(),
-        })?;
+    let allowed = parse_scalar_constraint(object, pointer)?;
     let type_pointer = pointer_key(pointer, "type");
-    let (schema_type, nullable) = match type_value.as_array() {
-        None => (parse_schema_type(type_value, &type_pointer)?, false),
-        Some([a, b]) if (a.as_string() == Some("null")) != (b.as_string() == Some("null")) => {
-            let other = if a.as_string() == Some("null") { b } else { a };
-            (parse_schema_type(other, &type_pointer)?, true)
+    let (schema_type, nullable) = if let Some(type_value) = object.get("type") {
+        match type_value.as_array() {
+            None => (parse_schema_type(type_value, &type_pointer)?, false),
+            Some([a, b]) if (a.as_string() == Some("null")) != (b.as_string() == Some("null")) => {
+                let other = if a.as_string() == Some("null") { b } else { a };
+                (parse_schema_type(other, &type_pointer)?, true)
+            }
+            Some(_) => return Err(SchemaError::InvalidSchema { pointer: type_pointer,
+                reason: "type array must contain null and exactly one other supported type".to_owned() }),
         }
-        Some(_) => return Err(SchemaError::InvalidSchema { pointer: type_pointer,
-            reason: "type array must contain null and exactly one other supported type".to_owned() }),
+    } else {
+        infer_choice_type(allowed.as_deref().unwrap_or_default(), pointer)?
     };
     if schema_type != SchemaType::Integer {
         for key in ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"] {
@@ -431,7 +430,52 @@ fn compile_node(
             }
         }
     }
-    let mut allowed = parse_scalar_constraint(object, schema_type, nullable, pointer)?;
+    for value in allowed.iter().flatten() {
+        if !(nullable && matches!(value, ScalarValue::Null)) && !scalar_matches_type(value, schema_type) {
+            return Err(SchemaError::InvalidSchema {
+                pointer: pointer.to_owned(),
+                reason: format!(
+                    "scalar {} is incompatible with declared type {}",
+                    value.type_name(),
+                    schema_type_name(schema_type)
+                ),
+            });
+        }
+    }
+    compile_choices(object, pointer, limits, schema_type, nullable, allowed)
+}
+
+/// A finite scalar declaration determines the output type even when the
+/// generator omits an explicit type. Integers and decimals share JSON's
+/// number domain. Null can accompany any one non-null scalar type.
+fn infer_choice_type(values: &[ScalarValue], pointer: &str) -> Result<(SchemaType, bool), SchemaError> {
+    if values.is_empty() {
+        return Err(SchemaError::InvalidSchema { pointer: pointer.to_owned(),
+            reason: "a schema requires a type or a finite scalar choice".to_owned() });
+    }
+    let mut kind = SchemaType::Null;
+    let mut nullable = false;
+    for value in values {
+        let next = match value {
+            ScalarValue::Null => { nullable = true; continue; }
+            ScalarValue::Boolean(_) => SchemaType::Boolean,
+            ScalarValue::String(_) => SchemaType::String,
+            ScalarValue::Number(n) if n.integer_value().is_some() => SchemaType::Integer,
+            ScalarValue::Number(_) => SchemaType::Number,
+        };
+        kind = match (kind, next) {
+            (SchemaType::Null, next) => next,
+            (a, b) if a == b => a,
+            (SchemaType::Integer, SchemaType::Number) | (SchemaType::Number, SchemaType::Integer) => SchemaType::Number,
+            _ => return Err(SchemaError::InvalidSchema { pointer: pointer.to_owned(),
+                reason: "finite choices must share a non-null scalar type".to_owned() }),
+        };
+    }
+    Ok((kind, nullable && kind != SchemaType::Null))
+}
+
+fn compile_choices(object: &BTreeMap<String, JsonValue>, pointer: &str, limits: CompileLimits,
+    schema_type: SchemaType, nullable: bool, mut allowed: Option<Vec<ScalarValue>>) -> Result<SchemaNode, SchemaError> {
     let null_allowed = nullable && allowed.as_ref().is_none_or(|values| values.contains(&ScalarValue::Null));
     let only_null = null_allowed && allowed.as_ref().is_some_and(|values| values.len() == 1);
     if only_null { allowed = None; }
@@ -458,24 +502,57 @@ fn validate_annotations(object: &BTreeMap<String, JsonValue>, pointer: &str) -> 
     Ok(())
 }
 
-/// Widely used schema generators express a nullable field as a two-way union.
-/// Disjoint JSON types make exactly-one and at-least-one equivalent here. Keep
-/// branch-local constraints on the non-null branch (especially enum/const).
-fn compile_nullable_union(operator: &str, branches: &JsonValue, object: &BTreeMap<String, JsonValue>,
+/// Lower disjoint nullable branches or finite scalar alternatives. A nullable
+/// branch retains its full declaration, including any source constraints.
+fn compile_union(operator: &str, branches: &JsonValue, object: &BTreeMap<String, JsonValue>,
     pointer: &str, limits: CompileLimits) -> Result<SchemaNode, SchemaError> {
     let at = pointer_key(pointer, operator);
     let unsupported = || SchemaError::UnsupportedKeyword { pointer: at.clone(), keyword: operator.to_owned() };
     if object.keys().any(|key| key != operator && !is_annotation(key)) { return Err(unsupported()); }
-    let Some([a, b]) = branches.as_array() else { return Err(unsupported()) };
+    let branches = branches.as_array().ok_or_else(&unsupported)?;
     let kind = |v: &JsonValue| v.as_object()?.get("type")?.as_string().map(|s| s == "null");
-    let (null, other, null_index, other_index) = match (kind(a), kind(b)) {
-        (Some(true), Some(false)) => (a, b, 0, 1),
-        (Some(false), Some(true)) => (b, a, 1, 0),
-        _ => return Err(unsupported()),
-    };
-    compile_node(null, &pointer_index(&at, null_index), limits)?;
-    let inner = compile_node(other, &pointer_index(&at, other_index), limits)?;
-    Ok(SchemaNode::Nullable(Box::new(inner)))
+    if let [a, b] = branches {
+        let pair = match (kind(a), kind(b)) {
+            (Some(true), Some(false)) => Some((a, b, 0, 1)),
+            (Some(false), Some(true)) => Some((b, a, 1, 0)),
+            _ => None,
+        };
+        if let Some((null, other, null_index, other_index)) = pair {
+            compile_node(null, &pointer_index(&at, null_index), limits)?;
+            let inner = compile_node(other, &pointer_index(&at, other_index), limits)?;
+            return Ok(SchemaNode::Nullable(Box::new(inner)));
+        }
+    }
+
+    // Pure finite branches can be lowered to an ordinary literal trie. An
+    // overlapping value is legal for anyOf, but fails exactly-one membership.
+    let mut choices = BTreeMap::<ScalarValue, usize>::new();
+    for (index, branch) in branches.iter().enumerate() {
+        let map = branch.as_object().ok_or_else(&unsupported)?;
+        if !map.keys().all(|k| matches!(k.as_str(), "type" | "const" | "enum") || is_annotation(k))
+            || !(map.contains_key("const") || map.contains_key("enum") || kind(branch) == Some(true)) {
+            return Err(unsupported());
+        }
+        let compiled = compile_node(branch, &pointer_index(&at, index), limits)?;
+        let inner = if let SchemaNode::Nullable(child) = &compiled {
+            *choices.entry(ScalarValue::Null).or_default() += 1;
+            child.as_ref()
+        } else { &compiled };
+        if matches!(inner, SchemaNode::Null { .. }) {
+            *choices.entry(ScalarValue::Null).or_default() += 1;
+        } else {
+            for choice in inner.allowed().ok_or_else(&unsupported)? {
+                *choices.entry(choice.clone()).or_default() += 1;
+            }
+        }
+    }
+    let values: Vec<_> = choices.into_iter().filter_map(|(value, count)|
+        (operator == "anyOf" || count == 1).then_some(value)).collect();
+    if values.is_empty() {
+        return Err(SchemaError::InvalidSchema { pointer: at, reason: "finite union has no legal scalar".to_owned() });
+    }
+    let (kind, nullable) = infer_choice_type(&values, &at)?;
+    compile_choices(&BTreeMap::new(), pointer, limits, kind, nullable, Some(values))
 }
 
 fn compile_typed_node(object: &BTreeMap<String, JsonValue>, pointer: &str, limits: CompileLimits,
@@ -767,8 +844,6 @@ fn parse_schema_type(value: &JsonValue, pointer: &str) -> Result<SchemaType, Sch
 
 fn parse_scalar_constraint(
     object: &BTreeMap<String, JsonValue>,
-    schema_type: SchemaType,
-    nullable: bool,
     pointer: &str,
 ) -> Result<Option<Vec<ScalarValue>>, SchemaError> {
     if object.contains_key("enum") && object.contains_key("const") {
@@ -808,18 +883,6 @@ fn parse_scalar_constraint(
         return Ok(None);
     };
 
-    for value in &values {
-        if !(nullable && matches!(value, ScalarValue::Null)) && !scalar_matches_type(value, schema_type) {
-            return Err(SchemaError::InvalidSchema {
-                pointer: pointer.to_owned(),
-                reason: format!(
-                    "scalar {} is incompatible with declared type {}",
-                    value.type_name(),
-                    schema_type_name(schema_type)
-                ),
-            });
-        }
-    }
     values.sort();
     Ok(Some(values))
 }

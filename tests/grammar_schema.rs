@@ -449,3 +449,41 @@ fn minimum_length_counts_decoded_scalars_across_generation_and_both_validators()
     let only_null = JsonProgram::compile(r#"{"type":["string","null"],"minLength":3,"maxLength":2}"#, limits).unwrap();
     assert_eq!(only_null.sample_json().unwrap(), "null");
 }
+
+#[test]
+fn literal_only_fields_and_finite_unions_generate_and_validate_exactly() {
+    use franken_nlp::grammar::runtime::JsonProgram;
+    for (schema, legal, illegal) in [
+        (r#"{"enum":["ok","unknown",null]}"#, vec![r#""ok""#, r#""unknown""#, "null"], vec!["true", r#""OK""#]),
+        (r#"{"const":9007199254740993}"#, vec!["9007199254740993"], vec!["9007199254740992","null"]),
+        (r#"{"enum":[true,null]}"#, vec!["true","null"], vec!["false","0"]),
+        (r#"{"const":null}"#, vec!["null"], vec!["0"]),
+        (r#"{"enum":[1,2.5,null]}"#, vec!["1","2.5e0","null"], vec!["2","true"]),
+        (r#"{"anyOf":[{"const":1},{"enum":[1.0,2,null]},{"const":4e0}]}"#,
+            vec!["1","2","4","null"], vec!["3","false"]),
+        (r#"{"oneOf":[{"const":1},{"enum":[1.0,2,null]},{"const":4e0}]}"#,
+            vec!["2","4","null"], vec!["1","3"]),
+        (r##"{"$defs":{"statuses":{"enum":["a","b",null]}},"oneOf":[{"$ref":"#/$defs/statuses"},{"enum":["b",null,"c"]}]}"##,
+            vec![r#""a""#,r#""c""#], vec![r#""b""#,"null"]),
+        (r#"{"type":"object","properties":{"state":{"const":"ready"}},"additionalProperties":false,"required":["state"]}"#,
+            vec![r#"{"state":"ready"}"#], vec![r#"{"state":null}"#,"{}"]),
+    ] {
+        let native = JsonProgram::compile(schema, CompileLimits::default()).unwrap();
+        let declaration = compile(schema);
+        for output in [native.sample_json().unwrap(), declaration.sample_json().unwrap()] {
+            assert!(legal.contains(&output.as_str()), "{schema} {output}");
+        }
+        for (instance, expected) in legal.iter().map(|s| (s, true)).chain(illegal.iter().map(|s| (s, false))) {
+            let mut state = native.initial_state();
+            assert_eq!(state.consume_bytes(instance.as_bytes()) && state.is_accepting(), expected);
+            assert_eq!(native.validate_json(instance).is_ok(), expected);
+            assert_eq!(declaration.validate_json(instance).is_ok(), expected);
+        }
+    }
+    for schema in [
+        r#"{"description":"unrestricted"}"#, r#"{"const":[]}"#, r#"{"enum":[1,1.0]}"#,
+        r#"{"enum":[false,"false"]}"#, r#"{"oneOf":[{"const":1e1},{"const":10.0}]}"#,
+        r#"{"anyOf":[{"const":"x","x-fnlp-source":"verbatim"},{"const":"y"}]}"#,
+        r#"{"anyOf":[{"const":"x"},{"enum":["y"],"unknown":false}]}"#,
+    ] { assert!(compile_json_schema(schema, CompileLimits::default()).is_err(), "{schema}"); }
+}

@@ -129,8 +129,16 @@ the null branch remains legal. The parent object's `required` list still
 determines whether a field can be omitted. String `title` and `description`
 annotations and JSON-valued `default` are accepted on nodes, including
 references. A default supplies documentation only and never inserts an
-extraction result. Other union shapes and assertion siblings on the union
-remain outside the supported grammar.
+extraction result.
+
+A field with a scalar `const` or `enum` can omit `type`. Its non-null choices
+must be strings, booleans, or numbers of one family. For example,
+`{"enum":["pending","paid",null]}` accepts either label or a JSON null.
+Schemas can also group finite choices into annotated `anyOf` or `oneOf`
+branches. With `{"oneOf":[{"enum":["A","B"]},{"enum":["B","C"]}]}`,
+the legal values are `"A"` and `"C"`. Changing the operator to `anyOf` also
+permits `"B"`. Finite alternatives accept `type`, `const`, `enum`, and
+annotations. Exact mathematical equality governs overlapping numeric choices.
 
 ## Extract integers within a range
 
