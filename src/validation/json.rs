@@ -37,6 +37,18 @@ impl Default for JsonLimits {
     }
 }
 
+impl JsonLimits {
+    /// Schema string budgets count decoded UTF-8 bytes. The lexical parser
+    /// must also allow their quotes and escapes within the whole output cap.
+    pub(crate) fn for_schema_instance(max_output_bytes: usize) -> Self {
+        Self {
+            max_input_bytes: max_output_bytes,
+            max_string_lexeme_bytes: max_output_bytes,
+            ..Self::default()
+        }
+    }
+}
+
 /// A parsed JSON value retaining exact number semantics.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum JsonValue {
@@ -449,7 +461,8 @@ pub(crate) fn parse_json_with_node_limit(
 }
 
 pub(crate) fn parse_json_with_locations(input: &str) -> Result<ParsedJson, JsonParseError> {
-    parse_json_with_locations_and_limits(input, JsonLimits::default())
+    let limits = JsonLimits::for_schema_instance(JsonLimits::default().max_input_bytes);
+    parse_json_with_locations_and_limits(input, limits)
 }
 
 fn parse_json_with_locations_and_limits(

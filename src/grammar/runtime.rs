@@ -308,10 +308,8 @@ impl JsonProgram {
     fn validated_value(&self, text: &str) -> Result<ValidationValue, SchemaError> {
         if text.len() > self.max_output_bytes { return Err(resource("output byte limit exceeded")); }
         let value = parse_json_with_limits(text, JsonLimits {
-            max_input_bytes: self.max_output_bytes,
-            max_string_lexeme_bytes: self.max_output_bytes,
             max_container_entries: self.max_output_bytes,
-            ..JsonLimits::default()
+            ..JsonLimits::for_schema_instance(self.max_output_bytes)
         }).map_err(|_| invalid("independent JSON parsing failed"))?;
         validate_value(self.schema.root(), &value)
             .map_err(|_| invalid("independent JSON validation failed"))?;

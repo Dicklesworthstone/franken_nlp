@@ -90,7 +90,8 @@ fn read_schema(path: &Path, input: &mut impl Read) -> Result<crate::grammar::Com
 
 fn validate_with_checkpoints<E>(schema: &crate::grammar::CompiledSchema, instance: &str, source: Option<&str>,
     evidence: bool, checkpoint: impl FnMut() -> Result<(), E>) -> Result<Report, InstanceError<E>> {
-    let value = validation::json::parse_json_with_node_limit(instance, JsonLimits::default(), 65_536)
+    let limits = JsonLimits::for_schema_instance(CompileLimits::default().max_output_bytes);
+    let value = validation::json::parse_json_with_node_limit(instance, limits, 65_536)
         .map_err(|error| match error.kind() {
             JsonParseErrorKind::Resource => Failure(ErrorCode::AdmissionOrResourceLimit, "instance_limit"),
             _ => Failure(ErrorCode::InputDecodeOrParse, "invalid_instance_json"),
@@ -171,6 +172,32 @@ mod tests {
             Err(Failure(ErrorCode::StructuredTaskNoResult, "verbatim_value_absent")));
         assert_eq!(validate_instance(&schema, instance, None, false),
             Err(Failure(ErrorCode::Usage, "verbatim_source_required")));
+    }
+
+    #[test]
+    fn offline_and_native_validators_agree_on_encoded_and_decoded_string_limits() {
+        let limits = CompileLimits::default();
+        let schema = r#"{"type":"string"}"#;
+        let compiled = compile_json_schema(schema, limits).unwrap();
+        let runtime = crate::grammar::runtime::JsonProgram::compile(schema, limits).unwrap();
+        let verdict = |instance: &str| validate_instance(&compiled, instance, None, false).map(drop);
+
+        for value in ["a".repeat(limits.max_string_bytes), "\n".repeat(limits.max_string_bytes)] {
+            let instance = serde_json::to_string(&value).unwrap();
+            assert!(instance.len() > JsonLimits::default().max_string_lexeme_bytes);
+            runtime.validate_json(&instance).unwrap();
+            validation::validate_json(compiled.root(), &instance).unwrap();
+            assert_eq!(verdict(&instance), Ok(()));
+        }
+
+        let decoded_overflow = serde_json::to_string(&"a".repeat(limits.max_string_bytes + 1)).unwrap();
+        assert!(runtime.validate_json(&decoded_overflow).is_err());
+        assert_eq!(verdict(&decoded_overflow),
+            Err(Failure(ErrorCode::StructuredTaskNoResult, "schema_constraint")));
+        let encoded_overflow = format!(r#""{}""#, r"\u0000".repeat(limits.max_output_bytes / 6 + 1));
+        assert!(runtime.validate_json(&encoded_overflow).is_err());
+        assert_eq!(verdict(&encoded_overflow),
+            Err(Failure(ErrorCode::AdmissionOrResourceLimit, "instance_limit")));
     }
 
     #[test]
