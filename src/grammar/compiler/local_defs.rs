@@ -4,7 +4,7 @@
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Position { Schema, PropertyMap, Data }
+enum Position { Schema, SchemaList, PropertyMap, Data }
 
 struct Definitions<'a> {
     entries: &'a BTreeMap<String, JsonValue>,
@@ -86,7 +86,10 @@ impl<'a> Definitions<'a> {
             JsonValue::Object(map) => {
                 if position == Position::Schema && let Some(reference) = map.get("$ref") {
                     let at = pointer_key(pointer, "$ref");
-                    if map.len() != 1 { return Err(invalid(&at, "a local reference must be the only schema keyword")); }
+                    validate_annotations(map, pointer)?;
+                    if map.keys().any(|key| key != "$ref" && !is_annotation(key)) {
+                        return Err(invalid(&at, "a local reference accepts only annotation siblings"));
+                    }
                     let path = reference.as_string().ok_or_else(|| invalid(&at, "expected a local reference string"))?;
                     self.ref_bytes_left = self.ref_bytes_left.checked_sub(path.len().saturating_add(1))
                         .ok_or_else(|| resource(&at, "local reference traversal exceeds schema byte cap"))?;
@@ -108,6 +111,7 @@ impl<'a> Definitions<'a> {
                     self.charge(1, pointer)?;
                     let child_position = match (position, key.as_str()) {
                         (Position::Schema, "properties") => Position::PropertyMap,
+                        (Position::Schema, "anyOf" | "oneOf") => Position::SchemaList,
                         (Position::Schema, "items") | (Position::PropertyMap, _) => Position::Schema,
                         _ => Position::Data,
                     };
@@ -119,8 +123,9 @@ impl<'a> Definitions<'a> {
             JsonValue::Array(items) => {
                 self.charge(2 + items.len().saturating_sub(1), pointer)?;
                 let mut out = Vec::new();
+                let child_position = if position == Position::SchemaList { Position::Schema } else { Position::Data };
                 for (i, item) in items.iter().enumerate() {
-                    out.push(self.lower(item, Position::Data, &pointer_index(pointer, i), depth + 1)?);
+                    out.push(self.lower(item, child_position, &pointer_index(pointer, i), depth + 1)?);
                 }
                 Ok(JsonValue::Array(out))
             }

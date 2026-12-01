@@ -60,10 +60,10 @@ instance paths, such as `/billing/city` and `/shipping/city`. For the example
 above, pass `--source-membership` during extraction and the original document
 to offline validation.
 
-A reference occupies a complete schema node and has the form `#/$defs/NAME`.
+A reference supplies the constraints for a complete node and has the form `#/$defs/NAME`.
 Names consist of ASCII letters, digits, underscores, dots, or hyphens.
 Definitions can reference other definitions. A root reference may sit beside
-the root `$defs`. Cycles, missing targets, and reference siblings fail during
+the root `$defs`. Cycles, missing targets, and assertion keywords beside a reference fail during
 schema compilation. Resolution stays inside the supplied document. Compilation
 checks unused definitions too. Expanded schema bytes and reference traversal
 each have a cumulative ceiling equal to the schema byte cap.
@@ -98,6 +98,30 @@ For a document containing neither city, the only legal result is
 `{"city":null}`. Either order of the two type names is accepted. A nullable
 integer, number, boolean, object or array follows the same rule.
 With `enum` or `const`, only explicitly listed values are permitted.
+
+Generated schemas can also express this as a disjoint `anyOf` or `oneOf`
+with two branches, in either order. One branch must declare `"type":"null"`;
+the other declares a single non-null type and can use a local reference.
+For example, this field accepts the strings `"ok"` and `"no"`, or JSON
+`null`.
+
+```json
+{
+  "title": "Status",
+  "description": "Choose a status when the document states one.",
+  "anyOf": [{"type":"string","enum":["ok","no"]},{"type":"null"}],
+  "default": null
+}
+```
+
+The non-null branch keeps its own enum, length, source, numeric, object or
+array constraints. When no source-bound enum member occurs in the document,
+the null branch remains legal. The parent object's `required` list still
+determines whether a field can be omitted. String `title` and `description`
+annotations and JSON-valued `default` are accepted on nodes, including
+references. A default supplies documentation only and never inserts an
+extraction result. Other union shapes and assertion siblings on the union
+remain outside the supported grammar.
 
 ## Extract integers within a range
 

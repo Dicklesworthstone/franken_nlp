@@ -357,6 +357,8 @@ pub fn compile_json_schema(
 
 const SUPPORTED_KEYWORDS: &[&str] = &[
     "type",
+    "anyOf",
+    "oneOf",
     "enum",
     "const",
     "properties",
@@ -384,12 +386,18 @@ fn compile_node(
             pointer: pointer.to_owned(),
             reason: "schema node must be an object".to_owned(),
         })?;
+    validate_annotations(object, pointer)?;
     for key in object.keys() {
-        if !SUPPORTED_KEYWORDS.contains(&key.as_str()) {
+        if !is_annotation(key) && !SUPPORTED_KEYWORDS.contains(&key.as_str()) {
             return Err(SchemaError::UnsupportedKeyword {
                 pointer: pointer_key(pointer, key),
                 keyword: key.clone(),
             });
+        }
+    }
+    for operator in ["anyOf", "oneOf"] {
+        if let Some(branches) = object.get(operator) {
+            return compile_nullable_union(operator, branches, object, pointer, limits);
         }
     }
     let type_value = object
@@ -427,6 +435,41 @@ fn compile_node(
     if only_null { Ok(SchemaNode::Null { allowed: None }) }
     else if null_allowed && !matches!(inner, SchemaNode::Null { .. }) { Ok(SchemaNode::Nullable(Box::new(inner))) }
     else { Ok(inner) }
+}
+
+/// These keywords describe a field to schema tooling. They never supply an
+/// output value, relax a constraint or change required-field semantics.
+fn is_annotation(key: &str) -> bool { matches!(key, "title" | "description" | "default") }
+
+fn validate_annotations(object: &BTreeMap<String, JsonValue>, pointer: &str) -> Result<(), SchemaError> {
+    for key in ["title", "description"] {
+        if object.get(key).is_some_and(|value| value.as_string().is_none()) {
+            return Err(SchemaError::InvalidSchema {
+                pointer: pointer_key(pointer, key), reason: format!("{key} must be a string annotation"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Widely used schema generators express a nullable field as a two-way union.
+/// Disjoint JSON types make exactly-one and at-least-one equivalent here. Keep
+/// branch-local constraints on the non-null branch (especially enum/const).
+fn compile_nullable_union(operator: &str, branches: &JsonValue, object: &BTreeMap<String, JsonValue>,
+    pointer: &str, limits: CompileLimits) -> Result<SchemaNode, SchemaError> {
+    let at = pointer_key(pointer, operator);
+    let unsupported = || SchemaError::UnsupportedKeyword { pointer: at.clone(), keyword: operator.to_owned() };
+    if object.keys().any(|key| key != operator && !is_annotation(key)) { return Err(unsupported()); }
+    let Some([a, b]) = branches.as_array() else { return Err(unsupported()) };
+    let kind = |v: &JsonValue| v.as_object()?.get("type")?.as_string().map(|s| s == "null");
+    let (null, other, null_index, other_index) = match (kind(a), kind(b)) {
+        (Some(true), Some(false)) => (a, b, 0, 1),
+        (Some(false), Some(true)) => (b, a, 1, 0),
+        _ => return Err(unsupported()),
+    };
+    compile_node(null, &pointer_index(&at, null_index), limits)?;
+    let inner = compile_node(other, &pointer_index(&at, other_index), limits)?;
+    Ok(SchemaNode::Nullable(Box::new(inner)))
 }
 
 fn compile_typed_node(object: &BTreeMap<String, JsonValue>, pointer: &str, limits: CompileLimits,
@@ -782,7 +825,7 @@ fn reject_irrelevant(
     accepted: &[&str],
 ) -> Result<(), SchemaError> {
     for key in object.keys() {
-        if !accepted.contains(&key.as_str()) {
+        if !is_annotation(key) && !accepted.contains(&key.as_str()) {
             return Err(SchemaError::InvalidSchema {
                 pointer: pointer_key(pointer, key),
                 reason: format!("keyword {key:?} is invalid for this declared type"),

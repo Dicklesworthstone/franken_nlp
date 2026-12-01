@@ -362,3 +362,60 @@ fn local_reference_errors_and_expansion_limits_fail_before_execution() {
     let result = compile_json_schema(&schema, CompileLimits { max_schema_bytes: schema.len(), ..limits });
     assert!(matches!(result, Err(SchemaError::Resource { .. })));
 }
+
+#[test]
+fn generated_nullable_enums_accept_null_and_only_the_declared_values() {
+    use franken_nlp::grammar::runtime::JsonProgram;
+    for op in ["oneOf", "anyOf"] {
+        for null_first in [true, false] {
+            let nullable = serde_json::json!({"type":"null","const":null});
+            let label = serde_json::json!({"$ref":"#/$defs/Label","description":"Categorize exactly"});
+            let branches = if null_first { vec![nullable, label] } else { vec![label, nullable] };
+            let mut field = serde_json::json!({"title":"Label","default":"unknown"});
+            field[op] = branches.into();
+            let schema = serde_json::json!({
+                "$defs":{"Label":{"title":"Label","type":"string","enum":["ok","no"]}},
+                "type":"object","properties":{"label":field},"required":["label"],
+                "additionalProperties":false,
+            }).to_string();
+            let native = JsonProgram::compile(&schema, CompileLimits::default()).unwrap();
+            let declared = compile(&schema);
+            for (instance, legal) in [(r#"{"label":"ok"}"#, true), (r#"{"label":null}"#, true),
+                (r#"{"label":"unknown"}"#, false), ("{}", false), (r#"{"label":0}"#, false)] {
+                let mut state = native.initial_state();
+                assert_eq!(state.consume_bytes(instance.as_bytes()) && state.is_accepting(), legal);
+                assert_eq!(native.validate_json(instance).is_ok(), legal);
+                assert_eq!(declared.validate_json(instance).is_ok(), legal);
+            }
+        }
+    }
+}
+
+#[test]
+fn nullable_union_source_branch_checks_membership_and_absence_separately() {
+    use franken_nlp::grammar::runtime::JsonProgram;
+    let schema = r#"{"description":"Extract an observed place, if present","anyOf":[
+        {"type":"string","const":"Paris","x-fnlp-source":"verbatim"},{"type":"null"}],"default":null}"#;
+    let run = |source| JsonProgram::compile_with_source(schema, source, CompileLimits::default(), Default::default()).unwrap();
+    let absent = run("Lima");
+    assert_eq!(absent.sample_json().unwrap(), "null");
+    assert!(absent.source_fields("null").unwrap().is_empty());
+    assert!(absent.validate_json(r#""Paris""#).is_err());
+    let present = run("Paris");
+    assert_eq!(present.source_fields(r#""Paris""#).unwrap().len(), 1);
+    assert!(present.validate_json("null").is_ok());
+}
+
+#[test]
+fn ambiguous_union_or_assertions_next_to_the_operator_still_fail_closed() {
+    for schema in [
+        r#"{"anyOf":[{"type":"string"},{"type":"integer"}]}"#,
+        r#"{"oneOf":[{"type":["string","null"]},{"type":"null"}]}"#,
+        r#"{"oneOf":[{"type":"null"},{"type":"null"}]}"#,
+        r#"{"anyOf":[{"type":"string"},{"type":"number"},{"type":"null"}]}"#,
+        r#"{"oneOf":[{"type":"integer"},{"type":"null"}],"enum":[null]}"#,
+        r#"{"anyOf":[{"type":"integer"},{"type":"null","const":false}]}"#,
+        r#"{"type":"boolean","description":[]}"#,
+        r##"{"$ref":"#/$defs/X","title":true,"$defs":{"X":{"type":"integer"}}}"##,
+    ] { assert!(compile_json_schema(schema, CompileLimits::default()).is_err(), "{schema}"); }
+}
