@@ -314,7 +314,12 @@ async fn download_release_parts_inner(
         if final_path.file_name().and_then(|name| name.to_str()) != Some(part.name.as_str()) {
             return Err(NetworkPullError::PartPath { part: index, detail: "manifest part must remain a portable basename" });
         }
-        if final_path.exists() {
+        let final_exists = match fs::symlink_metadata(&final_path) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => return Err(NetworkPullError::ExistingPart { part: index, detail: "cannot inspect final" }),
+        };
+        if final_exists {
             verify_final(index, part, &final_path, || checkpoint(cx, Some(index)))?;
             reused_total = reused_total.checked_add(part.bytes)
                 .ok_or(NetworkPullError::InvalidOptions("reused byte arithmetic overflow"))?;
@@ -336,8 +341,8 @@ async fn download_release_parts_inner(
         if start == part.bytes {
             let observed = hex_lower(&prefix_hasher.clone().finalize());
             if observed == part.sha256 {
-                publish_part(index, &staging_path, &final_path)?;
-                verify_final(index, part, &final_path, || checkpoint(cx, Some(index)))?;
+                publish_part(index, part, &mut staging, &staging_path, &final_path,
+                    || checkpoint(cx, Some(index)))?;
                 reused_total = reused_total.checked_add(part.bytes)
                     .ok_or(NetworkPullError::InvalidOptions("reused byte arithmetic overflow"))?;
                 reports.push(NetworkPartReport {
@@ -437,8 +442,8 @@ async fn download_release_parts_inner(
                 options.max_new_bytes, downloaded_total)?;
             return Err(exhausted_mirrors(index, passes.attempted, last_error));
         };
-        publish_part(index, &staging_path, &final_path)?;
-        verify_final(index, part, &final_path, || checkpoint(cx, Some(index)))?;
+        publish_part(index, part, &mut staging, &staging_path, &final_path,
+            || checkpoint(cx, Some(index)))?;
         reports.push(NetworkPartReport {
             part: index, name: part.name.clone(), bytes: part.bytes, sha256: part.sha256.clone(),
             state: NetworkPartState::Downloaded, mirror_index: Some(mirror_index), resumed_bytes: resumed,
@@ -1021,13 +1026,26 @@ fn verify_final(part: usize, expected: &ReleasePart, path: &Path,
         return Err(NetworkPullError::ExistingPart { part, detail: "final is not the declared regular file length" });
     }
     let mut file = File::open(path).map_err(|_| NetworkPullError::ExistingPart { part, detail: "cannot open final" })?;
+    check_part_path(part, &file, path, expected.bytes)?;
+    verify_part_bytes(part, expected, &mut file, &mut check)?;
+    check_part_path(part, &file, path, expected.bytes)?;
+    Ok(())
+}
+
+fn verify_part_bytes(
+    part: usize, expected: &ReleasePart, file: &mut File,
+    check: &mut impl FnMut() -> Result<(), NetworkPullError>,
+) -> Result<(), NetworkPullError> {
+    file.rewind().map_err(|error| staging_error(part, "rewind-part", error))?;
     let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
     let mut hasher = Sha256::new();
-    loop {
+    let mut remaining = expected.bytes;
+    while remaining > 0 {
         check()?;
-        let read = file.read(&mut buffer).map_err(|_| NetworkPullError::ExistingPart { part, detail: "cannot hash final" })?;
-        if read == 0 { break; }
-        hasher.update(&buffer[..read]);
+        let take = remaining.min(buffer.len() as u64) as usize;
+        file.read_exact(&mut buffer[..take]).map_err(|error| staging_error(part, "read-part", error))?;
+        hasher.update(&buffer[..take]);
+        remaining -= take as u64;
     }
     check()?;
     let observed = hex_lower(&hasher.finalize());
@@ -1037,8 +1055,50 @@ fn verify_final(part: usize, expected: &ReleasePart, path: &Path,
     Ok(())
 }
 
-fn publish_part(part: usize, staging: &Path, final_path: &Path) -> Result<(), NetworkPullError> {
+/// Authenticate the held bytes before creating the no-replace final name.
+/// A failed readback or cancellation must leave the stage eligible for retry.
+fn publish_part(
+    part: usize, expected: &ReleasePart, file: &mut File, staging: &Path, final_path: &Path,
+    mut check: impl FnMut() -> Result<(), NetworkPullError>,
+) -> Result<(), NetworkPullError> {
+    check()?;
+    check_mutable_part(part, file)?;
+    check_part_path(part, file, staging, expected.bytes)?;
+    file.sync_all().map_err(|error| staging_error(part, "sync-before-publication", error))?;
+    verify_part_bytes(part, expected, file, &mut check)?;
+    check()?;
+    check_part_path(part, file, staging, expected.bytes)?;
     fs::hard_link(staging, final_path).map_err(|error| staging_error(part, "publish-no-replace-hard-link", error))?;
+    check_part_path(part, file, final_path, expected.bytes)?;
+    Ok(())
+}
+
+// Windows path metadata can omit file IDs. Read both IDs through open
+// handles so a same-size replacement cannot stand in for the verified file.
+fn check_part_path(
+    part: usize, held: &File, path: &Path, expected_len: u64,
+) -> Result<(), NetworkPullError> {
+    super::check_staging_path(held, path, expected_len)
+        .map_err(|error| NetworkPullError::Staging {
+            part, operation: "check-part-path", detail: error.to_string(),
+        })?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let named = File::open(path).map_err(|error| staging_error(part, "open-for-identity", error))?;
+        let identify = |file: &File| {
+            let metadata = file.metadata().map_err(|error| staging_error(part, "inspect-file-id", error))?;
+            metadata.volume_serial_number().zip(metadata.file_index())
+                .ok_or(NetworkPullError::Staging {
+                    part, operation: "inspect-file-id", detail: "file identity unavailable".to_owned(),
+                })
+        };
+        if identify(held)? != identify(&named)? {
+            return Err(NetworkPullError::Staging {
+                part, operation: "check-part-path", detail: "part pathname changed".to_owned(),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -1181,7 +1241,7 @@ mod tests {
         file.write_all(b"abcdef").unwrap();
         let part = ReleasePart { id: 0, name: "fixture.part00".to_owned(), bytes: 6,
             sha256: hex_lower(&Sha256::digest(b"abcdef")), mirrors: Vec::new() };
-        publish_part(0, &path, &final_path).unwrap();
+        publish_part(0, &part, &mut file, &path, &final_path, || Ok(())).unwrap();
         drop(file);
         assert!(matches!(open_partial(0, &path, true), Err(NetworkPullError::Staging {
             operation: "mutable-stage-ownership", ..
@@ -1189,6 +1249,45 @@ mod tests {
         verify_final(0, &part, &final_path, || Ok(())).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"abcdef");
         assert_eq!(fs::read(&final_path).unwrap(), b"abcdef");
+    }
+
+    #[test]
+    fn failed_readback_or_cancelled_publication_leaves_final_available_for_retry() {
+        let path = attempt_path();
+        let final_path = path.with_extension("part");
+        let mut file = open_partial(0, &path, false).unwrap();
+        let part = ReleasePart { id: 0, name: "fixture.part00".to_owned(), bytes: 4,
+            sha256: hex_lower(&Sha256::digest(b"good")), mirrors: Vec::new() };
+        file.write_all(b"oops").unwrap();
+        assert!(matches!(publish_part(0, &part, &mut file, &path, &final_path, || Ok(())),
+            Err(NetworkPullError::Digest { .. })));
+        assert!(!final_path.exists());
+        file.rewind().unwrap();
+        file.write_all(b"good").unwrap();
+        let mut polls = 0;
+        assert!(matches!(publish_part(0, &part, &mut file, &path, &final_path, || {
+            polls += 1;
+            if polls == 3 { Err(NetworkPullError::cancelled(DecodeCancellationKind::Deadline, Some(0))) }
+            else { Ok(()) }
+        }), Err(NetworkPullError::Cancelled { .. })));
+        assert!(!final_path.exists());
+        publish_part(0, &part, &mut file, &path, &final_path, || Ok(())).unwrap();
+        assert_eq!(fs::read(final_path).unwrap(), b"good");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn replaced_staging_name_is_rejected_even_if_length_and_digest_match() {
+        let path = attempt_path();
+        let final_path = path.with_extension("part");
+        let mut file = open_partial(0, &path, false).unwrap();
+        file.write_all(b"good").unwrap();
+        let part = ReleasePart { id: 0, name: "fixture.part00".to_owned(), bytes: 4,
+            sha256: hex_lower(&Sha256::digest(b"good")), mirrors: Vec::new() };
+        fs::rename(&path, path.with_extension("original")).unwrap();
+        fs::write(&path, b"good").unwrap();
+        assert!(publish_part(0, &part, &mut file, &path, &final_path, || Ok(())).is_err());
+        assert!(!final_path.exists());
     }
 
     #[test]
