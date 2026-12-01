@@ -152,9 +152,17 @@ fn detokenization_transducer_is_a_separate_exact_byte_boundary() {
 
 #[test]
 fn pinned_real_vocab_trie_covers_decodable_rows_and_excludes_embedding_padding() {
-    let trie = VocabTrie::from_tokenizer(&real_tokenizer(), NANBEIGE_VOCAB_SIZE)
+    let tokenizer = real_tokenizer();
+    let trie = VocabTrie::from_tokenizer(&tokenizer, NANBEIGE_VOCAB_SIZE)
         .expect("pinned real vocabulary trie builds without model weights");
     assert_eq!(trie.vocab_size(), NANBEIGE_VOCAB_SIZE);
+    let probe = tokenizer.encode_byte_fallback_only(&[0]).unwrap()[0];
+    for id in 0..NANBEIGE_VOCAB_SIZE as u32 {
+        let decoded = tokenizer.decode_bytes(&[probe, id]).ok();
+        let expected = decoded.as_deref().and_then(|bytes| bytes.strip_prefix(&[0]))
+            .filter(|bytes| !bytes.is_empty());
+        assert_eq!(trie.token_bytes(id), expected, "row {id}");
+    }
     assert_eq!(
         trie.token_bytes(166_143),
         None,

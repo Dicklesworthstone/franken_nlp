@@ -10,7 +10,7 @@
 //! component and it accepts only a [`SchemaMaskKey`], so source products must
 //! remain in request-owned state rather than entering this cross-request map.
 
-use std::{collections::{BTreeMap, btree_map}, error::Error, fmt};
+use std::{collections::BTreeMap, error::Error, fmt, ops::Range};
 
 use crate::tokenizer::bpe::{DecodeBytesError, EncodeError, SpBpeTokenizer};
 
@@ -114,8 +114,9 @@ pub trait ByteState: Clone {
 
 #[derive(Clone, Debug, Default)]
 struct TrieNode {
-    children: BTreeMap<u8, usize>,
-    terminal_ids: Vec<u32>,
+    incoming: u8,
+    children: Range<usize>,
+    terminal_ids: Range<usize>,
 }
 
 /// Exact byte-emission transducer for one tokenizer and model-logit width.
@@ -125,7 +126,10 @@ struct TrieNode {
 /// context-sensitive leading-whitespace behavior before the trie is built.
 #[derive(Clone, Debug)]
 pub struct DetokenizationTransducer {
-    emitted_by_token: Vec<Option<Vec<u8>>>,
+    // Consecutive boundaries describe each model row. An empty range is a
+    // padding row or a non-emitting control piece.
+    offsets: Vec<usize>,
+    emitted: Vec<u8>,
     emitting_token_count: usize,
 }
 
@@ -150,30 +154,32 @@ impl DetokenizationTransducer {
                 token_count: probe_ids.len(),
             });
         };
-        if tokenizer.decode_bytes(&[*probe_id]).as_deref() != Ok(&[0][..]) {
-            return Err(VocabTrieBuildError::ProbeRoundTrip);
-        }
+        let mut probe = Vec::new();
+        let mut after_probe = false;
+        tokenizer.decode_piece_into(*probe_id, &mut after_probe, &mut probe)
+            .map_err(|_| VocabTrieBuildError::ProbeRoundTrip)?;
+        if probe != [0] { return Err(VocabTrieBuildError::ProbeRoundTrip); }
 
-        let mut emitted_by_token = vec![None; model_vocab_size];
+        let boundary_count = model_vocab_size.checked_add(1)
+            .ok_or(VocabTrieBuildError::VocabSizeOutOfRange { model_vocab_size })?;
+        let mut offsets = Vec::new();
+        offsets.try_reserve_exact(boundary_count).map_err(|_| VocabTrieBuildError::AllocationRefused)?;
+        let mut emitted = Vec::new();
         let mut emitting_token_count = 0;
+        offsets.push(0);
         for index in 0..model_vocab_size {
-            let token_id = u32::try_from(index)
-                .expect("model vocabulary width was checked to fit u32 before allocation");
-            let decoded = match tokenizer.decode_bytes(&[*probe_id, token_id]) {
-                Ok(decoded) => decoded,
-                Err(DecodeBytesError::UnknownTokenId { .. }) => continue,
-            };
-            let Some(emitted) = decoded.strip_prefix(&[0]) else {
-                return Err(VocabTrieBuildError::ProbePrefixLost { token_id });
-            };
-            if emitted.is_empty() {
-                continue;
+            let token_id = index as u32; // width was checked above
+            let start = emitted.len();
+            let mut marker_consumed = after_probe;
+            match tokenizer.decode_piece_into(token_id, &mut marker_consumed, &mut emitted) {
+                Ok(()) => emitting_token_count += usize::from(emitted.len() != start),
+                Err(DecodeBytesError::UnknownTokenId { .. }) => emitted.truncate(start),
             }
-            emitted_by_token[index] = Some(emitted.to_vec());
-            emitting_token_count += 1;
+            offsets.push(emitted.len());
         }
         Ok(Self {
-            emitted_by_token,
+            offsets,
+            emitted,
             emitting_token_count,
         })
     }
@@ -181,7 +187,7 @@ impl DetokenizationTransducer {
     /// Model-logit width, including non-token padding rows.
     #[must_use]
     pub fn vocab_size(&self) -> usize {
-        self.emitted_by_token.len()
+        self.offsets.len() - 1
     }
 
     /// Number of model-logit rows with a nonempty emitted byte sequence.
@@ -193,10 +199,9 @@ impl DetokenizationTransducer {
     /// Exact bytes emitted after prior prompt/template output already exists.
     #[must_use]
     pub fn emitted_bytes(&self, token_id: u32) -> Option<&[u8]> {
-        usize::try_from(token_id)
-            .ok()
-            .and_then(|index| self.emitted_by_token.get(index))
-            .and_then(Option::as_deref)
+        let index = usize::try_from(token_id).ok()?;
+        let (start, end) = (*self.offsets.get(index)?, *self.offsets.get(index.checked_add(1)?)?);
+        (start < end).then(|| &self.emitted[start..end])
     }
 }
 
@@ -208,6 +213,7 @@ impl DetokenizationTransducer {
 #[derive(Clone, Debug)]
 pub struct VocabTrie {
     nodes: Vec<TrieNode>,
+    token_order: Vec<u32>,
     transducer: DetokenizationTransducer,
 }
 
@@ -229,20 +235,36 @@ impl VocabTrie {
     /// Build a trie from one already-audited exact-byte transducer.
     #[must_use]
     pub fn from_transducer(transducer: DetokenizationTransducer) -> Self {
-        let mut trie = Self {
-            nodes: vec![TrieNode::default()],
-            transducer,
-        };
-        for index in 0..trie.transducer.vocab_size() {
-            let token_id = u32::try_from(index)
-                .expect("detokenization transducer width was checked to fit u32");
-            let Some(bytes) = trie.transducer.emitted_bytes(token_id) else {
-                continue;
-            };
-            let bytes = bytes.to_vec();
-            trie.insert(token_id, &bytes);
+        // Lexicographic order makes both terminals and each next-byte group
+        // contiguous. Equal byte surfaces retain ascending model row IDs.
+        let mut token_order = Vec::with_capacity(transducer.emitting_token_count());
+        for index in 0..transducer.vocab_size() {
+            let id = index as u32;
+            if transducer.emitted_bytes(id).is_some() { token_order.push(id); }
         }
-        trie
+        let bytes = |id: u32| transducer.emitted_bytes(id).expect("indexed row emits bytes");
+        token_order.sort_unstable_by(|&a, &b| bytes(a).cmp(bytes(b)).then(a.cmp(&b)));
+
+        let mut nodes = vec![TrieNode::default()];
+        let mut pending = vec![(0, 0..token_order.len(), 0)];
+        while let Some((node_index, rows, depth)) = pending.pop() {
+            let terminals = token_order[rows.clone()].partition_point(|&id| bytes(id).len() == depth);
+            let mut start = rows.start + terminals;
+            nodes[node_index].terminal_ids = rows.start..start;
+            let first_child = nodes.len();
+            while start < rows.end {
+                let byte = bytes(token_order[start])[depth];
+                let end = if bytes(token_order[rows.end - 1])[depth] == byte { rows.end } else {
+                    start + token_order[start..rows.end].partition_point(|&id| bytes(id)[depth] <= byte)
+                };
+                let child = nodes.len();
+                nodes.push(TrieNode { incoming: byte, ..TrieNode::default() });
+                pending.push((child, start..end, depth + 1));
+                start = end;
+            }
+            nodes[node_index].children = first_child..nodes.len();
+        }
+        Self { nodes, token_order, transducer }
     }
 
     /// The configured model-logit width, including any non-token padding rows.
@@ -275,22 +297,7 @@ impl VocabTrie {
         &self.transducer
     }
 
-    fn insert(&mut self, token_id: u32, bytes: &[u8]) {
-        let mut node = 0;
-        for &byte in bytes {
-            let next = match self.nodes[node].children.get(&byte).copied() {
-                Some(existing) => existing,
-                None => {
-                    let created = self.nodes.len();
-                    self.nodes.push(TrieNode::default());
-                    self.nodes[node].children.insert(byte, created);
-                    created
-                }
-            };
-            node = next;
-        }
-        self.nodes[node].terminal_ids.push(token_id);
-    }
+
 }
 
 /// Bounds one materialization and provides a cancellation checkpoint cadence.
@@ -363,7 +370,7 @@ impl VocabMaskOracle {
         let mut mask = DenseTokenMask::try_empty(self.trie.vocab_size())?;
         let mut visits = 0_usize;
         let maximum_pending = self.trie.node_count().min(limits.max_trie_node_visits);
-        let mut pending: Vec<(S, btree_map::Iter<'_, u8, usize>)> = Vec::new();
+        let mut pending: Vec<(S, Range<usize>)> = Vec::new();
         let mut next = Some((0, initial_state.clone()));
         while let Some((node_index, mut state)) = next.take() {
             visits = visits.checked_add(1).ok_or(MaskOracleError::WorkCounterOverflow)?;
@@ -378,12 +385,13 @@ impl VocabMaskOracle {
                 return Err(MaskOracleError::CancelledAtCheckpoint { trie_node_visits: visits });
             }
             let node = &self.trie.nodes[node_index];
-            for &token_id in &node.terminal_ids {
+            for &token_id in &self.trie.token_order[node.terminal_ids.clone()] {
                 mask.set_legal(token_id)?;
             }
-            let mut children = node.children.iter();
+            let mut children = node.children.clone();
             loop {
-                if let Some((&byte, &child)) = children.next() {
+                if let Some(child) = children.next() {
+                    let byte = self.trie.nodes[child].incoming;
                     let mut child_state = state.clone();
                     if child_state.consume(byte) {
                         if children.len() != 0 {
@@ -576,6 +584,7 @@ impl SchemaMaskCache {
 #[derive(Debug)]
 pub enum VocabTrieBuildError {
     ZeroVocabSize,
+    AllocationRefused,
     VocabSizeOutOfRange { model_vocab_size: usize },
     ProbeEncode(EncodeError),
     ProbeNotOneToken { token_count: usize },
@@ -586,6 +595,7 @@ pub enum VocabTrieBuildError {
 impl fmt::Display for VocabTrieBuildError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::AllocationRefused => formatter.write_str("vocabulary offset table allocation refused"),
             Self::ZeroVocabSize => {
                 formatter.write_str("vocab trie requires a nonzero model vocabulary size")
             }
