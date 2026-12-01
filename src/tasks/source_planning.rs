@@ -29,6 +29,8 @@ use super::{
     summarize::{SummaryError, SummaryOptions, SummaryPlan, SummaryResult},
 };
 
+/// Exact typed-mention grouping for native document maps.
+pub mod entity_reduction;
 pub mod quantized;
 pub mod grouped_int4;
 

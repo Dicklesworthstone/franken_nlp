@@ -1,4 +1,11 @@
 use super::*;
+use crate::{tasks::ner::{NamedEntity, EntityType}, validation::grounded_fields::SourceOccurrence};
+fn proposal<'a>(u: &mut Union<'a>, chunk_id: usize, chunk: VerifiedSourceSpan,
+    entity: &'a NamedEntity, spans: &[VerifiedSourceSpan]) -> Result<(), UnionError> {
+    u.add_chunk(chunk_id, chunk, std::slice::from_ref(entity),
+        std::iter::once(Some((0, spans))), &mut Continue)
+}
+
 
 struct Continue;
 impl DecodeStepControl for Continue {
@@ -22,13 +29,14 @@ fn typed_surface_union_preserves_chunk_local_ambiguity_and_deduplicates_proposal
     let first_chunk = span(0, 8, 0, 4);
     let second_chunk = span(8, 11, 4, 5);
     for _ in 0..2 {
-        u.add(0, first_chunk, &first, &first.spans, &mut Continue).unwrap();
+        proposal(&mut u, 0, first_chunk, &first, &first.spans).unwrap();
     }
-    u.add(1, second_chunk, &next, &[second_chunk], &mut Continue).unwrap();
-    u.add(1, second_chunk, &place, &[second_chunk], &mut Continue).unwrap();
+    proposal(&mut u, 1, second_chunk, &next, &[second_chunk]).unwrap();
+    proposal(&mut u, 1, second_chunk, &place, &[second_chunk]).unwrap();
+    let u = u.finish(&mut Continue).unwrap();
     assert_eq!((u.proposals, u.spans, u.work), (4, 4, 18));
-    assert_eq!(u.rows.len(), 2);
-    let people = &u.rows[&(EntityType::Person, "李")];
+    assert_eq!(u.entities.len(), 2);
+    let people = &u.entities.iter().find(|row| row.entity_type == EntityType::Person && row.text == "李").unwrap().contributing_chunks;
     assert_eq!(people.len(), 2);
     assert_eq!(people[0].occurrence, SourceOccurrence::Ambiguous);
     assert_eq!(people[0].spans, first.spans);
@@ -43,14 +51,14 @@ fn invalid_coordinates_and_complete_evidence_limits_refuse() {
     let chunk = span(6, 12, 2, 4);
     let good = [span(6, 9, 2, 3), span(9, 12, 3, 4)];
     for bad in [span(6, 10, 2, 3), span(6, 9, 1, 2), span(7, 10, 2, 3)] {
-        assert!(Union::new(Int8EntityLimits::default()).add(1, chunk, &e, &[bad, good[1]], &mut Continue).is_err());
+        assert!(proposal(&mut Union::new(Int8EntityLimits::default()), 1, chunk, &e, &[bad, good[1]]).is_err());
     }
     let defaults = Int8EntityLimits::default();
     for limits in [Int8EntityLimits { max_evidence_spans: 1, ..defaults },
         Int8EntityLimits { max_scan_work: 4, ..defaults }, Int8EntityLimits { max_result_bytes: 2, ..defaults }] {
-        assert!(Union::new(limits).add(1, chunk, &e, &good, &mut Continue).is_err());
+        assert!(proposal(&mut Union::new(limits), 1, chunk, &e, &good).is_err());
     }
     let mut u = Union::new(Int8EntityLimits { max_proposals: 1, ..defaults });
-    u.add(1, chunk, &e, &good, &mut Continue).unwrap();
-    assert!(u.add(1, chunk, &e, &good, &mut Continue).is_err());
+    proposal(&mut u, 1, chunk, &e, &good).unwrap();
+    assert!(proposal(&mut u, 1, chunk, &e, &good).is_err());
 }

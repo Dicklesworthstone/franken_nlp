@@ -20,6 +20,8 @@ mod execution;
 mod completion_binding;
 /// Shared native decoder layers over independently planned source chunks.
 pub mod cohort;
+/// Exact document-wide typed mentions with all contributing-chunk occurrences.
+pub mod entity_reduction;
 pub mod summary;
 /// Complete document-wide exact keyphrase union and deterministic final ranking.
 pub mod keyphrases;

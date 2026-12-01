@@ -444,3 +444,42 @@ fn planning_cancellation_and_empty_input_are_typed_and_never_execute() {
     assert!(matches!(p.plan_int4_map_with_control("", &task, budget(), &context,
         SourcePlanningLimits::default(), limits(), 32, &mut Continue), Err(Int4SourceMapError::EmptySource)));
 }
+
+#[test]
+fn document_entities_keep_every_ambiguous_unicode_occurrence_and_refuse_partial_results() {
+    use entity_reduction::Int4EntityLimits;
+    let p = planner();
+    let source = "李李李李李李";
+    let plan = prepare(&p, source, limits());
+    let expected = plan.preflight_metadata();
+    let ids = admitted(&plan);
+    let driver = script(&plan);
+    let mut run = plan.execute_with_driver(&ids, driver).unwrap();
+    let bounds = Int4EntityLimits { max_result_bytes: 4096, ..Int4EntityLimits::default() };
+    let result = expected.reduce_entities_with_control(&run, bounds, &mut Continue).unwrap();
+    assert_eq!(result.entities.len(), 1);
+    assert_eq!(result.entities[0].text, "李");
+    assert_eq!(result.entities[0].entity_type, EntityType::Person);
+    assert_eq!(result.model_work, run.model_work);
+    assert_eq!(result.proposal_count, expected.chunk_count());
+    assert_eq!(result.evidence_span_count, 6);
+    let evidence = &result.entities[0].contributing_chunks;
+    assert_eq!(evidence.len(), expected.chunk_count());
+    let mut expected_scalar = 0;
+    for (i, chunk) in evidence.iter().enumerate() {
+        assert_eq!(chunk.chunk_id, i);
+        assert_eq!(chunk.occurrence, SourceOccurrence::Ambiguous);
+        for span in &chunk.spans {
+            assert_eq!((span.scalar_start, span.scalar_end), (expected_scalar, expected_scalar + 1));
+            assert_eq!(&source[span.byte_start..span.byte_end], "李");
+            expected_scalar += 1;
+        }
+    }
+    assert_eq!(expected_scalar, 6);
+    for limit in [Int4EntityLimits { max_evidence_spans: 5, ..bounds },
+        Int4EntityLimits { max_proposals: 1, ..bounds }, Int4EntityLimits { max_result_bytes: 8, ..bounds }] {
+        assert!(expected.reduce_entities_with_control(&run, limit, &mut Continue).is_err());
+    }
+    run.group_width += 1;
+    assert!(expected.reduce_entities_with_control(&run, bounds, &mut Continue).is_err());
+}
