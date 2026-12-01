@@ -25,6 +25,19 @@ numbers. It leaves undashed identifiers outside its scope. A match describes
 the format and carries no evidence of issuance. See the [SSA assignment
 rules](https://www.ssa.gov/employer/randomizationfaqs.html).
 
+Add `iban` to `--rules` to redact international bank account numbers. The
+detector checks the national length and character layout for all 89 entries
+in SWIFT registry release 103 and verifies the MOD 97-10 check digits. It
+accepts contiguous ASCII letters and digits or print groups of four separated
+by one ASCII space. ASCII letters may use either case. The edit covers the
+whole identifier, including internal spaces. Pseudonyms use the original
+spelling. A match indicates a checksum-valid format; account existence and
+ownership require independent evidence. [SWIFT IBAN registry, release 103](https://www.swift.com/swift-resource/9606/download).
+
+```sh
+fnlp redact --rules-only --rules email,iban --verify document.txt
+```
+
 The default action is `placeholder`; `mask` and `pseudonymize` are also
 implemented. Verification reruns the selected rules on the transformed text by
 default; `--verify` makes that intent explicit. `--no-verify` is an explicit

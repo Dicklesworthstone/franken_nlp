@@ -1,0 +1,18 @@
+{
+  "profile": "ascii-contact-ip-luhn-iso-date-ssn-iban-r103-v1",
+  "cases": [
+    {"id":"electronic-and-print","enabled":["iban"],"source":"顧客 (DE43123456789012345678), next gb54 test 1234 5678 9012 34.","expected":[["iban","DE43123456789012345678"],["iban","gb54 test 1234 5678 9012 34"]]},
+    {"id":"alphanumeric-domestic","enabled":["iban"],"source":"FR67 1234 5678 90A7 B6C5 D4E3 F12","expected":[["iban","FR67 1234 5678 90A7 B6C5 D4E3 F12"]]},
+    {"id":"multiple-adjacent-fields","enabled":["iban"],"source":"NL42TEST1234567890/NO2812345678901","expected":[["iban","NL42TEST1234567890"],["iban","NO2812345678901"]]},
+    {"id":"reject-checksum","enabled":["iban"],"source":"DE43123456789012345670","expected":[]},
+    {"id":"reject-national-alphabet","enabled":["iban"],"source":"GB98123412345678901234","expected":[]},
+    {"id":"reject-unknown-country","enabled":["iban"],"source":"US42123456789012345678","expected":[]},
+    {"id":"reject-partial","enabled":["iban"],"source":"DE4312345678901234567! DE43123456789012345678Q","expected":[]},
+    {"id":"reject-embedded","enabled":["iban"],"source":"xDE43123456789012345678; gb54test12345678901234_row","expected":[]},
+    {"id":"reject-misgrouped","enabled":["iban"],"source":"DE4312 3456789012345678; gb54  test 1234 5678 9012 34","expected":[]},
+    {"id":"reject-unicode-substitution","enabled":["iban"],"source":"ＤE43123456789012345678","expected":[]},
+    {"id":"reject-reserved-00","enabled":["iban"],"source":"DE00000000000000000066","expected":[]},
+    {"id":"reject-reserved-01","enabled":["iban"],"source":"DE01000000000000000048","expected":[]},
+    {"id":"reject-reserved-99","enabled":["iban"],"source":"DE99000000000000000030","expected":[]}
+  ]
+}

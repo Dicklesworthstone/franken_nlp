@@ -29,7 +29,7 @@ impl From<quantized::Int8RedactionError> for long::LongRedactionError {
 #[serde(rename_all = "snake_case")]
 pub enum PiiKind {
     Email, Phone, Url, IpAddress, CreditCard, Date,
-    Person, Organization, Location, Time, Money, Product, Event, UsSsn,
+    Person, Organization, Location, Time, Money, Product, Event, UsSsn, Iban,
 }
 impl PiiKind {
     pub const fn label(self) -> &'static str {
@@ -38,14 +38,14 @@ impl PiiKind {
             Self::IpAddress => "ip_address", Self::CreditCard => "credit_card", Self::Date => "date",
             Self::Person => "person", Self::Organization => "organization", Self::Location => "location",
             Self::Time => "time", Self::Money => "money", Self::Product => "product", Self::Event => "event",
-            Self::UsSsn => "us_ssn",
+            Self::UsSsn => "us_ssn", Self::Iban => "iban",
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Detector { EmailAsciiV1, PhoneAsciiV1, UrlHttpV1, IpLiteralV1, CardLuhnV1, DateIsoV1, NerSourceV1, IpEndpointV1, UsSsnDashedV1 }
+pub enum Detector { EmailAsciiV1, PhoneAsciiV1, UrlHttpV1, IpLiteralV1, CardLuhnV1, DateIsoV1, NerSourceV1, IpEndpointV1, UsSsnDashedV1, IbanMod97V1 }
 
 /// Original-source coordinates, never copied private matched text. This is
 /// descriptive input, not authority: editing must recheck every coordinate.

@@ -80,3 +80,21 @@ fn explicit_us_ssn_policy_verifies_and_reports_its_detector() {
         &franken_nlp::tasks::redact::Detector::UsSsnDashedV1));
     assert!(!canonjson::canonical_string(&result).unwrap().contains("219-09-9999"));
 }
+
+#[test]
+fn opted_in_iban_redaction_covers_the_printed_identifier_and_verifies_the_output() {
+    let source = "東京 (gb54 test 1234 5678 9012 34)";
+    let mut request = RedactionRequest::default();
+    let legacy_profile = request.rules.profile();
+    assert!(!request.rules.enabled.contains(&PiiKind::Iban));
+    request.rules.enabled = [PiiKind::Iban].into_iter().collect();
+    assert_ne!(legacy_profile, request.rules.profile());
+    request.actions.include_map = true;
+    let result = redact_rules(source, &request, None).unwrap();
+    assert_eq!(result.text(), "東京 ([redacted:iban])");
+    assert_eq!(result.verification(), VerificationStatus::CleanDeclaredUnion);
+    assert_eq!(result.edits().len(), 1);
+    assert!(result.edits()[0].original.detectors.contains(
+        &franken_nlp::tasks::redact::Detector::IbanMod97V1));
+    assert!(!canonjson::canonical_string(&result).unwrap().contains("gb54 test 1234 5678 9012 34"));
+}

@@ -41,6 +41,7 @@ impl Metrics {
             (Detector::UrlHttpV1, PiiKind::Url), (Detector::IpLiteralV1, PiiKind::IpAddress),
             (Detector::IpEndpointV1, PiiKind::IpAddress), (Detector::CardLuhnV1, PiiKind::CreditCard),
             (Detector::DateIsoV1, PiiKind::Date), (Detector::UsSsnDashedV1, PiiKind::UsSsn),
+            (Detector::IbanMod97V1, PiiKind::Iban),
         ] {
             if rules.enabled.contains(&kind) {
                 totals.by_detector.insert(detector, DetectorScores { kind, predicted: 0, exact_type_and_bounds: 0,

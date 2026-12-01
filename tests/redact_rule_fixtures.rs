@@ -13,6 +13,8 @@ struct Case { id: String, enabled: BTreeSet<PiiKind>, source: String, expected: 
 fn versioned_rule_cases_match_exact_source_bytes() {
     check_profile(include_str!("fixtures/redact/rules-v1.json"), "ascii-contact-ip-luhn-iso-date-v1");
     check_profile(include_str!("fixtures/redact/rules-v2.json"), RULE_PROFILE);
+    let iban_rules = RuleSet { enabled: [PiiKind::Iban].into_iter().collect() };
+    check_profile(include_str!("fixtures/redact/iban-r103-v1.json"), iban_rules.profile());
 }
 
 fn check_profile(json: &str, profile: &str) {

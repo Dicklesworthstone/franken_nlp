@@ -3,6 +3,8 @@
 //! calendar dates. Unicode text around a match retains exact original offsets.
 //! Homoglyph/zero-width obfuscation is NOT normalized or universally detected.
 
+mod iban;
+
 use std::{collections::BTreeSet, net::{IpAddr, SocketAddrV4}, str::FromStr};
 use serde::{Deserialize, Serialize};
 use super::{Detection, Detector, PiiKind, RedactError};
@@ -23,7 +25,9 @@ impl Default for RuleSet {
 impl RuleSet {
     /// Keep existing policy digests and retained-job recipes reproducible.
     pub fn profile(&self) -> &'static str {
-        if self.enabled.contains(&PiiKind::UsSsn) {
+        if self.enabled.contains(&PiiKind::Iban) {
+            "ascii-contact-ip-luhn-iso-date-ssn-iban-r103-v1"
+        } else if self.enabled.contains(&PiiKind::UsSsn) {
             "ascii-contact-ip-luhn-iso-date-us-ssn-v1"
         } else {
             RULE_PROFILE
@@ -32,7 +36,7 @@ impl RuleSet {
 
     pub fn validate(&self) -> Result<(), RedactError> {
         if self.enabled.iter().any(|kind| !matches!(kind, PiiKind::Email | PiiKind::Phone
-            | PiiKind::Url | PiiKind::IpAddress | PiiKind::CreditCard | PiiKind::Date | PiiKind::UsSsn)) {
+            | PiiKind::Url | PiiKind::IpAddress | PiiKind::CreditCard | PiiKind::Date | PiiKind::UsSsn | PiiKind::Iban)) {
             return Err(RedactError::InvalidOptions);
         }
         Ok(())
@@ -61,7 +65,9 @@ pub fn detect(source: &str, rules: &RuleSet, budget: RuleBudget) -> Result<Vec<D
     if budget.max_detections == 0 || budget.max_detections > MAX_DETECTIONS
         || !(64..=65_536).contains(&budget.max_candidate_bytes) { return Err(RedactError::InvalidOptions); }
     if source.len() > budget.max_input_bytes { return Err(RedactError::InputBudget); }
-    let work = (source.len() as u64).checked_mul(64)
+    // The opt-in IBAN recognizer can look ahead through a full print form.
+    let scan_cost = if rules.enabled.contains(&PiiKind::Iban) { 112 } else { 64 };
+    let work = (source.len() as u64).checked_mul(scan_cost)
         .and_then(|n| n.checked_add((budget.max_detections as u64) * 64))
         .ok_or(RedactError::WorkBudget)?;
     if work > budget.max_work { return Err(RedactError::WorkBudget); }
@@ -72,6 +78,7 @@ pub fn detect(source: &str, rules: &RuleSet, budget: RuleBudget) -> Result<Vec<D
     if rules.enabled.contains(&PiiKind::Phone) || rules.enabled.contains(&PiiKind::CreditCard) { scan.numbers(rules)?; }
     if rules.enabled.contains(&PiiKind::Date) { scan.dates()?; }
     if rules.enabled.contains(&PiiKind::UsSsn) { scan.us_ssns()?; }
+    if rules.enabled.contains(&PiiKind::Iban) { scan.ibans()?; }
     scan.finish()
 }
 
@@ -192,6 +199,20 @@ impl Scan<'_> {
     }
     /// SSA's structurally possible area, group and serial ranges. Match only
     /// the conventional hyphenated form, bounded outside ASCII identifiers.
+    fn ibans(&mut self) -> Result<(), RedactError> {
+        let bytes = self.source.as_bytes();
+        let mut start = 0;
+        while start < bytes.len() {
+            if bytes[start].is_ascii_alphabetic()
+                && (start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_'))
+                && let Some(length) = iban::match_len(&bytes[start..])
+            {
+                self.push(start, start + length, PiiKind::Iban, Detector::IbanMod97V1)?;
+                start += length;
+            } else { start += 1; }
+        }
+        Ok(())
+    }
     fn us_ssns(&mut self) -> Result<(), RedactError> {
         let bytes = self.source.as_bytes();
         let attached = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
