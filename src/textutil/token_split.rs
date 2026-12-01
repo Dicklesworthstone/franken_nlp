@@ -43,7 +43,7 @@ pub(crate) fn split_by_tokens_cached<'s>(
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum Encoding { Pinned, ByteFallback, SafeBpe }
+pub(super) enum Encoding { Pinned, ByteFallback, SafeBpe { byte_cap: usize } }
 
 pub(super) fn partition<'s>(
     source: &'s str, options: SplitOptions, max_chunk_tokens: usize, budget: TextBudget,
@@ -54,13 +54,14 @@ pub(super) fn partition<'s>(
     // A tiny token limit must not repeatedly tokenize a 4 KiB suffix to emit
     // a single token. This bounds probe geometry; actual counts decide fit.
     let max_candidate = options.max_chunk_bytes.min(MAX_PROBE_BYTES);
-    let mut probe_cap = if encoding == Encoding::ByteFallback {
-        max_chunk_tokens.min(options.max_chunk_bytes)
-    } else {
-        max_chunk_tokens.saturating_mul(8).clamp(4, max_candidate)
+    let bpe_width = max_chunk_tokens.saturating_mul(8).clamp(4, max_candidate);
+    let mut probe_cap = match encoding {
+        Encoding::ByteFallback => max_chunk_tokens.min(options.max_chunk_bytes),
+        Encoding::SafeBpe { byte_cap } => bpe_width.min(byte_cap),
+        Encoding::Pinned => bpe_width,
     };
     let mut probe_bytes = source.len().saturating_mul(32);
-    let mut max_probes = MAX_PROBES;
+    let mut max_probes = if encoding == Encoding::ByteFallback { budget.max_items.max(1) } else { MAX_PROBES };
     let mut whole_tokens = None;
     if encoding == Encoding::Pinned && source.len() > probe_cap && source.len() <= max_candidate {
         // The geometric starting width is a work heuristic, not a token bound.
@@ -111,7 +112,7 @@ pub(super) fn partition<'s>(
     }
     let original_scalars = chunks.last().map_or(0, |chunk| chunk.span.scalar_end);
     let profile = match encoding { Encoding::Pinned => TOKEN_SPLIT_PROFILE,
-        Encoding::ByteFallback => super::BYTE_SPLIT_PROFILE, Encoding::SafeBpe => super::SAFE_SPLIT_PROFILE };
+        Encoding::ByteFallback => super::BYTE_SPLIT_PROFILE, Encoding::SafeBpe { .. } => super::SAFE_SPLIT_PROFILE };
     let result = SplitText { schema_version: 1, profile,
         options: ReportSplitOptions { max_chunk_bytes: options.max_chunk_bytes, max_chunk_tokens: Some(max_chunk_tokens) },
         original_bytes: source.len(), original_scalars, chunks };

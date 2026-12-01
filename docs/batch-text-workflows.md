@@ -84,9 +84,24 @@ Chunks are returned inside one bounded document result; an oversized result
 fails rather than publishing a partial set of chunks.
 
 The optional `max_chunk_tokens` limit adds a `tokens` field to each chunk.
-It counts the independently encoded chunk with the pinned BPE tokenizer,
+By default it counts each independent chunk with the pinned BPE tokenizer,
 including added-token recognition and excluding BOS and EOS. Each document
 uses the byte and token limits from its own task arguments or the batch defaults.
+
+To prepare documents for native inference, supply the target document encoding in
+the shared `--task-args` file or in an individual record. Byte fallback counts
+one token per original UTF-8 byte. Compact encoding checks the exact native
+token count separately for every candidate chunk.
+
+```json
+{"id":"ticket-1","text":"The customer requested a refund.","task_args":{"kind":"split","max_chunk_bytes":1024,"max_chunk_tokens":128,"input_encoding":{"kind":"safe_bpe_v1"}}}
+```
+
+Use `{"kind":"byte_fallback"}` for native byte fallback. The compact encoding
+accepts optional `max_pair_checks` and `max_pair_bytes` bounds across all
+sizing probes for one document. A rejected record emits a document error and
+the next record uses its own settings. Chunk counts cover the document segment
+alone. Allow additional context for the task prompt and output tokens.
 
 ## Exact tokenizer counts and IDs
 

@@ -6,7 +6,7 @@ use crate::{
     batch::{BatchCode, BatchFault, BatchItemFailure},
     execution_identity::Sha256Digest,
     native_engine::decode::DecodeStepControl,
-    textutil::TextBudget,
+    textutil::{self, SplitOptions, SplitText, TextBudget, TextError},
     tokenizer::{bpe::EncodeOptions, pinned_controls,
         specials::{ArchivedControlRegistries, ControlRegistryError},
         untrusted::{SafeBpeLimits, SafeBpeWork, UntrustedDocumentEncoder, UntrustedDocumentError, UntrustedEncoding},
@@ -35,6 +35,27 @@ pub enum TokenEncoding {
         #[serde(default = "default_pair_bytes")] max_pair_bytes: u64,
     },
 }
+/// Only native document encodings are selectable for token-bounded partitioning.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SplitInputEncoding {
+    ByteFallback {},
+    #[serde(rename = "safe_bpe_v1")]
+    SafeBpeV1 {
+        #[serde(default = "default_pair_checks")] max_pair_checks: u64,
+        #[serde(default = "default_pair_bytes")] max_pair_bytes: u64,
+    },
+}
+impl SplitInputEncoding {
+    pub(super) fn policy(self) -> Result<UntrustedEncoding, TextError> {
+        match self {
+            Self::ByteFallback {} => Ok(UntrustedEncoding::ByteFallback),
+            Self::SafeBpeV1 { max_pair_checks, max_pair_bytes } =>
+                textutil::safe_split_policy(max_pair_checks, max_pair_bytes),
+        }
+    }
+}
+
 impl TokenEncoding {
     pub(super) fn compact_limits(self, budget: TextBudget) -> Result<Option<SafeBpeLimits>, BatchFault> {
         let Self::SafeBpeV1 { max_pair_checks, max_pair_bytes } = self else { return Ok(None) };
@@ -112,6 +133,11 @@ impl CachedTokenizer {
             config_digest: Sha256Digest::of_bytes(PINNED_TOKENIZER_CONFIG_BYTES),
             specials_digest: Sha256Digest::of_bytes(PINNED_SPECIAL_TOKENS_MAP_BYTES) })
     }
+    fn document_encoder(&self) -> Result<UntrustedDocumentEncoder<'_, '_>, BatchItemFailure> {
+        let controls = self.controls.get_or_init(pinned_controls::pinned).as_ref()
+            .map_err(|_| BatchItemFailure::fatal(BatchCode::InvalidExecution))?;
+        Ok(UntrustedDocumentEncoder::new(self.tokenizer.tokenizer(), controls.template_controls()))
+    }
     fn inspect<C: DecodeStepControl>(&self, source: &str, options: TokenBatchOptions,
         budget: TextBudget, control: &mut C) -> Result<TokenReport, BatchItemFailure> {
         let tokenizer = self.tokenizer.tokenizer();
@@ -131,9 +157,7 @@ impl CachedTokenizer {
             }
             TokenEncoding::SafeBpeV1 { .. } => {
                 let limits = compact.ok_or_else(|| BatchItemFailure::fatal(BatchCode::InvalidExecution))?;
-                let controls = self.controls.get_or_init(pinned_controls::pinned).as_ref()
-                    .map_err(|_| BatchItemFailure::fatal(BatchCode::InvalidExecution))?;
-                let encoder = UntrustedDocumentEncoder::new(tokenizer, controls.template_controls());
+                let encoder = self.document_encoder()?;
                 let policy = UntrustedEncoding::SafeBpeV1(limits);
                 let mut cancelled = None;
                 let result = encoder.encode_with_policy(source.as_bytes(), &policy, &mut work, &mut || {
@@ -190,6 +214,21 @@ impl TokenState {
         self.cached.as_ref().map(|cached| &cached.tokenizer)
             .ok_or_else(|| BatchItemFailure::fatal(BatchCode::InvalidExecution))
     }
+    pub(super) fn split_native<'s, C: DecodeStepControl>(&mut self, source: &'s str, options: SplitOptions,
+        cap: usize, budget: TextBudget, encoding: SplitInputEncoding, control: &mut C)
+        -> Result<SplitText<'s>, BatchItemFailure> {
+        let policy = encoding.policy().map_err(super::text_failure)?;
+        let encoder = match &policy {
+            UntrustedEncoding::ByteFallback => None,
+            UntrustedEncoding::SafeBpeV1(_) => {
+                self.ensure_loaded()?;
+                let cached = self.cached.as_ref().ok_or_else(|| BatchItemFailure::fatal(BatchCode::InvalidExecution))?;
+                Some(cached.document_encoder()?)
+            }
+        };
+        textutil::split_by_native_tokens_cached(source, options, cap, budget, &policy, encoder.as_ref(),
+            || control.checkpoint(0)).map_err(super::text_failure)
+    }
     pub(super) fn execute<C: DecodeStepControl>(&mut self, source: &str, options: TokenBatchOptions,
         budget: TextBudget, control: &mut C) -> Result<TokenReport, BatchItemFailure> {
         if self.failed { return Err(BatchItemFailure::fatal(BatchCode::InvalidExecution)); }
@@ -221,13 +260,37 @@ mod tests {
         BatchDocument { id: "x".into(), text: source.to_owned(), task_args: Some(TextBatchOptions::Tokens { options }) }
     }
     fn single(args: &[&str], source: &str) -> Value {
-        let command = crate::text_cli::definitions().into_iter().find(|c| c.get_name() == "tokens").unwrap();
+        let name = args[0];
+        let command = crate::text_cli::definitions().into_iter().find(|c| c.get_name() == name).unwrap();
         let matches = command.try_get_matches_from(args).unwrap();
-        let command = crate::text_cli::TextCommand::from_matches("tokens", &matches).unwrap();
+        let command = crate::text_cli::TextCommand::from_matches(name, &matches).unwrap();
         let mut out = Vec::new(); let mut err = Vec::new();
         assert_eq!(command.run(&mut source.as_bytes(), &mut out, &mut err), std::process::ExitCode::SUCCESS);
         assert!(err.is_empty()); serde_json::from_slice(&out).unwrap()
     }
+    #[test]
+    fn native_split_records_match_single_document_counts_and_reuse_only_tokenizer_state() {
+        let mut processor = TextBatchProcessor::new(TextBatchOptions::for_task(TextBatchTask::Split),
+            TextBudget::default()).unwrap();
+        let source = "é <|im_start|> 上海\r\nrefund";
+        for (encoding, name, loads) in [
+            (SplitInputEncoding::ByteFallback {}, "byte-fallback", 0),
+            (SplitInputEncoding::SafeBpeV1 { max_pair_checks: default_pair_checks(), max_pair_bytes: default_pair_bytes() }, "safe-bpe-v1", 1),
+        ] {
+            let options = TextBatchOptions::Split { max_chunk_bytes: 12, max_chunk_tokens: Some(5),
+                input_encoding: Some(encoding) };
+            let baseline = single(&["split", "--json", "--max-chunk-bytes", "12",
+                "--max-chunk-tokens", "5", "--input-encoding", name], source);
+            for id in ["first", "second"] {
+                let item = processor.prepare(BatchDocument { id: id.into(), text: source.into(),
+                    task_args: Some(options.clone()) }).unwrap();
+                let output = processor.execute(item, &mut CliControl).unwrap();
+                assert_eq!(output.result, baseline);
+                assert_eq!(processor.tokens.loads, loads);
+            }
+        }
+    }
+
     #[test]
     fn all_encoding_modes_match_single_document_reports_exactly() {
         // Compact reports include the declared input ceiling. Match the

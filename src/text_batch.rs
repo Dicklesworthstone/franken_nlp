@@ -46,6 +46,7 @@ pub enum TextBatchOptions {
     Split {
         #[serde(default = "default_chunk_bytes")] max_chunk_bytes: usize,
         #[serde(default, skip_serializing_if = "Option::is_none")] max_chunk_tokens: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] input_encoding: Option<tokens::SplitInputEncoding>,
     },
     RedactRules {
         #[serde(default)] options: redact::RulesOnlyOptions,
@@ -64,7 +65,7 @@ impl TextBatchOptions {
             TextBatchTask::Normalize => Self::Normalize {
                 trim_ascii_horizontal: false, collapse_ascii_horizontal: false,
             },
-            TextBatchTask::Split => Self::Split { max_chunk_bytes: default_chunk_bytes(), max_chunk_tokens: None },
+            TextBatchTask::Split => Self::Split { max_chunk_bytes: default_chunk_bytes(), max_chunk_tokens: None, input_encoding: None },
             TextBatchTask::RedactRules => Self::RedactRules { options: Default::default() },
             TextBatchTask::PseudonymizeRules => Self::PseudonymizeRules { rules: RuleSet::default(), include_map: false },
             TextBatchTask::Tokens => Self::Tokens { options: Default::default() },
@@ -77,7 +78,11 @@ impl TextBatchOptions {
             Self::Tokens { .. } => TextBatchTask::Tokens }
     }
     fn validate(&self) -> Result<(), BatchFault> {
-        if let Self::Split { max_chunk_bytes, max_chunk_tokens } = self {
+        if let Self::Split { max_chunk_bytes, max_chunk_tokens, input_encoding } = self {
+            if let Some(encoding) = input_encoding {
+                if max_chunk_tokens.is_none() { return Err(BatchCode::Planning.into()); }
+                encoding.policy().map_err(|_| BatchCode::Planning)?;
+            }
             if !(4..=MAX_BYTES).contains(max_chunk_bytes) || *max_chunk_tokens == Some(0) { return Err(BatchCode::Planning.into()); }
         }
         if let Self::RedactRules { options } = self { options.validate()?; }
@@ -162,13 +167,16 @@ impl BatchProcessor for TextBatchProcessor {
                     NormalizeOptions { trim_ascii_horizontal, collapse_ascii_horizontal }, self.budget).map_err(text_failure)?;
                 owned_result("normalize", &value, self.budget.max_output_bytes)?
             }
-            TextBatchOptions::Split { max_chunk_bytes, max_chunk_tokens } => {
+            TextBatchOptions::Split { max_chunk_bytes, max_chunk_tokens, input_encoding } => {
                 let geometry = SplitOptions { max_chunk_bytes };
-                let value = match max_chunk_tokens {
-                    Some(limit) => textutil::split_by_tokens_cached(&prepared.text, geometry, limit, self.budget,
-                        self.tokens.pinned()?, || control.checkpoint(0)),
-                    None => textutil::split(&prepared.text, geometry, self.budget),
-                }.map_err(text_failure)?;
+                let value = match (max_chunk_tokens, input_encoding) {
+                    (Some(limit), Some(encoding)) => self.tokens.split_native(&prepared.text, geometry, limit,
+                        self.budget, encoding, control)?,
+                    (Some(limit), None) => textutil::split_by_tokens_cached(&prepared.text, geometry, limit,
+                        self.budget, self.tokens.pinned()?, || control.checkpoint(0)).map_err(text_failure)?,
+                    (None, None) => textutil::split(&prepared.text, geometry, self.budget).map_err(text_failure)?,
+                    (None, Some(_)) => return Err(BatchItemFailure::reject(BatchCode::Planning)),
+                };
                 owned_result("split", &value, self.budget.max_output_bytes)?
             }
             TextBatchOptions::RedactRules { options } => {
@@ -263,7 +271,7 @@ pub(crate) struct BatchCommand {
 pub(crate) fn definition() -> clap::Command {
     BatchCommand::augment_args(clap::Command::new("batch"))
         .about("Process bounded NDJSON documents with model-free tasks")
-        .after_help("Input: {\"id\":\"doc-1\",\"text\":\"original UTF-8\",\"task_args\":null}. Optional task_args is a complete override with kind=normalize, split, tokens, redact_rules or pseudonymize_rules. For split, max_chunk_tokens adds an exact per-chunk pinned BPE cap excluding BOS/EOS alongside max_chunk_bytes. --task tokens uses exact pinned L0 BPE with BOS and without EOS by default; BPE documents over 65536 bytes are refused, never truncated or silently encoded differently. task_args.options may set include_ids=true and encoding={kind:pinned_bpe,add_bos:false,add_eos:true} or encoding={kind:byte_fallback}. Use encoding={kind:safe_bpe_v1} for native untrusted segment IDs with bounded pair work and exact byte decoding. Byte fallback omits special insertion and verifies exact byte decode. Token IDs are sensitive result content. This is tokenizer inspection, not untrusted prompt construction. --task redact-rules uses only the declared rules, not person/org/location NER; verification always reruns that rule set before publication. task_args.options may set action=mask|placeholder, rules={enabled:[email,phone,url,ip_address,credit_card,date]}, and include_map=true. Default rules omit dates. A clean declared scan is not a guarantee of no PII; Unicode obfuscations may be missed. Use --task pseudonymize-rules with --key-file, --key-id and --namespace for stable 256-bit pseudonyms across all records and flush controls. Per-document pseudonymize_rules arguments accept rules and include_map. Key bytes come only from the private file. {\"flush\":true} acknowledges the epoch and permits ID reuse. Output uses fnlp-item-local-batch-v1, not robot schema. One document is live; each event is flushed before further input. Empty LF/CRLF records are ignored; malformed records get typed errors and processing continues. Any rejected document makes the process exit nonzero, even when run_complete is emitted. No weights, network, background pool, file output or implicit persistence. A complete run requires its terminal event; a terminated process may have delivered only a prefix.")
+        .after_help("Input: {\"id\":\"doc-1\",\"text\":\"original UTF-8\",\"task_args\":null}. Optional task_args is a complete override with kind=normalize, split, tokens, redact_rules or pseudonymize_rules. For split, max_chunk_tokens adds an exact per-chunk pinned BPE cap excluding BOS/EOS alongside max_chunk_bytes. Set split input_encoding={kind:byte_fallback} or {kind:safe_bpe_v1} to count native document tokens. Safe-BPE work limits cover every sizing probe in the record. --task tokens uses exact pinned L0 BPE with BOS and without EOS by default; BPE documents over 65536 bytes are refused, never truncated or silently encoded differently. task_args.options may set include_ids=true and encoding={kind:pinned_bpe,add_bos:false,add_eos:true} or encoding={kind:byte_fallback}. Use encoding={kind:safe_bpe_v1} for native untrusted segment IDs with bounded pair work and exact byte decoding. Byte fallback omits special insertion and verifies exact byte decode. Token IDs are sensitive result content. This is tokenizer inspection, not untrusted prompt construction. --task redact-rules uses only the declared rules, not person/org/location NER; verification always reruns that rule set before publication. task_args.options may set action=mask|placeholder, rules={enabled:[email,phone,url,ip_address,credit_card,date]}, and include_map=true. Default rules omit dates. A clean declared scan is not a guarantee of no PII; Unicode obfuscations may be missed. Use --task pseudonymize-rules with --key-file, --key-id and --namespace for stable 256-bit pseudonyms across all records and flush controls. Per-document pseudonymize_rules arguments accept rules and include_map. Key bytes come only from the private file. {\"flush\":true} acknowledges the epoch and permits ID reuse. Output uses fnlp-item-local-batch-v1, not robot schema. One document is live; each event is flushed before further input. Empty LF/CRLF records are ignored; malformed records get typed errors and processing continues. Any rejected document makes the process exit nonzero, even when run_complete is emitted. No weights, network, background pool, file output or implicit persistence. A complete run requires its terminal event; a terminated process may have delivered only a prefix.")
 }
 impl BatchCommand {
     fn configure(&self) -> Result<(TextBatchProcessor, BatchLimits), ErrorCode> {
@@ -402,6 +410,27 @@ mod tests {
         assert_eq!(values[1]["profile"], textutil::SPLIT_PROFILE);
         assert!(values[1]["chunks"][0].get("tokens").is_none());
     }
+    #[test]
+    fn native_split_refuses_invalid_or_exhausted_work_and_continues_with_original_defaults() {
+        let rows = [
+            json!({"id":"no-cap","text":"text","task_args":{"kind":"split","input_encoding":{"kind":"byte_fallback"}}}),
+            json!({"id":"exhausted","text":"abcdefghijklmnopqrstuvwxyz","task_args":{"kind":"split","max_chunk_tokens":16,
+                "input_encoding":{"kind":"safe_bpe_v1","max_pair_checks":1}}}),
+            json!({"id":"valid","text":"李李","task_args":{"kind":"split","max_chunk_tokens":3,"input_encoding":{"kind":"byte_fallback"}}}),
+            json!({"id":"plain","text":"abc"}),
+        ];
+        let input = rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+        let (code, frames, _) = run(&["batch", "--task", "split"], input.as_bytes());
+        assert_ne!(code, ExitCode::SUCCESS);
+        let outputs = documents(&frames);
+        assert_eq!(outputs.len(), 2);
+        let chunks = outputs[0]["result"]["chunks"].as_array().unwrap();
+        assert_eq!(chunks.len(), 2);
+        assert!(chunks.iter().all(|chunk| chunk["text"] == "李" && chunk["tokens"] == 3));
+        assert_eq!(outputs[1]["result"]["profile"], textutil::SPLIT_PROFILE);
+        assert_eq!(frames.last().unwrap()["event"], "run_complete");
+    }
+
     #[test]
     fn split_stream_roundtrips_unicode_crlf_and_original_coordinates() {
         let text = "é AB\r\n😀 e\u{301}\t尾";

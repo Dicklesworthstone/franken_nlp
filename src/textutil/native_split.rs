@@ -52,7 +52,10 @@ pub(crate) fn split_by_native_tokens_cached<'s>(
     // ChunkPlan polls between probes and the encoder polls inside merges.
     // Both use the same cancellation source and return before the other runs.
     let cancelled = RefCell::new(cancelled);
-    partition(source, options, max_chunk_tokens, budget, Encoding::SafeBpe, |text| {
+    // A probe may produce one ID per byte. Cap its starting width even for
+    // callers that authorize less than four bytes or output IDs per invocation.
+    let encoding = Encoding::SafeBpe { byte_cap: call.max_input_bytes.min(call.max_output_tokens) };
+    partition(source, options, max_chunk_tokens, budget, encoding, |text| {
         let call = limits.remaining_call(used, *call).map_err(encoding_error)?;
         let mut work = SafeBpeWork::default();
         let mut cause = None;
@@ -109,6 +112,22 @@ mod tests {
     }
 
     #[test]
+    fn small_per_call_limits_still_partition_a_larger_source() {
+        let tokenizer = EmbeddedTokenizer::pinned().unwrap();
+        let controls = pinned_controls::pinned().unwrap();
+        let encoder = UntrustedDocumentEncoder::new(tokenizer.tokenizer(), controls.template_controls());
+        for (bytes, tokens) in [(1, 4), (4, 1), (2, 3), (3, 2)] {
+            let policy = UntrustedEncoding::SafeBpeV1(SafeBpeLimits { max_input_bytes: bytes,
+                max_output_tokens: tokens, max_pair_checks: SafeBpeLimits::DEFAULT_PAIR_CHECKS,
+                max_pair_bytes: SafeBpeLimits::DEFAULT_PAIR_BYTES });
+            let result = split_by_native_tokens_cached("abcdefghij", SplitOptions::default(), 4,
+                TextBudget::default(), &policy, Some(&encoder), || None).unwrap();
+            assert_eq!(result.chunks().iter().map(|chunk| chunk.text).collect::<String>(), "abcdefghij");
+            assert!(result.chunks().iter().all(|chunk| chunk.text.len() <= bytes && chunk.tokens.unwrap() <= tokens));
+        }
+    }
+
+    #[test]
     fn an_individually_affordable_compact_probe_does_not_renew_the_document_budget() {
         let tokenizer = EmbeddedTokenizer::pinned().unwrap();
         let controls = pinned_controls::pinned().unwrap();
@@ -122,5 +141,16 @@ mod tests {
             4, TextBudget::default(), &exact, Some(&encoder), || None).map(|result| result.chunks().len());
         assert_eq!(split("test"), Ok(1));
         assert_eq!(split("testtest"), Err(TextError::TokenizerWorkBudget));
+
+        // This eight-byte probe fits the byte ceiling but exceeds the one-token
+        // cap. Its spent work still counts before the planner tries a smaller prefix.
+        let mut rejected = SafeBpeWork::default();
+        let probe = encoder.encode_with_policy(b"testTEST", &generous,
+            &mut rejected, &mut || true).unwrap();
+        assert!(probe.ids().len() > 1);
+        let retry_limit = safe_split_policy(rejected.pair_checks(), rejected.pair_bytes()).unwrap();
+        assert!(matches!(split_by_native_tokens_cached("testTEST", SplitOptions { max_chunk_bytes: 8 },
+            1, TextBudget::default(), &retry_limit, Some(&encoder), || None),
+            Err(TextError::TokenizerWorkBudget)));
     }
 }
