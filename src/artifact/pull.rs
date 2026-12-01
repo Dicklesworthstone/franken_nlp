@@ -652,8 +652,12 @@ fn open_staging(path: &Path, resume: bool) -> Result<File, PullError> {
     } else {
         None
     };
-    let file = open_staging_writer(
-        path, OpenOptions::new().read(true).append(true).create_new(!resume),
+    // Windows append mode omits FILE_WRITE_DATA, which set_len needs to
+    // discard failed ranges and verified quarantine suffixes. The exclusive
+    // writer establishes every subsequent write position during verification
+    // or rollback. Keep kernel append semantics on platforms that support both.
+    let mut file = open_staging_writer(
+        path, OpenOptions::new().read(true).write(true).append(!cfg!(windows)).create_new(!resume),
     )
         .map_err(|error| PullError::Publish {
             operation: if resume { "open existing resume staging" } else { "create-new staging output" },
@@ -672,6 +676,11 @@ fn open_staging(path: &Path, resume: bool) -> Result<File, PullError> {
         return Err(PullError::StagingChanged("resume target changed while opening"));
     }
     check_mutable_staging_file(&file)?;
+    if cfg!(windows) && resume {
+        file.seek(SeekFrom::End(0)).map_err(|error| PullError::Publish {
+            operation: "seek retained staging end", detail: error.to_string(),
+        })?;
+    }
     Ok(file)
 }
 
@@ -1397,6 +1406,26 @@ mod tests {
             &mut resumed, &mut |_| None,
         ).expect("finish remaining parts");
         assert_eq!(fs::read(&path).expect("read completed stage"), combined);
+    }
+
+    #[test]
+    fn artifact_writer_can_shorten_fresh_and_reopened_staging_and_continue_at_the_boundary() {
+        let (root, _, _) = transfer_fixture();
+        let path = root.join("shorten-and-resume.stage");
+        {
+            let mut file = open_staging(&path, false).unwrap();
+            file.write_all(b"prefix-bad").unwrap();
+            file.set_len(6).expect("roll back a newly created stage");
+        }
+        {
+            let mut file = open_staging(&path, true).unwrap();
+            file.write_all(b" discarded").expect("append after reopening");
+            assert_eq!(fs::read(&path).unwrap(), b"prefix discarded");
+            file.set_len(6).expect("roll back a reopened stage");
+            file.seek(SeekFrom::Start(6)).unwrap();
+            file.write_all(b" good").unwrap();
+        }
+        assert_eq!(fs::read(path).unwrap(), b"prefix good");
     }
 
     #[test]
