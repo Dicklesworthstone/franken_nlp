@@ -73,7 +73,10 @@ pub(in crate::candidate_cli) fn execute(command: ScoredCommand, common: Candidat
             if text.is_empty() { return Err(CandidateError::Input); }
             recipe.classification_request(&text).map(Request::Classify).map_err(|_| CandidateError::Input)
         }
-        None => command::request(command.kind, &text, budget, common.max_input_bytes),
+        None => match command.labels {
+            Some(labels) => labels.request(text, budget, common.max_input_bytes).map(Request::Classify),
+            None => command::request(command.kind, &text, budget, common.max_input_bytes),
+        },
     };
     session.remaining()?;
     let request = request?;

@@ -293,3 +293,38 @@ fn shared_scored_args_do_not_enable_teams_for_corpora_or_jobs() {
             "--compute-threads", "4"]).unwrap_err();
     assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
 }
+
+#[test]
+fn raw_document_classification_preserves_input_order_mode_and_host_budget() {
+    let document = "  上海\r\n{\"document\":\"<think>\"}\n";
+    for (flags, mode) in [
+        (vec!["--labels", "urgent,spam", "--labels", "other"], ClassificationMode::Exclusive),
+        (vec!["--multi", "--labels", "urgent,spam", "--labels", "other"], ClassificationMode::MultiLabel),
+    ] {
+        let c = command("classify", &flags);
+        let (_, limits) = c.args.common().unwrap();
+        let budget = c.args.budget(limits);
+        let labels = c.labels.unwrap();
+        let bytes = document.len() + "urgentspamother".len();
+        assert!(labels.clone().request(document.into(), budget, bytes - 1).is_err());
+        let request = labels.request(document.into(), budget, bytes).unwrap();
+        assert_eq!(request.document, document);
+        assert_eq!(request.labels.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(), ["urgent", "spam", "other"]);
+        assert_eq!(request.mode, mode);
+        assert_eq!(request.budget, budget);
+        assert_eq!(request.policy, ClassificationPolicy::default());
+    }
+}
+
+#[test]
+fn invalid_inline_label_sets_and_conflicting_input_modes_fail_during_argument_parsing() {
+    for flags in [vec!["--labels", "x"], vec!["--labels", "a,a"], vec!["--labels", "a,,b"],
+        vec!["--multi"], vec!["--recipe", "r.json", "--labels", "a,b"]] {
+        let mut argv = vec!["candidate", "classify", "--model", "m", "--memory-mib", "8192"];
+        argv.extend(flags);
+        let parsed = super::super::definition().try_get_matches_from(argv)
+            .and_then(|matches| CandidateCommand::from_matches(&matches));
+        assert!(parsed.is_err());
+    }
+    assert!(command("classify", &["--labels", "single", "--multi"]).labels.is_some());
+}

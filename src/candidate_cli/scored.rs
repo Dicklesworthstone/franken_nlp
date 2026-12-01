@@ -10,6 +10,7 @@ use crate::{batch::BatchWork,
 };
 
 pub(super) mod prefill;
+pub(super) mod inline_labels;
 
 const MAX_LABELS: usize = 128;
 const MAX_LABEL_BYTES: usize = 64 * 1024;
@@ -181,6 +182,7 @@ impl ScoredArgs {
 pub(crate) struct ScoredCommand {
     pub(super) kind: Kind,
     pub(super) recipe: Option<PathBuf>,
+    pub(super) labels: Option<inline_labels::InlineLabels>,
     pub(super) args: ScoredArgs,
     pub(super) prefill: prefill::ScoringPrefillArgs,
     pub(super) encoding: input_encoding::InputEncodingArgs,
@@ -191,14 +193,17 @@ pub(super) fn definitions() -> Vec<clap::Command> {
         ("sentiment", "Score independent affect dimensions; uncalibrated, not psychological measurements")]
         .into_iter().map(|(name, about)| {
             let command = ScoredArgs::augment_args(clap::Command::new(name).about(about));
-            let command = if name == "classify" { command.arg(recipes::argument()) } else { command };
+            let command = if name == "classify" {
+                inline_labels::definition(command.arg(recipes::argument().conflicts_with("labels")))
+            } else { command };
             compute::definition(input_encoding::definition(prefill::ScoringPrefillArgs::augment_args(command)))
             .after_long_help("--input-encoding safe-bpe-v1 explicitly compacts exact untrusted document and label bytes without template-control tokens. One tokenizer allowance covers the complete request, including every label metadata segment; it is not renewed per head. Pair checks and examined bytes have separate finite caps. One transient encoder workspace is admitted before input/model IO. The exact policy binds prompt identity and appears on compact results. The default remains byte-fallback. Compact input changes prompt tokens and makes no model-output, quality or speed equivalence claim.") }).collect()
 }
 impl ScoredCommand {
     pub(super) fn from_matches(kind: Kind, matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
         let recipe = if kind == Kind::Classify { matches.get_one::<PathBuf>("recipe").cloned() } else { None };
-        Ok(Self { kind, recipe, args: ScoredArgs::from_arg_matches(matches)?,
+        let labels = if kind == Kind::Classify { inline_labels::parse(matches)? } else { None };
+        Ok(Self { kind, recipe, labels, args: ScoredArgs::from_arg_matches(matches)?,
             prefill: prefill::ScoringPrefillArgs::from_arg_matches(matches)?,
             encoding: input_encoding::InputEncodingArgs::from_matches(matches)?,
             compute: compute::Args::from_matches(matches)? })
@@ -211,6 +216,23 @@ impl ScoredCommand {
         #[cfg(not(feature = "asupersync-runtime"))]
         { let _ = (self, common, limits, input, output); Err(CandidateError::Unavailable) }
     }
+}
+
+fn checked_label_bytes(labels: &[ClassificationLabel], mode: ClassificationMode) -> Result<usize, CandidateError> {
+    if labels.is_empty() || labels.len() > MAX_LABELS || (mode == ClassificationMode::Exclusive && labels.len() < 2) {
+        return Err(CandidateError::Input);
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    let mut bytes = 0_usize;
+    for label in labels {
+        bytes = bytes.checked_add(label.id.len()).and_then(|n| n.checked_add(label.description.len()))
+            .ok_or(CandidateError::Input)?;
+        if label.id.trim().is_empty() || label.id.len() > 256 || label.id.chars().any(char::is_control)
+            || label.description.len() > 4096 || bytes > MAX_LABEL_BYTES || !ids.insert(label.id.as_str()) {
+            return Err(CandidateError::Input);
+        }
+    }
+    Ok(bytes)
 }
 
 #[derive(Deserialize)]
@@ -252,22 +274,9 @@ pub(super) fn request(kind: Kind, json: &str, budget: TaskBudget, cap: usize) ->
     Ok(match kind {
         Kind::Classify => {
             let input: ClassificationInput = serde_json::from_value(value).map_err(|_| CandidateError::Input)?;
-            if input.document.is_empty() || input.labels.is_empty() || input.labels.len() > MAX_LABELS
-                || (input.mode == ClassificationMode::Exclusive && input.labels.len() < 2)
-                || input.policy.minimum_candidate_weight_ppm > 1_000_000 || input.policy.minimum_margin_ppm > 1_000_000 {
-                return Err(CandidateError::Input);
-            }
-            let mut ids = std::collections::BTreeSet::new();
-            let mut bytes = 0_usize;
-            for label in &input.labels {
-                bytes = bytes.checked_add(label.id.len()).and_then(|n| n.checked_add(label.description.len()))
-                    .ok_or(CandidateError::Input)?;
-                if label.id.trim().is_empty() || label.id.len() > 256 || label.id.chars().any(char::is_control)
-                    || label.description.len() > 4096 || bytes > MAX_LABEL_BYTES || !ids.insert(label.id.as_str()) {
-                    return Err(CandidateError::Input);
-                }
-            }
-            drop(ids);
+            if input.document.is_empty() || input.policy.minimum_candidate_weight_ppm > 1_000_000
+                || input.policy.minimum_margin_ppm > 1_000_000 { return Err(CandidateError::Input); }
+            checked_label_bytes(&input.labels, input.mode)?;
             Request::Classify(ClassificationRequest { document: input.document, labels: input.labels,
                 mode: input.mode, policy: input.policy, budget })
         }

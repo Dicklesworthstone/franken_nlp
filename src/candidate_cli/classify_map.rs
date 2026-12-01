@@ -31,6 +31,7 @@ pub(super) struct MappingArgs {
 }
 
 pub(crate) struct ClassifyMapCommand {
+    labels: Option<scored::inline_labels::InlineLabels>,
     pub(super) scoring: scored::ScoredArgs,
     pub(super) mapping: MappingArgs,
     pub(super) encoding: input_encoding::DocumentInputEncodingArgs,
@@ -50,18 +51,19 @@ pub(super) struct MapLimits {
 }
 
 pub(super) fn definition() -> clap::Command {
-    compute::definition(input_encoding::document_definition(scored::prefill::ScoringPrefillArgs::augment_args(MappingArgs::augment_args(scored::ScoredArgs::augment_args(
+    let command = compute::definition(input_encoding::document_definition(scored::prefill::ScoringPrefillArgs::augment_args(MappingArgs::augment_args(scored::ScoredArgs::augment_args(
         clap::Command::new("classify-map")
             .about("Classify a complete document with bounded native INT8 chunks and a source-weighted aggregate")
             .long_about("Read one complete {document,labels,mode?,policy?} JSON request. Losslessly partition the exact UTF-8 source into nonoverlapping chunks that fit every classification head. Preflight every chunk and all five native work axes before loading weights. Execute on one resident INT8 model and reuse one native context. Return every complete chunk result with original byte/scalar coordinates, plus the existing source-scalar-weighted classification mixture. Exclusive classification and independent multi-label decisions retain their declared thresholds and full-vocabulary sequence scores. Aggregate weights are descriptive and uncalibrated; chunk mixtures are not single-context equivalents. A failed chunk, exhausted budget or cancellation returns no document result."))))))
         .mut_arg("preparation_mib", |arg| arg.default_value_if("input_encoding",
             clap::builder::ArgPredicate::Equals("safe-bpe-v1".into()), "1024"))
-        .after_long_help("Compact input: --input-encoding safe-bpe-v1 preserves exact untrusted source and label bytes. One bounded tokenizer ledger covers capacity sizing, accepted and rejected partition probes, and all final chunk/head plans in each complete preparation. The CLI preflight and later owned hosted preparation each use the same fixed policy with a fresh per-preparation ledger; neither replenishes work per chunk. Tokenizer byte/token ceilings are cumulative and separate from per-chunk context. Compact input changes prompt tokens and carries no parity, quality or speed claim. Optional --compute-threads reuses one bounded persistent CPU team across every chunk and head; --prefill-rows bounds layer-major prompt staging. Both preserve the sealed work ceiling and source binding. One process memory ledger prices retained plans, tokenizer workspace, complete chunk results, native scratch, worker buffers and final output staging before input/model IO. No cohorts, sampling, thinking, tools or retained jobs are accepted by this command.")
+        .after_long_help("Compact input: --input-encoding safe-bpe-v1 preserves exact untrusted source and label bytes. One bounded tokenizer ledger covers capacity sizing, accepted and rejected partition probes, and all final chunk/head plans in each complete preparation. The CLI preflight and later owned hosted preparation each use the same fixed policy with a fresh per-preparation ledger; neither replenishes work per chunk. Tokenizer byte/token ceilings are cumulative and separate from per-chunk context. Compact input changes prompt tokens and carries no parity, quality or speed claim. Optional --compute-threads reuses one bounded persistent CPU team across every chunk and head; --prefill-rows bounds layer-major prompt staging. Both preserve the sealed work ceiling and source binding. One process memory ledger prices retained plans, tokenizer workspace, complete chunk results, native scratch, worker buffers and final output staging before input/model IO. No cohorts, sampling, thinking, tools or retained jobs are accepted by this command.");
+    scored::inline_labels::definition(command)
 }
 
 impl ClassifyMapCommand {
     pub(super) fn from_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
-        Ok(Self { scoring: scored::ScoredArgs::from_arg_matches(matches)?,
+        Ok(Self { labels: scored::inline_labels::parse(matches)?, scoring: scored::ScoredArgs::from_arg_matches(matches)?,
             mapping: MappingArgs::from_arg_matches(matches)?,
             encoding: input_encoding::DocumentInputEncodingArgs::from_matches(matches)?,
             compute: compute::Args::from_matches(matches)?,
@@ -121,7 +123,7 @@ impl ClassifyMapCommand {
     pub(super) fn execute(self, input: &mut impl Read, output: &mut impl Write) -> Result<(), CandidateError> {
         let limits = self.validate()?;
         #[cfg(feature = "asupersync-runtime")]
-        { runtime::classify_map::execute(limits, input, output) }
+        { runtime::classify_map::execute(limits, self.labels, input, output) }
         #[cfg(not(feature = "asupersync-runtime"))]
         { let _ = (limits, input, output); Err(CandidateError::Unavailable) }
     }

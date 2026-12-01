@@ -106,12 +106,19 @@ fn prepare(request: &ClassificationRequest, facts: &ArtifactIdentity, admitted: 
 }
 
 pub(in crate::candidate_cli) fn execute(admitted: MapLimits,
+    labels: Option<crate::candidate_cli::scored::inline_labels::InlineLabels>,
     input: &mut impl Read, output: &mut impl Write) -> Result<(), CandidateError> {
     let quote = admit(&admitted)?;
     let session = Session::new_with_prefill(&admitted.common, admitted.limits, admitted.prefill)?;
     let text = session.read(&admitted.common.input, input, admitted.common.max_input_bytes)?;
-    let request = command::request(&text, &admitted)?;
-    drop(text);
+    let request = match labels {
+        Some(labels) => labels.request(text, admitted.task, admitted.common.max_input_bytes)?,
+        None => {
+            let parsed = command::request(&text, &admitted)?;
+            drop(text);
+            parsed
+        }
+    };
     session.remaining()?;
     let facts = session.facts(&admitted.common)?;
     let (identity, expected) = {

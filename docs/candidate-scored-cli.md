@@ -1,5 +1,17 @@
 # Candidate classification and dimensional sentiment
 
+Give a short label list on the command line to classify a plain UTF-8 file or stdin.
+
+```sh
+fnlp candidate classify --model model.fnlpq --memory-mib 8192 \
+  --labels billing,delivery,returns ticket.txt
+fnlp candidate classify-map --model model.fnlpq --memory-mib 8192 \
+  --multi --labels urgent,refund customer-history.txt
+```
+
+The first command scores mutually exclusive choices. With `--multi`, each label gets its own yes/no decision. `classify-map` retains the existing per-chunk results and complete-document aggregation. Label IDs can be comma-separated or supplied with repeated `--labels` options. Their order and the exact document bytes are preserved, including whitespace and JSON-looking text. The input byte ceiling covers the document and label IDs together. For descriptions, labels containing commas, or custom decision thresholds, use the existing JSON request format.
+
+
 `fnlp candidate classify`, `fnlp candidate classify-map` and
 `fnlp candidate sentiment` use full-vocabulary
 finite-continuation scoring on the existing strict-INT8 model. They do not ask
