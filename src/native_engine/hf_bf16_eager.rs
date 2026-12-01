@@ -1001,6 +1001,34 @@ mod generation_forward_tests {
     }
 
     #[test]
+    fn append_only_selection_matches_forkable_prefix_scoring_and_preserves_rewind() {
+        use candidate_scoring::{EagerPrefixSession, PrefixBudget, PrefixScoringError};
+        use crate::native_engine::lmhead::scoring::{CandidateLogits, ProjectionRows};
+
+        let mut streaming = small_engine();
+        let mut reference = streaming.clone();
+        let (mut control, mut other) = (candidate_scoring::Continue, candidate_scoring::Continue);
+        {
+            let mut a = EagerPrefixSession::new(&mut streaming, &[1], 2, u64::MAX,
+                PrefixBudget::default(), &mut control).unwrap();
+            let mut b = EagerPrefixSession::new(&mut reference, &[1], 2, u64::MAX,
+                PrefixBudget::default(), &mut other).unwrap();
+            let rows = ProjectionRows::Selected(&[0, 2, 6]);
+            let mut ids = Vec::new();
+            for token in [None, Some(3), Some(4)] {
+                ids.extend(token);
+                assert_eq!(a.project_next(token, rows).unwrap(), b.project(&ids, rows).unwrap());
+                assert_eq!(a.work(), b.work());
+            }
+            assert_eq!(a.project(&[], rows).unwrap(), b.project(&[], rows).unwrap());
+            assert_eq!(a.project_next(Some(4), rows).unwrap(), b.project(&[4], rows).unwrap());
+            assert_eq!(a.project_next(None, rows), Err(PrefixScoringError::InvalidPrefix));
+            assert!(a.is_poisoned());
+        }
+        assert!(streaming.kv_cache.all_slots_have_len(0));
+    }
+
+    #[test]
     fn controlled_prefill_and_feedback_match_all_reference_positions() {
         struct Observe { expected: usize, feedback: bool, polls: usize }
         impl DecodeStepControl for Observe {

@@ -193,19 +193,52 @@ impl<'a, C: DecodeStepControl> EagerPrefixSession<'a, C> {
     pub fn is_poisoned(&self) -> bool { self.poisoned }
     pub fn last_error(&self) -> Option<&PrefixScoringError> { self.last_error.as_ref() }
 
-    fn project_inner(&mut self, prefix: &[u32], rows: ProjectionRows<'_>) -> Result<Vec<f32>, PrefixScoringError> {
+    /// The grammar-first decoder owns a single append-only branch. The first
+    /// query primes the prompt; subsequent queries feed exactly the last
+    /// committed nonterminal. No caller-provided shared-prefix claim is used.
+    pub(crate) fn project_next(&mut self, token: Option<u32>, rows: ProjectionRows<'_>)
+        -> Result<Vec<f32>, PrefixScoringError> {
+        self.project_query(PrefixQuery::Next(token), rows)
+    }
+
+    fn project_query(&mut self, query: PrefixQuery<'_>, rows: ProjectionRows<'_>)
+        -> Result<Vec<f32>, PrefixScoringError> {
+        let result = self.project_inner(query, rows);
+        if let Err(error) = &result {
+            self.poisoned = true;
+            if self.last_error.is_none() { self.last_error = Some(error.clone()); }
+            self.engine.kv_cache.clear();
+        }
+        result
+    }
+
+    fn project_inner(&mut self, query: PrefixQuery<'_>, rows: ProjectionRows<'_>) -> Result<Vec<f32>, PrefixScoringError> {
         if self.poisoned { return Err(PrefixScoringError::Poisoned); }
         let row_count = checked_row_count(rows, NANBEIGE_VOCAB_SIZE, NANBEIGE_VOCAB_SIZE)?;
-        if prefix.len() > self.max_prefix || prefix.iter().any(|&id| id as usize >= NANBEIGE_VOCAB_SIZE) {
-            return Err(PrefixScoringError::InvalidPrefix);
-        }
         let previous_positions = if self.primed { self.prompt.len() + self.prefix.len() } else { 0 };
         if !self.engine.kv_cache.all_slots_have_len(previous_positions) {
             return Err(PrefixScoringError::InvalidExecution);
         }
-        let transition = transition(self.prompt.len(), &self.prefix, prefix, self.primed)?;
+        let (transition, suffix) = match &query {
+            PrefixQuery::Complete(prefix) => {
+                if prefix.len() > self.max_prefix || prefix.iter().any(|&id| id as usize >= NANBEIGE_VOCAB_SIZE) {
+                    return Err(PrefixScoringError::InvalidPrefix);
+                }
+                let plan = transition(self.prompt.len(), &self.prefix, prefix, self.primed)?;
+                (plan, &prefix[plan.prefix_from..])
+            }
+            PrefixQuery::Next(token) => {
+                if self.primed != token.is_some() || token.is_some_and(|id|
+                    self.prefix.len() == self.max_prefix || id as usize >= NANBEIGE_VOCAB_SIZE) {
+                    return Err(PrefixScoringError::InvalidPrefix);
+                }
+                let plan = Transition { retain: previous_positions, prefix_from: self.prefix.len(),
+                    prompt_from: if self.primed { self.prompt.len() } else { 0 } };
+                (plan, token.as_slice())
+            }
+        };
         let prompt_steps = self.prompt.len() - transition.prompt_from;
-        let prefix_steps = prefix.len() - transition.prefix_from;
+        let prefix_steps = suffix.len();
         let steps = prompt_steps.checked_add(prefix_steps).ok_or(PrefixScoringError::ArithmeticOverflow)? as u64;
         let remaining_positions = self.remaining_positions.checked_sub(steps).ok_or(PrefixScoringError::WorkBudget)?;
         let remaining_logits = self.remaining_logits.checked_sub(row_count as u64).ok_or(PrefixScoringError::WorkBudget)?;
@@ -217,19 +250,19 @@ impl<'a, C: DecodeStepControl> EagerPrefixSession<'a, C> {
         self.remaining_positions = remaining_positions;
         self.remaining_logits = remaining_logits;
         self.poisoned = true;
-        self.engine.kv_cache.rewind_completed(transition.retain)?;
+        if rewound != 0 { self.engine.kv_cache.rewind_completed(transition.retain)?; }
         self.work.rewound_positions = total_rewound;
         for index in transition.prompt_from..self.prompt.len() {
             self.hidden = Some(forward_hidden(self.engine, self.prompt[index], self.control)?);
             self.work.forward_positions += 1;
             self.work.prompt_positions += 1;
         }
-        for &token in &prefix[transition.prefix_from..] {
+        for &token in suffix {
             self.hidden = Some(forward_hidden(self.engine, token, self.control)?);
             self.work.forward_positions += 1;
             self.work.continuation_positions += 1;
         }
-        let expected_positions = self.prompt.len() + prefix.len();
+        let expected_positions = self.prompt.len() + transition.prefix_from + suffix.len();
         if !self.engine.kv_cache.all_slots_have_len(expected_positions) {
             return Err(PrefixScoringError::InvalidExecution);
         }
@@ -241,8 +274,8 @@ impl<'a, C: DecodeStepControl> EagerPrefixSession<'a, C> {
             row_count, &mut head_control, 0)?;
         self.work.projected_logits += row_count as u64;
         self.work.prefix_evaluations += 1;
-        self.prefix.clear();
-        self.prefix.extend_from_slice(prefix); // max_prefix was reserved once.
+        self.prefix.truncate(transition.prefix_from);
+        self.prefix.extend_from_slice(suffix); // max_prefix was reserved once.
         self.primed = true;
         self.poisoned = false;
         Ok(logits)
@@ -251,18 +284,14 @@ impl<'a, C: DecodeStepControl> EagerPrefixSession<'a, C> {
 impl<C: DecodeStepControl> CandidateLogits for EagerPrefixSession<'_, C> {
     type Error = PrefixScoringError;
     fn project(&mut self, prefix: &[u32], rows: ProjectionRows<'_>) -> Result<Vec<f32>, Self::Error> {
-        let result = self.project_inner(prefix, rows);
-        if let Err(error) = &result {
-            self.poisoned = true;
-            if self.last_error.is_none() { self.last_error = Some(error.clone()); }
-            self.engine.kv_cache.clear();
-        }
-        result
+        self.project_query(PrefixQuery::Complete(prefix), rows)
     }
 }
 impl<C: DecodeStepControl> Drop for EagerPrefixSession<'_, C> {
     fn drop(&mut self) { self.engine.kv_cache.clear(); }
 }
+
+enum PrefixQuery<'a> { Complete(&'a [u32]), Next(Option<u32>) }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Transition { retain: usize, prompt_from: usize, prefix_from: usize }

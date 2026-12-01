@@ -18,7 +18,7 @@ use super::{
     decode::{DecodeStepControl, SharedControl},
     hf_bf16_eager::{HfBf16EagerEngine, HF_BF16_EAGER_PROFILE,
         candidate_scoring::{EagerPrefixSession, PrefixBudget, PrefixScoringError}},
-    lmhead::{NANBEIGE_VOCAB_SIZE, scoring::{CandidateLogits, ProjectionRows}},
+    lmhead::{NANBEIGE_VOCAB_SIZE, scoring::ProjectionRows},
 };
 
 pub const SPARSE_JSON_EXECUTION: &str = "eager-grammar-first-selected-rows-v1";
@@ -105,13 +105,8 @@ pub fn decode_json_eager_sparse<C: DecodeStepControl>(
     let mut session = EagerPrefixSession::new(engine, prompt, options.max_new_tokens - 1,
         budget.max_kv_bytes, PrefixBudget { max_forward_positions: budget.max_forward_positions,
             max_projected_logits: budget.max_projected_logits }, &mut native_control)?;
-    let result = run(prompt, program, vocabulary, options, budget, limits, &mut decode_control, &mut session);
-    let result = match result {
-        Ok(result) => result,
-        Err(error) => return Err(match session.last_error() {
-            Some(native) => SparseJsonError::Native(native.clone()), None => error,
-        }),
-    };
+    let result = run(prompt, program, vocabulary, options, budget, limits, &mut decode_control,
+        |token, ids| session.project_next(token, ProjectionRows::Selected(ids)).map_err(SparseJsonError::Native))?;
     let work = session.work();
     if work.forward_positions != result.output.forward_positions
         || work.projected_logits != result.output.projected_logits
@@ -210,9 +205,10 @@ fn select_rows(ids: &[u32], logits: &[f32]) -> Result<u32, SparseJsonError> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run<V: Vocabulary, C: DecodeStepControl, M: CandidateLogits>(
+fn run<V: Vocabulary, C: DecodeStepControl>(
     prompt: &[u32], program: &JsonProgram, vocabulary: &V, options: &JsonDecodeOptions,
-    budget: JsonWorkBudget, limits: SparseJsonLimits, control: &mut C, model: &mut M,
+    budget: JsonWorkBudget, limits: SparseJsonLimits, control: &mut C,
+    mut project: impl FnMut(Option<u32>, &[u32]) -> Result<Vec<f32>, SparseJsonError>,
 ) -> Result<SparseJsonDecodeOutput, SparseJsonError> {
     preflight(prompt, vocabulary.width(), options, budget, limits)?;
     let mut tokens = Vec::new();
@@ -236,7 +232,7 @@ fn run<V: Vocabulary, C: DecodeStepControl, M: CandidateLogits>(
             .ok_or(JsonDecodeError::BudgetExceeded("projection work"))?;
         // Even a one-bit mask projects that row and advances the whole native
         // prefix. Never turn grammar certainty into skipped transformer work.
-        let logits = model.project(&tokens, ProjectionRows::Selected(&ids)).map_err(|_| SparseJsonError::Projection)?;
+        let logits = project(tokens.last().copied(), &ids)?;
         let selected = select_rows(&ids, &logits)?;
         poll(control, step)?; // No token commits after cancellation.
         tokens.push(selected);
@@ -289,13 +285,13 @@ mod tests {
             Ok(mask)
         }
     }
-    struct Model { logits: Vec<f32>, calls: Vec<(Vec<u32>, Vec<u32>)> }
-    impl CandidateLogits for Model {
-        type Error = &'static str;
-        fn project(&mut self, prefix: &[u32], rows: ProjectionRows<'_>) -> Result<Vec<f32>, Self::Error> {
-            let ProjectionRows::Selected(ids) = rows else { panic!("sparse decode must not project full vocabulary"); };
-            self.calls.push((prefix.to_vec(), ids.to_vec()));
-            Ok(ids.iter().map(|&id| self.logits[id as usize]).collect())
+    struct Model { logits: Vec<f32>, calls: Vec<(Option<u32>, Vec<u32>)> }
+    impl Model {
+        fn project(&mut self) -> impl FnMut(Option<u32>, &[u32]) -> Result<Vec<f32>, SparseJsonError> + '_ {
+            |token, ids| {
+                self.calls.push((token, ids.to_vec()));
+                Ok(ids.iter().map(|&id| self.logits[id as usize]).collect())
+            }
         }
     }
     struct Continue;
@@ -316,10 +312,10 @@ mod tests {
         let p = program(r#"{"type":"boolean"}"#);
         let v = Table(vec![vec![], b"true".to_vec(), b"malformed".to_vec()]);
         let mut m = model(&[100.0, 1.0, f32::NAN]);
-        let out = run(&[2, 2], &p, &v, &options(2), budget(), SparseJsonLimits::default(), &mut Continue, &mut m).unwrap();
+        let out = run(&[2, 2], &p, &v, &options(2), budget(), SparseJsonLimits::default(), &mut Continue, m.project()).unwrap();
         assert_eq!(out.output.json, "true");
         assert_eq!(out.output.token_ids, [1, 0]);
-        assert_eq!(m.calls, [(vec![], vec![1]), (vec![1], vec![0])]);
+        assert_eq!(m.calls, [(None, vec![1]), (Some(1), vec![0])]);
         assert_eq!(out.output.forward_positions, 3);
         assert_eq!(out.output.projected_logits, 2);
     }
@@ -328,9 +324,9 @@ mod tests {
         let p = program(r#"{"type":"integer","enum":[1,10]}"#);
         let v = Table(vec![vec![], b"1".to_vec(), b"0".to_vec()]);
         let mut m = model(&[0.0, 2.0, 1.0]);
-        let out = run(&[1], &p, &v, &options(3), budget(), SparseJsonLimits::default(), &mut Continue, &mut m).unwrap();
+        let out = run(&[1], &p, &v, &options(3), budget(), SparseJsonLimits::default(), &mut Continue, m.project()).unwrap();
         assert_eq!(out.output.json, "10");
-        assert_eq!(m.calls, [(vec![], vec![1]), (vec![1], vec![0, 2]), (vec![1, 2], vec![0])]);
+        assert_eq!(m.calls, [(None, vec![1]), (Some(1), vec![0, 2]), (Some(2), vec![0])]);
         assert_eq!(out.output.projected_logits, 4);
     }
     #[test]
@@ -339,7 +335,7 @@ mod tests {
         let v = Table(vec![vec![], b"true".to_vec(), b"false".to_vec()]);
         let mut opts = options(2); opts.excluded_token_ids.extend([0, 1]);
         let mut m = model(&[0.0, 100.0, 1.0]);
-        let out = run(&[1], &p, &v, &opts, budget(), SparseJsonLimits::default(), &mut Continue, &mut m).unwrap();
+        let out = run(&[1], &p, &v, &opts, budget(), SparseJsonLimits::default(), &mut Continue, m.project()).unwrap();
         assert_eq!(out.output.json, "false"); assert_eq!(out.output.token_ids, [2, 0]);
         assert_eq!(m.calls[0].1, [2]);
     }
@@ -351,7 +347,7 @@ mod tests {
             let mut b = budget(); let mut l = SparseJsonLimits::default();
             if row_cap { l.max_rows_per_step = 1; } else { b.max_projected_logits = 1; }
             let mut m = model(&[0.0, 1.0, 2.0]);
-            assert!(run(&[1], &p, &v, &options(2), b, l, &mut Continue, &mut m).is_err());
+            assert!(run(&[1], &p, &v, &options(2), b, l, &mut Continue, m.project()).is_err());
             assert!(m.calls.is_empty());
         }
     }
@@ -365,9 +361,9 @@ mod tests {
     fn no_eos_or_small_complete_envelope_never_returns_partial_json() {
         let p = program(r#"{"type":"boolean"}"#);
         let v = Table(vec![vec![], b"true".to_vec()]);
-        assert!(run(&[1], &p, &v, &options(1), budget(), SparseJsonLimits::default(), &mut Continue, &mut model(&[0.0, 1.0])).is_err());
+        assert!(run(&[1], &p, &v, &options(1), budget(), SparseJsonLimits::default(), &mut Continue, model(&[0.0, 1.0]).project()).is_err());
         let limits = SparseJsonLimits { max_output_bytes: 8, ..SparseJsonLimits::default() };
-        assert!(matches!(run(&[1], &p, &v, &options(2), budget(), limits, &mut Continue, &mut model(&[0.0, 1.0])), Err(SparseJsonError::OutputBudget)));
+        assert!(matches!(run(&[1], &p, &v, &options(2), budget(), limits, &mut Continue, model(&[0.0, 1.0]).project()), Err(SparseJsonError::OutputBudget)));
     }
     #[test]
     fn cancellation_and_mask_budget_stop_before_later_projection() {
@@ -379,12 +375,12 @@ mod tests {
         }
         let p = program(r#"{"type":"boolean"}"#);
         let v = Table(vec![vec![], b"true".to_vec()]); let mut m = model(&[0.0, 1.0]);
-        assert!(matches!(run(&[1], &p, &v, &options(2), budget(), SparseJsonLimits::default(), &mut Cancel, &mut m),
+        assert!(matches!(run(&[1], &p, &v, &options(2), budget(), SparseJsonLimits::default(), &mut Cancel, m.project()),
             Err(SparseJsonError::Decode(JsonDecodeError::Cancelled(DecodeCancellationKind::Deadline)))));
         assert_eq!(m.calls.len(), 1);
         let mut b = budget(); b.max_total_mask_node_visits = 3;
         let mut m = model(&[0.0, 1.0]);
-        assert!(matches!(run(&[1], &p, &v, &options(2), b, SparseJsonLimits::default(), &mut Continue, &mut m),
+        assert!(matches!(run(&[1], &p, &v, &options(2), b, SparseJsonLimits::default(), &mut Continue, m.project()),
             Err(SparseJsonError::Decode(JsonDecodeError::BudgetExceeded("mask work")))));
         assert_eq!(m.calls.len(), 1);
     }
