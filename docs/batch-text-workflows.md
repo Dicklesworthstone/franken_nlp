@@ -1,8 +1,7 @@
 # Bounded text batch workflows
 
-`fnlp batch` connects the ordered item-local NDJSON runner to four model-free
-workflows: normalization, lossless splitting, exact tokenizer inspection, and
-explicitly rules-only redaction. It does not load model weights, run NER,
+`fnlp batch` supports normalization, lossless splitting, exact tokenizer inspection,
+rules-only redaction, and rules-only pseudonymization over ordered NDJSON documents. It does not load model weights, run NER,
 perform generation, create a worker pool, or persist jobs. Its protocol is
 `fnlp-item-local-batch-v1`, not an extension of `fnlp robot schema`.
 
@@ -159,6 +158,35 @@ before an attempted document, including failures, and never refunded or reset
 by flush. Exhaustion is a terminal `work_limit` failure. Results separately name
 `rule_work_ceiling` and `cumulative_rule_work_reserved`; these are conservative
 charges, not measured CPU operations. Native forward/logit work is zero.
+
+## Stable pseudonyms across documents
+
+Use one private binary key and namespace to give repeated detections the same
+pseudonym in every record, including across flush controls.
+
+```sh
+fnlp batch --task pseudonymize-rules --key-file /private/keys/redaction.key \
+  --key-id rotation-1 --namespace support-archive < requests.ndjson
+```
+
+The key file uses the single-document redactor's owner-only file checks. It
+holds 32–4096 binary bytes. The processor validates the key before reading
+documents. To check a previously recorded key, pass its public HMAC commitment
+with `--expected-key-commitment`.
+
+Each pseudonym uses all 256 bits of HMAC-SHA-256 and binds the entity type,
+namespace and exact matched UTF-8 bytes. The result includes the public key
+ID, key commitment, encoding and scope commitment. Changing the key or
+namespace changes the pseudonyms. Overlaps with conflicting types use masking.
+Each transformed document passes the same residual rule scan as ordinary
+redaction before it is emitted.
+
+A record can select detectors and request original and output coordinates.
+Key selection, namespace and action apply to the whole stream.
+
+```json
+{"id":"p1","text":"Contact a@example.org","task_args":{"kind":"pseudonymize_rules","rules":{"enabled":["email"]},"include_map":true}}
+```
 
 ## Resource and cancellation boundaries
 

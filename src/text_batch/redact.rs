@@ -12,6 +12,7 @@ use crate::{
         actions::{RedactionAction, RedactionResult},
         detectors::RuleSet,
         pipeline::PipelineError,
+        pseudonym::Pseudonyms,
     },
     textutil::TextBudget,
 };
@@ -26,8 +27,7 @@ pub enum RulesOnlyAction {
 
 /// A complete per-document policy. Dates are opt-in via rules.enabled. Empty
 /// rules, NER types, pseudonymization and verification opt-outs are refused.
-/// Supporting keyed pseudonyms would require a separate run-owned key source;
-/// silently treating a missing key as permission to emit originals is forbidden.
+/// A separate batch task binds a key and full-length pseudonyms for the entire run.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RulesOnlyOptions {
@@ -41,10 +41,23 @@ pub struct RulesOnlyOptions {
 }
 impl RulesOnlyOptions {
     pub fn validate(&self) -> Result<(), BatchFault> {
-        self.rules.validate().map_err(|_| BatchCode::Planning)?;
-        if self.rules.enabled.is_empty() { return Err(BatchCode::Planning.into()); }
-        Ok(())
+        validate_rules(&self.rules)
     }
+    pub(super) fn request(&self) -> RedactionRequest {
+        let mut request = RedactionRequest::default();
+        request.rules = self.rules.clone();
+        request.actions.include_map = self.include_map;
+        request.actions.default_action = match self.action {
+            RulesOnlyAction::Mask => RedactionAction::Mask,
+            RulesOnlyAction::Placeholder => RedactionAction::Placeholder,
+        };
+        request
+    }
+}
+pub(super) fn validate_rules(rules: &RuleSet) -> Result<(), BatchFault> {
+    rules.validate().map_err(|_| BatchCode::Planning)?;
+    if rules.enabled.is_empty() { return Err(BatchCode::Planning.into()); }
+    Ok(())
 }
 
 /// Host-owned limits; documents cannot increase them through task_args.
@@ -84,9 +97,9 @@ impl RedactionState {
     }
     pub(super) fn remaining(&self) -> u64 { self.remaining }
     pub(super) fn execute<C: DecodeStepControl>(&mut self, source: &str,
-        options: &RulesOnlyOptions, budget: TextBudget, control: &mut C,
+        mut request: RedactionRequest, pseudonyms: Option<&Pseudonyms<'_>>, budget: TextBudget, control: &mut C,
     ) -> Result<RulesOnlyOutput, BatchItemFailure> {
-        options.validate().map_err(|fault| BatchItemFailure { fault, stop: false })?;
+        validate_rules(&request.rules).map_err(|fault| BatchItemFailure { fault, stop: false })?;
         if source.len() > budget.max_input_bytes { return Err(BatchItemFailure::reject(BatchCode::DocumentLimit)); }
         if budget.max_items == 0 { return Err(BatchItemFailure::reject(BatchCode::Admission)); }
         super::checkpoint(control)?;
@@ -94,13 +107,6 @@ impl RedactionState {
             .ok_or_else(|| BatchItemFailure::fatal(BatchCode::InvalidLimits))?;
         self.remaining = self.remaining.checked_sub(reserved)
             .ok_or_else(|| BatchItemFailure::fatal(BatchCode::WorkLimit))?;
-        let mut request = RedactionRequest::default();
-        request.rules = options.rules.clone();
-        request.actions.default_action = match options.action {
-            RulesOnlyAction::Mask => RedactionAction::Mask,
-            RulesOnlyAction::Placeholder => RedactionAction::Placeholder,
-        };
-        request.actions.include_map = options.include_map;
         request.verify = true;
         // Input itself has the narrower document cap. A replacement may grow,
         // so residual scanning is admitted against the complete output bound.
@@ -109,7 +115,7 @@ impl RedactionState {
         request.rule_budget.max_work = self.limits.max_rule_work_per_scan;
         request.edit_budget.max_regions = request.rule_budget.max_detections;
         request.edit_budget.max_output_bytes = budget.max_output_bytes;
-        let result = redact_rules(source, &request, None).map_err(failure)?;
+        let result = redact_rules(source, &request, pseudonyms).map_err(failure)?;
         super::checkpoint(control)?;
         Ok(RulesOnlyOutput { scope: "rules_only", result, rule_work_ceiling: reserved,
             cumulative_rule_work_reserved: self.limits.max_total_rule_work - self.remaining })
@@ -239,6 +245,46 @@ mod tests {
         for private in ["PRIVATE_MARKER", "SECRET_KEY", "a@example.org"] { assert!(!text.contains(private)); }
         assert!(text.contains("[redacted:email]"));
     }
+    #[test]
+    fn stream_pseudonyms_bind_one_key_and_namespace_across_errors_and_flush_controls() {
+        use crate::tasks::redact::pseudonym::{PseudonymKey, Pseudonyms};
+        let source = "a@example.org";
+        let key = || PseudonymKey::from_bytes(&[42; 32], "rotation-7").unwrap();
+        let bound = key();
+        let pin = bound.commitment();
+        let reference = Pseudonyms::full256(&bound, "audit", Some(&pin)).unwrap();
+        let token = reference.pseudonym(PiiKind::Email, source).unwrap();
+        let options = || TextBatchOptions::for_task(TextBatchTask::PseudonymizeRules);
+        assert!(TextBatchProcessor::new(options(), TextBudget::default()).is_err());
+        assert!(TextBatchProcessor::new_pseudonymizing(options(), TextBudget::default(), Default::default(),
+            key(), "audit".to_owned(), Some(&"0".repeat(64))).is_err());
+        let mut p = TextBatchProcessor::new_pseudonymizing(options(), TextBudget::default(), Default::default(),
+            key(), "audit".to_owned(), Some(&pin)).unwrap();
+        let input = concat!("{\"id\":\"one\",\"text\":\"a@example.org\"}\n",
+            "{\"flush\":true}\n",
+            "{\"id\":\"bad\",\"text\":\"private-input\",\"task_args\":{\"kind\":\"pseudonymize_rules\",\"key\":\"private-key\"}}\n",
+            "{\"id\":\"other\",\"text\":\"private-input\",\"task_args\":{\"kind\":\"redact_rules\"}}\n",
+            "{\"id\":\"one\",\"text\":\"é a@example.org\",\"task_args\":{\"kind\":\"pseudonymize_rules\",\"rules\":{\"enabled\":[\"email\"]},\"include_map\":true}}\n");
+        let mut output = Vec::new();
+        let summary = batch::run_ndjson(&mut input.as_bytes(), &mut output, &mut p, BatchLimits::default(), &mut CliControl).unwrap();
+        assert_eq!((summary.failed, summary.succeeded), (2, 2));
+        let text = String::from_utf8(output).unwrap();
+        for private in [source, "private-input", "private-key", "\"audit\""] { assert!(!text.contains(private)); }
+        let rows: Vec<Value> = text.lines().map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter_map(|row| row.get("result").cloned()).collect();
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            assert_eq!(row["task"], "pseudonymize_rules");
+            let inner = &row["result"];
+            assert_eq!(inner["verification"], "clean_declared_union");
+            assert_eq!(inner["pseudonym_identity"], serde_json::to_value(reference.identity()).unwrap());
+        }
+        assert_eq!(rows[0]["result"]["text"], token);
+        assert_eq!(rows[1]["result"]["text"], format!("é {token}"));
+        assert_eq!(rows[1]["result"]["edits"][0]["original"]["span"]["scalar_start"], 2);
+        assert_eq!(rows[1]["result"]["edits"][0]["applied_action"], "pseudonymize");
+    }
+
     #[test]
     fn explicit_flush_never_replenishes_total_rule_work() {
         let limits = RedactionBatchLimits { max_detections: 8, max_rule_work_per_scan: 1_000_000, max_total_rule_work: 2_000_000 };

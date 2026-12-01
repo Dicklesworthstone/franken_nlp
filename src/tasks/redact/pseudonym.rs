@@ -3,7 +3,7 @@
 //! streaming context uses all 256 bits. Short output requires a sealed complete
 //! value-set preflight; an unseen value can never extend that context lazily.
 
-use std::io::Read;
+use std::{borrow::Cow, io::Read};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use super::{PiiKind, RedactError};
@@ -79,14 +79,30 @@ impl Default for PseudonymBudget {
 }
 struct Entry { kind: PiiKind, value: String, digest: [u8; 32] }
 
+// Borrowed keys support one-shot work. Owning a key lets a streaming processor
+// retain the same verified context across documents without copying secret bytes.
+enum KeySource<'a> { Borrowed(&'a PseudonymKey), Owned(PseudonymKey) }
+impl KeySource<'_> {
+    fn key(&self) -> &PseudonymKey {
+        match self { Self::Borrowed(key) => key, Self::Owned(key) => key }
+    }
+}
+
 /// Private session state can contain the canonical value dictionary. It never
 /// implements serialization or Debug. Callers retain one sealed context for
 /// the entire job; creating per-item 128-bit contexts is not job-wide preflight.
 pub struct Pseudonyms<'a> {
-    key: &'a PseudonymKey,
-    namespace: &'a str,
+    key: KeySource<'a>,
+    namespace: Cow<'a, str>,
     entries: Option<Vec<Entry>>,
     identity: PseudonymIdentity,
+}
+impl Pseudonyms<'static> {
+    /// Retain one full-length context, including its checked identity, for a stream.
+    pub fn owned_full256(key: PseudonymKey, namespace: String, expected: Option<&str>) -> Result<Self, RedactError> {
+        let identity = Pseudonyms::full256(&key, &namespace, expected)?.identity;
+        Ok(Self { key: KeySource::Owned(key), namespace: Cow::Owned(namespace), entries: None, identity })
+    }
 }
 impl<'a> Pseudonyms<'a> {
     /// Explicit full-digest mode for streaming or jobs without complete preflight.
@@ -132,7 +148,7 @@ impl<'a> Pseudonyms<'a> {
         });
         let identity = PseudonymIdentity { version: PSEUDONYM_VERSION.to_owned(), canonicalization: CANONICALIZATION.to_owned(),
             key_id: key.id.clone(), key_commitment: key.commitment(), encoding, scope_commitment: hex(&scope) };
-        Ok(Self { key, namespace, entries, identity })
+        Ok(Self { key: KeySource::Borrowed(key), namespace: Cow::Borrowed(namespace), entries, identity })
     }
     pub fn identity(&self) -> &PseudonymIdentity { &self.identity }
     pub fn pseudonym(&self, kind: PiiKind, value: &str) -> Result<String, RedactError> {
@@ -143,7 +159,7 @@ impl<'a> Pseudonyms<'a> {
                     .map_err(|_| RedactError::InvalidOptions)?;
                 entries[i].digest
             }
-            None => value_mac(self.key, self.namespace, kind, value),
+            None => value_mac(self.key.key(), &self.namespace, kind, value),
         };
         let count = if self.entries.is_some() { 16 } else { 32 };
         Ok(format!("[{}_{}]", kind.label(), hex(&digest[..count])))

@@ -18,6 +18,9 @@ use crate::{
     textutil::{self, NormalizeOptions, SplitOptions, TextBudget, TextError},
 };
 
+use crate::tasks::redact::{RedactionRequest, actions::RedactionAction, detectors::RuleSet,
+    pseudonym::{PseudonymKey, Pseudonyms}};
+
 pub mod redact;
 pub mod tokens;
 
@@ -27,7 +30,7 @@ const TASK_ARGUMENT_BYTES: usize = 64 * 1024;
 const ENVELOPE_RESERVE: usize = 2048;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
-pub enum TextBatchTask { Normalize, Split, RedactRules, Tokens }
+pub enum TextBatchTask { Normalize, Split, RedactRules, PseudonymizeRules, Tokens }
 
 fn default_chunk_bytes() -> usize { 4096 }
 
@@ -47,6 +50,10 @@ pub enum TextBatchOptions {
     RedactRules {
         #[serde(default)] options: redact::RulesOnlyOptions,
     },
+    PseudonymizeRules {
+        #[serde(default)] rules: RuleSet,
+        #[serde(default)] include_map: bool,
+    },
     Tokens {
         #[serde(default)] options: tokens::TokenBatchOptions,
     },
@@ -59,12 +66,14 @@ impl TextBatchOptions {
             },
             TextBatchTask::Split => Self::Split { max_chunk_bytes: default_chunk_bytes(), max_chunk_tokens: None },
             TextBatchTask::RedactRules => Self::RedactRules { options: Default::default() },
+            TextBatchTask::PseudonymizeRules => Self::PseudonymizeRules { rules: RuleSet::default(), include_map: false },
             TextBatchTask::Tokens => Self::Tokens { options: Default::default() },
         }
     }
     pub fn task(&self) -> TextBatchTask {
         match self { Self::Normalize { .. } => TextBatchTask::Normalize,
             Self::Split { .. } => TextBatchTask::Split, Self::RedactRules { .. } => TextBatchTask::RedactRules,
+            Self::PseudonymizeRules { .. } => TextBatchTask::PseudonymizeRules,
             Self::Tokens { .. } => TextBatchTask::Tokens }
     }
     fn validate(&self) -> Result<(), BatchFault> {
@@ -72,6 +81,7 @@ impl TextBatchOptions {
             if !(4..=MAX_BYTES).contains(max_chunk_bytes) || *max_chunk_tokens == Some(0) { return Err(BatchCode::Planning.into()); }
         }
         if let Self::RedactRules { options } = self { options.validate()?; }
+        if let Self::PseudonymizeRules { rules, .. } = self { redact::validate_rules(rules)?; }
         Ok(())
     }
 }
@@ -91,6 +101,7 @@ pub struct TextBatchOutput {
 pub struct TextBatchProcessor {
     defaults: TextBatchOptions, budget: TextBudget, redaction: redact::RedactionState,
     tokens: tokens::TokenState,
+    pseudonyms: Option<Pseudonyms<'static>>,
 }
 impl TextBatchProcessor {
     pub fn new(defaults: TextBatchOptions, budget: TextBudget) -> Result<Self, BatchFault> {
@@ -98,12 +109,25 @@ impl TextBatchProcessor {
     }
     pub fn new_with_redaction_limits(defaults: TextBatchOptions, budget: TextBudget,
         limits: redact::RedactionBatchLimits) -> Result<Self, BatchFault> {
+        Self::with_context(defaults, budget, limits, None)
+    }
+    /// Bind every document to one full-length HMAC domain before the stream starts.
+    pub fn new_pseudonymizing(defaults: TextBatchOptions, budget: TextBudget, limits: redact::RedactionBatchLimits,
+        key: PseudonymKey, namespace: String, expected_key_commitment: Option<&str>) -> Result<Self, BatchFault> {
+        let context = Pseudonyms::owned_full256(key, namespace, expected_key_commitment)
+            .map_err(|_| BatchCode::Planning)?;
+        Self::with_context(defaults, budget, limits, Some(context))
+    }
+    fn with_context(defaults: TextBatchOptions, budget: TextBudget, limits: redact::RedactionBatchLimits,
+        pseudonyms: Option<Pseudonyms<'static>>) -> Result<Self, BatchFault> {
         defaults.validate()?;
         budget.validate().map_err(|_| BatchCode::InvalidLimits)?;
-        if defaults.task() == TextBatchTask::RedactRules && budget.max_items == 0 {
+        let task = defaults.task();
+        if (task == TextBatchTask::PseudonymizeRules) != pseudonyms.is_some()
+            || (matches!(task, TextBatchTask::RedactRules | TextBatchTask::PseudonymizeRules) && budget.max_items == 0) {
             return Err(BatchCode::InvalidLimits.into());
         }
-        Ok(Self { defaults, budget, redaction: redact::RedactionState::new(limits)?, tokens: Default::default() })
+        Ok(Self { defaults, budget, redaction: redact::RedactionState::new(limits)?, tokens: Default::default(), pseudonyms })
     }
     pub fn rule_work_remaining(&self) -> u64 { self.redaction.remaining() }
 }
@@ -145,8 +169,17 @@ impl BatchProcessor for TextBatchProcessor {
                 owned_result("split", &value, self.budget.max_output_bytes)?
             }
             TextBatchOptions::RedactRules { options } => {
-                let value = self.redaction.execute(&prepared.text, &options, self.budget, control)?;
+                let value = self.redaction.execute(&prepared.text, options.request(), None, self.budget, control)?;
                 owned_result("redact_rules", &value, self.budget.max_output_bytes)?
+            }
+            TextBatchOptions::PseudonymizeRules { rules, include_map } => {
+                let context = self.pseudonyms.as_ref().ok_or_else(|| BatchItemFailure::fatal(BatchCode::InvalidExecution))?;
+                let mut request = RedactionRequest::default();
+                request.rules = rules;
+                request.actions.default_action = RedactionAction::Pseudonymize;
+                request.actions.include_map = include_map;
+                let value = self.redaction.execute(&prepared.text, request, Some(context), self.budget, control)?;
+                owned_result("pseudonymize_rules", &value, self.budget.max_output_bytes)?
             }
             TextBatchOptions::Tokens { options } => {
                 let value = self.tokens.execute(&prepared.text, options, self.budget, control)?;
@@ -202,6 +235,14 @@ pub(crate) struct BatchCommand {
     #[arg(long, default_value_t = 100_000)] max_requests: u64,
     #[arg(long, default_value_t = 4 * 1024 * 1024)] max_output_line_bytes: usize,
     #[arg(long, default_value_t = 1024 * 1024 * 1024)] max_output_bytes: u64,
+    /// Private binary key file for --task pseudonymize-rules. Stdin contains documents.
+    #[arg(long)] key_file: Option<PathBuf>,
+    /// Public rotation identifier for the pseudonym key.
+    #[arg(long)] key_id: Option<String>,
+    /// Domain shared by all pseudonyms in this run.
+    #[arg(long)] namespace: Option<String>,
+    /// Optional saved HMAC key commitment, checked before consuming any record.
+    #[arg(long)] expected_key_commitment: Option<String>,
     /// Maximum distinct caller IDs between flush controls.
     #[arg(long, default_value_t = 4096)] max_epoch_ids: usize,
     /// Maximum retained caller-ID bytes between flush controls.
@@ -219,7 +260,7 @@ pub(crate) struct BatchCommand {
 pub(crate) fn definition() -> clap::Command {
     BatchCommand::augment_args(clap::Command::new("batch"))
         .about("Process bounded NDJSON documents with model-free tasks")
-        .after_help("Input: {\"id\":\"doc-1\",\"text\":\"original UTF-8\",\"task_args\":null}. Optional task_args is a complete override with kind=normalize, split, tokens or redact_rules. For split, max_chunk_tokens adds an exact per-chunk pinned BPE cap excluding BOS/EOS alongside max_chunk_bytes. --task tokens uses exact pinned L0 BPE with BOS and without EOS by default; BPE documents over 65536 bytes are refused, never truncated or silently encoded differently. task_args.options may set include_ids=true and encoding={kind:pinned_bpe,add_bos:false,add_eos:true} or encoding={kind:byte_fallback}. Byte fallback omits special insertion and verifies exact byte decode. Token IDs are sensitive result content. This is tokenizer inspection, not untrusted prompt construction. --task redact-rules uses only the declared rules, not person/org/location NER; verification always reruns that rule set before publication. task_args.options may set action=mask|placeholder, rules={enabled:[email,phone,url,ip_address,credit_card,date]}, and include_map=true. Default rules omit dates. A clean declared scan is not a guarantee of no PII; Unicode obfuscations may be missed. Pseudonymization and keys are not accepted in this stream. {\"flush\":true} acknowledges the epoch and permits ID reuse. Output uses fnlp-item-local-batch-v1, not robot schema. One document is live; each event is flushed before further input. Empty LF/CRLF records are ignored; malformed records get typed errors and processing continues. Any rejected document makes the process exit nonzero, even when run_complete is emitted. No weights, network, background pool, file output or implicit persistence. A complete run requires its terminal event; a terminated process may have delivered only a prefix.")
+        .after_help("Input: {\"id\":\"doc-1\",\"text\":\"original UTF-8\",\"task_args\":null}. Optional task_args is a complete override with kind=normalize, split, tokens, redact_rules or pseudonymize_rules. For split, max_chunk_tokens adds an exact per-chunk pinned BPE cap excluding BOS/EOS alongside max_chunk_bytes. --task tokens uses exact pinned L0 BPE with BOS and without EOS by default; BPE documents over 65536 bytes are refused, never truncated or silently encoded differently. task_args.options may set include_ids=true and encoding={kind:pinned_bpe,add_bos:false,add_eos:true} or encoding={kind:byte_fallback}. Byte fallback omits special insertion and verifies exact byte decode. Token IDs are sensitive result content. This is tokenizer inspection, not untrusted prompt construction. --task redact-rules uses only the declared rules, not person/org/location NER; verification always reruns that rule set before publication. task_args.options may set action=mask|placeholder, rules={enabled:[email,phone,url,ip_address,credit_card,date]}, and include_map=true. Default rules omit dates. A clean declared scan is not a guarantee of no PII; Unicode obfuscations may be missed. Use --task pseudonymize-rules with --key-file, --key-id and --namespace for stable 256-bit pseudonyms across all records and flush controls. Per-document pseudonymize_rules arguments accept rules and include_map. Key bytes come only from the private file. {\"flush\":true} acknowledges the epoch and permits ID reuse. Output uses fnlp-item-local-batch-v1, not robot schema. One document is live; each event is flushed before further input. Empty LF/CRLF records are ignored; malformed records get typed errors and processing continues. Any rejected document makes the process exit nonzero, even when run_complete is emitted. No weights, network, background pool, file output or implicit persistence. A complete run requires its terminal event; a terminated process may have delivered only a prefix.")
 }
 impl BatchCommand {
     fn configure(&self) -> Result<(TextBatchProcessor, BatchLimits), ErrorCode> {
@@ -235,11 +276,30 @@ impl BatchCommand {
             max_work: BatchWork::default(), ..BatchLimits::default()
         };
         limits.validate().map_err(|_| BatchCode::InvalidLimits).map_err(|_| ErrorCode::Usage)?;
+        let key_file = match (&self.key_file, &self.key_id, &self.namespace) {
+            (Some(path), Some(_), Some(_)) if self.task == TextBatchTask::PseudonymizeRules && path.as_os_str() != "-" => {
+                let file = crate::local_io::open_key(path).map_err(|_| ErrorCode::AdmissionOrResourceLimit)?;
+                #[cfg(unix)]
+                {
+                    use std::os::fd::AsFd;
+                    let fd = std::io::stdin().as_fd().try_clone_to_owned().map_err(|_| ErrorCode::InputDecodeOrParse)?;
+                    if crate::local_io::same_file(&file, &std::fs::File::from(fd)).map_err(|_| ErrorCode::InputDecodeOrParse)? {
+                        return Err(ErrorCode::Usage);
+                    }
+                }
+                Some(file)
+            }
+            (None, None, None) if self.task != TextBatchTask::PseudonymizeRules && self.expected_key_commitment.is_none() => None,
+            _ => return Err(ErrorCode::Usage),
+        };
         let defaults = match &self.task_args {
             None => TextBatchOptions::for_task(self.task),
             Some(path) => {
                 if path.as_os_str() == "-" { return Err(ErrorCode::Usage); }
                 let mut file = crate::local_io::open_document(path).map_err(|_| ErrorCode::InputDecodeOrParse)?;
+                if let Some(key) = &key_file {
+                    if crate::local_io::same_file(key, &file).map_err(|_| ErrorCode::InputDecodeOrParse)? { return Err(ErrorCode::Usage); }
+                }
                 let json = textutil::read_utf8(&mut file, TASK_ARGUMENT_BYTES).map_err(|_| ErrorCode::InputDecodeOrParse)?;
                 // Reject duplicate keys before serde could keep the last value.
                 crate::validation::parse_json_with_limits(&json, crate::validation::JsonLimits {
@@ -250,13 +310,22 @@ impl BatchCommand {
             }
         };
         if defaults.task() != self.task { return Err(ErrorCode::Usage); }
-        let processor = TextBatchProcessor::new_with_redaction_limits(defaults, TextBudget {
-            max_input_bytes: self.max_document_bytes,
-            max_output_bytes: self.max_output_line_bytes - ENVELOPE_RESERVE,
-            max_items: self.max_items,
-        }, redact::RedactionBatchLimits { max_detections: self.max_detections,
-            max_rule_work_per_scan: self.max_rule_work, max_total_rule_work: self.max_total_rule_work,
-        }).map_err(|_| ErrorCode::Usage)?;
+        let budget = TextBudget { max_input_bytes: self.max_document_bytes,
+            max_output_bytes: self.max_output_line_bytes - ENVELOPE_RESERVE, max_items: self.max_items };
+        let rule_limits = redact::RedactionBatchLimits { max_detections: self.max_detections,
+            max_rule_work_per_scan: self.max_rule_work, max_total_rule_work: self.max_total_rule_work };
+        let processor = match key_file {
+            Some(mut file) => {
+                let key = PseudonymKey::from_reader(&mut file, self.key_id.as_deref().ok_or(ErrorCode::Usage)?)
+                    .map_err(|_| ErrorCode::Usage)?;
+                if let Some(pin) = self.expected_key_commitment.as_deref() {
+                    key.require_commitment(pin).map_err(|_| ErrorCode::StructuredTaskNoResult)?;
+                }
+                let namespace = self.namespace.clone().ok_or(ErrorCode::Usage)?;
+                TextBatchProcessor::new_pseudonymizing(defaults, budget, rule_limits, key, namespace, None)
+            }
+            None => TextBatchProcessor::new_with_redaction_limits(defaults, budget, rule_limits),
+        }.map_err(|_| ErrorCode::Usage)?;
         Ok((processor, limits))
     }
     pub(crate) fn run(self, input: &mut impl BufRead, output: &mut impl Write, error: &mut impl Write) -> ExitCode {
@@ -457,6 +526,42 @@ mod redaction_dispatch_tests {
         assert!(out.contains("[redacted:email]")); assert!(!out.contains("a@example.org"));
         assert!(out.contains("clean_declared_union")); assert!(err.is_empty());
     }
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[test]
+    fn private_file_key_and_optional_pin_are_checked_before_stream_publication() {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        let dir = std::env::temp_dir().join(format!("fnlp-pseudonym-stream-{}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let path = dir.join("key");
+        let key = [17u8; 32];
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).unwrap();
+        file.write_all(&key).unwrap();
+        drop(file);
+        let actual = PseudonymKey::from_bytes(&key, "r1").unwrap().commitment();
+        for (pin, valid) in [(&"0".repeat(64), false), (&actual, true)] {
+            let matches = definition().try_get_matches_from(["batch", "--task", "pseudonymize-rules",
+                "--key-file", path.to_str().unwrap(), "--key-id", "r1", "--namespace", "cases",
+                "--expected-key-commitment", pin]).unwrap();
+            let command = BatchCommand::from_arg_matches(&matches).unwrap();
+            let mut input = std::io::Cursor::new(b"{\"id\":\"d\",\"text\":\"a@example.org\"}\n");
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = command.run(&mut input, &mut out, &mut err);
+            if valid {
+                assert_eq!(code, ExitCode::SUCCESS);
+                assert!(err.is_empty());
+                let text = String::from_utf8(out).unwrap();
+                assert!(text.contains(&actual) && text.contains("full256") && text.contains("run_complete"));
+                assert!(!text.contains("a@example.org"));
+            } else {
+                assert_eq!(code, ErrorCode::StructuredTaskNoResult.as_process_exit());
+                assert_eq!(input.position(), 0);
+                assert!(out.is_empty());
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn prepared_documents_cannot_cross_selected_task_boundaries() {
         let mut normalize = TextBatchProcessor::new(TextBatchOptions::for_task(TextBatchTask::Normalize), TextBudget::default()).unwrap();
