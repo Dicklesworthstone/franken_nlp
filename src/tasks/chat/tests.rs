@@ -90,11 +90,11 @@ fn finalizer_rechecks_bytes_work_eos_and_utf8_independently() {
     let planner = fixture(); let plan = planner.plan_chat(&request(&planner)).unwrap();
     let a = planner.tokenizer.tokenizer().encode_byte_fallback_only(b"A").unwrap()[0];
     let valid = raw(&plan, vec![a, planner.eos], b"A".to_vec(), GenerationFinish::Eos);
-    assert_eq!(plan.finish(valid.clone()).unwrap().content, "A");
-    let mut forged = valid.clone(); forged.content_bytes = b"B".to_vec(); assert!(plan.finish(forged).is_err());
-    let mut forged = valid; forged.native_work.forward_positions += 1; assert!(plan.finish(forged).is_err());
+    assert_eq!(plan.finish(valid.clone(), &mut PlanningContinue).unwrap().content, "A");
+    let mut forged = valid.clone(); forged.content_bytes = b"B".to_vec(); assert!(plan.finish(forged, &mut PlanningContinue).is_err());
+    let mut forged = valid; forged.native_work.forward_positions += 1; assert!(plan.finish(forged, &mut PlanningContinue).is_err());
     let bad = planner.tokenizer.tokenizer().encode_byte_fallback_only(&[0xff]).unwrap()[0];
-    assert!(plan.finish(raw(&plan, vec![bad, planner.eos], vec![0xff], GenerationFinish::Eos)).is_err());
+    assert!(plan.finish(raw(&plan, vec![bad, planner.eos], vec![0xff], GenerationFinish::Eos), &mut PlanningContinue).is_err());
 }
 
 fn safe_encoding(max_input_bytes: usize) -> UntrustedEncoding {
@@ -178,5 +178,31 @@ fn message_encoding_preserves_cancellation_kind_without_publishing_a_plan() {
         Err(ChatError::Native(GenerationError::Cancelled(DecodeCancellationKind::Deadline)))));
     let compact = planner.with_document_encoding(safe_encoding(8192)).unwrap();
     assert!(matches!(compact.plan_generate_with_control(&req, &mut Deadline { remaining: 10 }),
+        Err(ChatError::Native(GenerationError::Cancelled(DecodeCancellationKind::Deadline)))));
+}
+
+#[test]
+fn long_completion_can_stop_during_independent_byte_verification() {
+    use crate::native_engine::decode::DecodeCancellationKind;
+    struct Deadline(usize);
+    impl DecodeStepControl for Deadline {
+        fn checkpoint(&mut self, step: usize) -> Option<DecodeCancellationKind> {
+            assert_eq!(step, 514);
+            self.0 -= 1;
+            (self.0 == 0).then_some(DecodeCancellationKind::Deadline)
+        }
+    }
+    let mut planner = fixture();
+    planner.ceiling.max_output_tokens = 1024;
+    planner.limits.generation.max_new_tokens = 1024;
+    let mut req = request(&planner);
+    req.budget.max_output_tokens = 1024;
+    req.generation.max_new_tokens = 1024;
+    let plan = planner.plan_chat(&req).unwrap();
+    let a = planner.tokenizer.tokenizer().encode_byte_fallback_only(b"A").unwrap()[0];
+    let mut tokens = vec![a; 513];
+    tokens.push(planner.eos);
+    let output = raw(&plan, tokens, vec![b'A'; 513], GenerationFinish::Eos);
+    assert!(matches!(plan.finish(output, &mut Deadline(3)),
         Err(ChatError::Native(GenerationError::Cancelled(DecodeCancellationKind::Deadline)))));
 }

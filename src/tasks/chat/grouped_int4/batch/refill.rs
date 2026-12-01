@@ -35,12 +35,13 @@ pub fn execute_with_sink<S: DecodeEventSink, C: DecodeStepControl>(engine: &mut 
     let native_requests = bindings(requests)?;
     let raw = native::packed::refill::execute_with_sink(engine, &native_requests, limits.generation,
         prefill, requests[0].prepared.tokenizer.tokenizer(), sink, control)?;
-    finalize(requests, raw, required, limits.max_result_bytes, slots, prefill)
+    finalize(requests, raw, required, limits.max_result_bytes, slots, prefill, control)
 }
 
 fn finalize(requests: &[Int4ChatBatchRequest<'_>], raw: Int4BatchGenerationOutput,
     required: Int4BatchGenerationRequirements, max_result_bytes: u64, slots: usize,
-    prefill: Int4PrefillLimits) -> Result<Int4ChatBatchResult, Int4ChatError> {
+    prefill: Int4PrefillLimits, control: &mut impl DecodeStepControl) -> Result<Int4ChatBatchResult, Int4ChatError> {
+    completion_checkpoint(control, 0)?;
     prefill.validate().map_err(|_| Int4ChatError::WorkMismatch)?;
     if raw.schema_version != 1 || raw.execution != INT4_REFILL_EXECUTION
         || raw.runs.len() != requests.len() || raw.planned_work != required.planned_work {
@@ -58,7 +59,7 @@ fn finalize(requests: &[Int4ChatBatchRequest<'_>], raw: Int4BatchGenerationOutpu
         actual = actual.checked_add(run.model_work).map_err(|_| Int4ChatError::WorkMismatch)?;
         prompts.push(request.prepared.native.prompt_tokens());
         positions.push(run.model_work.forward_positions);
-        results.push(request.prepared.finish(run)?);
+        results.push(request.prepared.finish(run, control)?);
     }
     if raw.actual_work != actual
         || native::packed::refill::expected_steps(&prompts, &positions, slots, prefill.max_batch_rows)?
@@ -69,7 +70,7 @@ fn finalize(requests: &[Int4ChatBatchRequest<'_>], raw: Int4BatchGenerationOutpu
         schema_version: 1, execution: INT4_REFILL_EXECUTION, results,
         group_steps: raw.group_steps, planned_work: raw.planned_work, model_work: actual,
     };
-    bounds::result(&result, max_result_bytes)?;
+    bounds::result(&result, max_result_bytes, control, 0)?;
     Ok(result)
 }
 

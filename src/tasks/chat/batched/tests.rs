@@ -58,7 +58,7 @@ fn outputs(requests: &[BatchChatRequest<'_>], bytes: [u8; 2], eos: u32) -> (Batc
 fn prepared_chat_and_generate_finalize_selected_only_projections_without_relabeling() {
     let (planner, eos) = fixture(); let plans = plans(&planner, eos); let reqs = requests(&plans);
     let (raw, required) = outputs(&reqs, [b'A', b'B'], eos);
-    let result = finalize(&reqs, raw, required, 100000).unwrap();
+    let result = finalize(&reqs, raw, required, 100000, &mut PlanningContinue).unwrap();
     for (index, expected_task) in ["generate-v1", "chat-v1"].iter().enumerate() {
         let BatchChatItem::Completed { result } = &result.results[index] else { panic!("valid typed result expected"); };
         assert_eq!(result.task, *expected_task); assert_eq!(result.execution, BATCH_GENERATION_VERSION);
@@ -71,7 +71,7 @@ fn prepared_chat_and_generate_finalize_selected_only_projections_without_relabel
 fn invalid_utf8_is_per_row_no_result_and_valid_siblings_are_retained() {
     let (planner, eos) = fixture(); let plans = plans(&planner, eos); let reqs = requests(&plans);
     let (raw, required) = outputs(&reqs, [0xff, b'B'], eos);
-    let result = finalize(&reqs, raw, required, 100000).unwrap();
+    let result = finalize(&reqs, raw, required, 100000, &mut PlanningContinue).unwrap();
     assert!(matches!(&result.results[0], BatchChatItem::NoResult { request_seq: 1, reason: BatchChatNoResult::IncompleteUtf8, .. }));
     let BatchChatItem::Completed { result } = &result.results[1] else { panic!("valid sibling must survive"); };
     assert_eq!(result.content, "B");
@@ -80,23 +80,23 @@ fn invalid_utf8_is_per_row_no_result_and_valid_siblings_are_retained() {
 fn forged_row_routing_denominators_and_group_work_are_fatal() {
     let (planner, eos) = fixture(); let plans = plans(&planner, eos); let reqs = requests(&plans);
     let (mut raw, required) = outputs(&reqs, [b'A', b'B'], eos); raw.sequences.swap(0, 1);
-    assert!(finalize(&reqs, raw, required, 100000).is_err());
+    assert!(finalize(&reqs, raw, required, 100000, &mut PlanningContinue).is_err());
     let (mut raw, required) = outputs(&reqs, [b'A', b'B'], eos);
     raw.sequences[0].native_work.projected_logits += NANBEIGE_VOCAB_SIZE as u64;
     raw.actual_work.projected_logits += NANBEIGE_VOCAB_SIZE as u64;
-    assert!(finalize(&reqs, raw, required, 100000).is_err(), "aggregate allowance cannot excuse a wrong row denominator count");
+    assert!(finalize(&reqs, raw, required, 100000, &mut PlanningContinue).is_err(), "aggregate allowance cannot excuse a wrong row denominator count");
     let (mut raw, required) = outputs(&reqs, [b'A', b'B'], eos); raw.group_steps += 1;
-    assert!(finalize(&reqs, raw, required, 100000).is_err());
+    assert!(finalize(&reqs, raw, required, 100000, &mut PlanningContinue).is_err());
 }
 #[test]
 fn complete_cohort_envelope_is_bounded_not_only_individual_content() {
     let (planner, eos) = fixture(); let plans = plans(&planner, eos); let reqs = requests(&plans);
     let (raw, required) = outputs(&reqs, [b'A', b'B'], eos);
-    let result = finalize(&reqs, raw, required, 100000).unwrap();
+    let result = finalize(&reqs, raw, required, 100000, &mut PlanningContinue).unwrap();
     let exact = canonjson::canonical_bytes(&result).unwrap().len() as u64;
-    let (raw, required) = outputs(&reqs, [b'A', b'B'], eos); finalize(&reqs, raw, required, exact).unwrap();
+    let (raw, required) = outputs(&reqs, [b'A', b'B'], eos); finalize(&reqs, raw, required, exact, &mut PlanningContinue).unwrap();
     let (raw, required) = outputs(&reqs, [b'A', b'B'], eos);
-    assert!(finalize(&reqs, raw, required, exact - 1).is_err());
+    assert!(finalize(&reqs, raw, required, exact - 1, &mut PlanningContinue).is_err());
 }
 #[test]
 fn task_kv_limit_prices_entire_selected_slot_before_native_admission() {
@@ -112,7 +112,29 @@ fn complete_row_result_limit_is_reported_without_discarding_other_rows() {
     plans[0] = planner.plan_generate(&GenerateRequest { item_id: "small".to_owned(), sample_index: 0, prompt: "hello".to_owned(),
         generation: GenerationOptions::greedy(4, 16, eos), budget: TaskBudget { max_output_bytes: 32, ..budget() } }).unwrap();
     let reqs = requests(&plans); let (raw, required) = outputs(&reqs, [b'A', b'B'], eos);
-    let result = finalize(&reqs, raw, required, 100000).unwrap();
+    let result = finalize(&reqs, raw, required, 100000, &mut PlanningContinue).unwrap();
     assert!(matches!(&result.results[0], BatchChatItem::NoResult { reason: BatchChatNoResult::ResultByteLimit, .. }));
     assert!(matches!(&result.results[1], BatchChatItem::Completed { .. }));
+}
+
+#[test]
+fn cancellation_during_member_or_aggregate_completion_aborts_the_whole_cohort() {
+    use crate::native_engine::decode::DecodeCancellationKind;
+    struct Control { stop_on_member: bool, saw_member: bool }
+    impl DecodeStepControl for Control {
+        fn checkpoint(&mut self, next: usize) -> Option<DecodeCancellationKind> {
+            if next > 0 {
+                self.saw_member = true;
+                return self.stop_on_member.then_some(DecodeCancellationKind::ParentCancelled);
+            }
+            self.saw_member.then_some(DecodeCancellationKind::ParentCancelled)
+        }
+    }
+    let (planner, eos) = fixture(); let plans = plans(&planner, eos); let reqs = requests(&plans);
+    for stop_on_member in [true, false] {
+        let (raw, required) = outputs(&reqs, [b'A', b'B'], eos);
+        let mut control = Control { stop_on_member, saw_member: false };
+        assert!(matches!(finalize(&reqs, raw, required, 100000, &mut control),
+            Err(ChatError::Native(GenerationError::Cancelled(DecodeCancellationKind::ParentCancelled)))));
+    }
 }

@@ -310,18 +310,18 @@ impl PreparedChat {
         engine: &mut HfBf16EagerEngine, request_seq: u64, mut budget: GenerationBudget, control: &mut C) -> Result<ChatResult, ChatError> {
         budget.max_kv_bytes = budget.max_kv_bytes.min(self.task.ir().budget().max_kv_bytes);
         let raw = self.native.execute_eager(admitted, engine, self.tokenizer.tokenizer(), request_seq, budget, control)?;
-        self.finish(raw)
+        self.finish(raw, control)
     }
     pub fn execute_eager_with_sink<S: DecodeEventSink, C: DecodeStepControl>(&self, admitted: &ExecutionIdentity,
         engine: &mut HfBf16EagerEngine, request_seq: u64, mut budget: GenerationBudget, sink: &mut S, control: &mut C) -> Result<ChatResult, ChatError> {
         budget.max_kv_bytes = budget.max_kv_bytes.min(self.task.ir().budget().max_kv_bytes);
         let raw = self.native.execute_eager_with_sink(admitted, engine, self.tokenizer.tokenizer(), request_seq, budget, sink, control)?;
-        self.finish(raw)
+        self.finish(raw, control)
     }
-    fn finish(&self, raw: GeneratedSequence) -> Result<ChatResult, ChatError> {
+    fn finish(&self, raw: GeneratedSequence, control: &mut impl DecodeStepControl) -> Result<ChatResult, ChatError> {
         ChatCompletion { task: &self.task, tokenizer: &self.tokenizer, options: self.native.options(),
             sample_index: self.sample_index, prompt_tokens: self.native.prompt_tokens(),
-            max_forward_positions: self.native.planned_work().forward_positions, backend: ChatBackend::Eager }.finish(raw)
+            max_forward_positions: self.native.planned_work().forward_positions, backend: ChatBackend::Eager }.finish(raw, control)
     }
 }
 
@@ -333,7 +333,10 @@ impl DecodeStepControl for PlanningContinue {
     fn checkpoint(&mut self, _: usize) -> Option<crate::native_engine::decode::DecodeCancellationKind> { None }
 }
 fn planning_checkpoint<C: DecodeStepControl>(control: &mut C) -> Result<(), ChatError> {
-    match control.checkpoint(0) {
+    completion_checkpoint(control, 0)
+}
+fn completion_checkpoint(control: &mut impl DecodeStepControl, token_index: usize) -> Result<(), ChatError> {
+    match control.checkpoint(token_index) {
         Some(cause) => Err(GenerationError::Cancelled(cause).into()),
         None => Ok(()),
     }
@@ -367,8 +370,10 @@ struct ChatCompletion<'a> {
     sample_index: u64, prompt_tokens: usize, max_forward_positions: u64, backend: ChatBackend,
 }
 impl ChatCompletion<'_> {
-    fn finish(self, raw: GeneratedSequence) -> Result<ChatResult, ChatError> {
+    fn finish(self, raw: GeneratedSequence, control: &mut impl DecodeStepControl) -> Result<ChatResult, ChatError> {
         let p = self.options;
+        let next = raw.token_ids.len();
+        completion_checkpoint(control, next)?;
         let expected_seed = match &p.sampling { GenerationSampling::Greedy => None,
             GenerationSampling::Seeded { effective_seed, .. } => Some(Seed256::from(*effective_seed).to_lower_hex()) };
         let selective_projection = matches!(self.backend, ChatBackend::Int8 | ChatBackend::GroupedInt4)
@@ -377,20 +382,34 @@ impl ChatCompletion<'_> {
             || raw.numerics_profile != self.backend.label()
             || raw.sample_index != self.sample_index || raw.effective_seed != expected_seed
             || raw.token_ids.len() > p.max_new_tokens || raw.content_bytes.len() > p.max_output_bytes
-            || raw.token_ids.iter().any(|&id| id as usize >= NANBEIGE_VOCAB_SIZE || p.banned_token_ids.binary_search(&id).is_ok()) {
+        {
             return Err(ChatError::NoResult("generation envelope"));
         }
         let eos = raw.finish_reason == GenerationFinish::Eos;
         let body_len = raw.token_ids.len().checked_sub(usize::from(eos)).ok_or(ChatError::NoResult("missing EOS"))?;
-        if raw.token_ids[..body_len].iter().any(|id| p.eos_token_ids.contains(id))
-            || (eos && (!raw.token_ids.last().is_some_and(|id| p.eos_token_ids.contains(id)) || body_len < p.min_new_tokens))
+        if (eos && (!raw.token_ids.last().is_some_and(|id| p.eos_token_ids.contains(id)) || body_len < p.min_new_tokens))
             || (raw.finish_reason == GenerationFinish::TokenLimit && raw.token_ids.len() != p.max_new_tokens)
             || (raw.finish_reason == GenerationFinish::StopSuffix && (body_len < p.min_new_tokens
                 || !p.stop_suffixes.iter().any(|s| raw.content_bytes.ends_with(s)))) {
             return Err(ChatError::NoResult("termination"));
         }
-        let decoded = self.tokenizer.tokenizer().decode_bytes(&raw.token_ids[..body_len]).map_err(|_| ChatError::NoResult("decoding"))?;
-        if decoded != raw.content_bytes { return Err(ChatError::NoResult("exact content bytes")); }
+        // Recheck exact bytes without rebuilding a second response-sized buffer.
+        let mut remaining = raw.content_bytes.as_slice();
+        let mut marker_consumed = false;
+        let mut piece = Vec::new();
+        for (index, &id) in raw.token_ids.iter().enumerate() {
+            if index % 256 == 0 { completion_checkpoint(control, next)?; }
+            if id as usize >= NANBEIGE_VOCAB_SIZE || p.banned_token_ids.binary_search(&id).is_ok() {
+                return Err(ChatError::NoResult("generation envelope"));
+            }
+            if index == body_len { break; }
+            if p.eos_token_ids.binary_search(&id).is_ok() { return Err(ChatError::NoResult("termination")); }
+            piece.clear();
+            self.tokenizer.tokenizer().decode_piece_into(id, &mut marker_consumed, &mut piece)
+                .map_err(|_| ChatError::NoResult("decoding"))?;
+            remaining = remaining.strip_prefix(piece.as_slice()).ok_or(ChatError::NoResult("exact content bytes"))?;
+        }
+        if !remaining.is_empty() { return Err(ChatError::NoResult("exact content bytes")); }
         let proposals = raw.token_ids.len().checked_add(usize::from(raw.finish_reason == GenerationFinish::ByteLimit))
             .ok_or(ChatError::NoResult("work arithmetic"))?;
         let positions = self.prompt_tokens.checked_add(proposals).and_then(|n| n.checked_sub(1)).ok_or(ChatError::NoResult("work arithmetic"))? as u64;
@@ -403,15 +422,24 @@ impl ChatCompletion<'_> {
             || raw.native_work.sampled_steps != sampled { return Err(ChatError::NoResult("native work")); }
         match (&raw.token_logprobs, raw.logprob_score_space, p.capture_logprobs) {
             (Some(scores), Some(DecodeScoreSpace::FullVocabularyLogSoftmax), true)
-                if scores.len() == raw.token_ids.len() && scores.iter().all(|s| s.is_finite() && *s <= 0.0) => {},
+                if scores.len() == next => {
+                    for block in scores.chunks(256) {
+                        completion_checkpoint(control, next)?;
+                        if block.iter().any(|s| !s.is_finite() || *s > 0.0) {
+                            return Err(ChatError::NoResult("raw score space"));
+                        }
+                    }
+                },
             (None, None, false) => {}, _ => return Err(ChatError::NoResult("raw score space")),
         }
-        let content = String::from_utf8(raw.content_bytes).map_err(|_| ChatError::NoResult("incomplete UTF-8"))?;
+        let content = String::from_utf8(raw.content_bytes);
+        completion_checkpoint(control, next)?;
+        let content = content.map_err(|_| ChatError::NoResult("incomplete UTF-8"))?;
         let result = ChatResult { schema_version: 1, task: self.task.task_spec_identity().to_owned(), execution: raw.execution,
             numerics_profile: raw.numerics_profile, request_seq: raw.request_seq, sample_index: raw.sample_index, content,
             token_ids: raw.token_ids, finish_reason: raw.finish_reason, effective_seed: raw.effective_seed,
             token_logprobs: raw.token_logprobs, logprob_score_space: raw.logprob_score_space, native_work: raw.native_work };
-        bounds::result(&result, self.task.ir().budget().max_output_bytes)?;
+        bounds::result(&result, self.task.ir().budget().max_output_bytes, control, next)?;
         Ok(result)
     }
 }

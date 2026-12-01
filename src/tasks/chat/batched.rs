@@ -74,7 +74,7 @@ pub fn execute_with_sink<S: DecodeEventSink, C: DecodeStepControl>(engine: &mut 
     // byte decoder can be swapped in at this task execution boundary.
     let raw = native::execute_with_sink(engine, loaded_model, &native_requests, budget.generation,
         first.prepared.tokenizer.tokenizer(), sink, control)?;
-    finalize(requests, raw, required, budget.max_result_bytes)
+    finalize(requests, raw, required, budget.max_result_bytes, control)
 }
 fn native_requests<'a>(requests: &[BatchChatRequest<'a>]) -> Result<Vec<BatchGenerationRequest<'a>>, ChatError> {
     if requests.is_empty() || requests.len() > MAX_BATCH_ROWS { return Err(ChatError::Contract("chat cohort width")); }
@@ -95,7 +95,8 @@ fn check_task_kv_limits(capacities: &[usize], requests: &[BatchChatRequest<'_>])
     Ok(())
 }
 fn finalize(requests: &[BatchChatRequest<'_>], raw: BatchGenerationOutput,
-    required: BatchGenerationRequirements, max_result_bytes: u64) -> Result<BatchChatResult, ChatError> {
+    required: BatchGenerationRequirements, max_result_bytes: u64, control: &mut impl DecodeStepControl) -> Result<BatchChatResult, ChatError> {
+    completion_checkpoint(control, 0)?;
     if raw.sequences.len() != requests.len() || raw.planned_work != required.planned_work {
         return Err(ChatError::NoResult("cohort envelope or planned work"));
     }
@@ -111,7 +112,7 @@ fn finalize(requests: &[BatchChatRequest<'_>], raw: BatchGenerationOutput,
         if row.request_seq != request.request_seq || row.execution != BATCH_GENERATION_VERSION {
             return Err(ChatError::NoResult("cohort row routing"));
         }
-        let item = match request.prepared.finish(row) {
+        let item = match request.prepared.finish(row, control) {
             Ok(result) => BatchChatItem::Completed { result },
             Err(ChatError::NoResult("incomplete UTF-8")) => BatchChatItem::NoResult {
                 request_seq: request.request_seq, sample_index: request.prepared.sample_index, reason: BatchChatNoResult::IncompleteUtf8,
@@ -125,7 +126,7 @@ fn finalize(requests: &[BatchChatRequest<'_>], raw: BatchGenerationOutput,
     }
     let result = BatchChatResult { schema_version: 1, execution: CHAT_BATCH_VERSION.to_owned(), results,
         group_steps: raw.group_steps, planned_work: raw.planned_work, actual_work: actual };
-    bounds::result(&result, max_result_bytes)?;
+    bounds::result(&result, max_result_bytes, control, 0)?;
     Ok(result)
 }
 fn sum(a: GenerationWork, b: GenerationWork) -> Result<GenerationWork, ChatError> {

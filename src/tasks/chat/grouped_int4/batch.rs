@@ -55,7 +55,7 @@ pub fn execute<C: DecodeStepControl>(engine: &mut Int4CohortEngine<'_>,
     // row. There is no caller-provided replacement decoder on this task API.
     let raw = native::execute(engine, &native_requests, limits.generation,
         requests[0].prepared.tokenizer.tokenizer(), control)?;
-    finish(requests, raw, limits.max_result_bytes)
+    finish(requests, raw, limits.max_result_bytes, control)
 }
 
 /// Events retain row-local request_seq and token_index. They are provisional
@@ -67,7 +67,7 @@ pub fn execute_with_sink<S: DecodeEventSink, C: DecodeStepControl>(engine: &mut 
     let native_requests = bindings(requests)?;
     let raw = native::execute_with_sink(engine, &native_requests, limits.generation,
         requests[0].prepared.tokenizer.tokenizer(), sink, control)?;
-    finish(requests, raw, limits.max_result_bytes)
+    finish(requests, raw, limits.max_result_bytes, control)
 }
 
 /// Explicit token packing changes only physical scheduling. Per-task identity,
@@ -79,7 +79,7 @@ pub fn execute_packed<C: DecodeStepControl>(engine: &mut Int4CohortEngine<'_>,
     let native_requests = bindings(requests)?;
     let raw = native::packed::execute(engine, &native_requests, limits.generation, prefill,
         requests[0].prepared.tokenizer.tokenizer(), control)?;
-    finish_with_schedule(requests, raw, limits.max_result_bytes, Some(prefill))
+    finish_with_schedule(requests, raw, limits.max_result_bytes, Some(prefill), control)
 }
 pub fn execute_packed_with_sink<S: DecodeEventSink, C: DecodeStepControl>(engine: &mut Int4CohortEngine<'_>,
     requests: &[Int4ChatBatchRequest<'_>], limits: Int4ChatBatchLimits,
@@ -88,7 +88,7 @@ pub fn execute_packed_with_sink<S: DecodeEventSink, C: DecodeStepControl>(engine
     let native_requests = bindings(requests)?;
     let raw = native::packed::execute_with_sink(engine, &native_requests, limits.generation, prefill,
         requests[0].prepared.tokenizer.tokenizer(), sink, control)?;
-    finish_with_schedule(requests, raw, limits.max_result_bytes, Some(prefill))
+    finish_with_schedule(requests, raw, limits.max_result_bytes, Some(prefill), control)
 }
 
 fn bindings<'a>(requests: &'a [Int4ChatBatchRequest<'_>]) -> Result<Vec<Int4BatchGenerationRequest<'a>>, Int4ChatError> {
@@ -118,12 +118,13 @@ fn wrapper_bound(mut bytes: impl Iterator<Item = u64>) -> Result<u64, Int4ChatEr
         .ok_or(ChatError::Limit("INT4 batch result arithmetic").into()))
 }
 
-fn finish(requests: &[Int4ChatBatchRequest<'_>], raw: Int4BatchGenerationOutput, max_bytes: u64)
+fn finish(requests: &[Int4ChatBatchRequest<'_>], raw: Int4BatchGenerationOutput, max_bytes: u64, control: &mut impl DecodeStepControl)
     -> Result<Int4ChatBatchResult, Int4ChatError> {
-    finish_with_schedule(requests, raw, max_bytes, None)
+    finish_with_schedule(requests, raw, max_bytes, None, control)
 }
 fn finish_with_schedule(requests: &[Int4ChatBatchRequest<'_>], raw: Int4BatchGenerationOutput, max_bytes: u64,
-    prefill: Option<Int4PrefillLimits>) -> Result<Int4ChatBatchResult, Int4ChatError> {
+    prefill: Option<Int4PrefillLimits>, control: &mut impl DecodeStepControl) -> Result<Int4ChatBatchResult, Int4ChatError> {
+    completion_checkpoint(control, 0)?;
     let execution = if prefill.is_some() { INT4_PACKED_COHORT_EXECUTION } else { INT4_BATCH_GENERATION_VERSION };
     if requests.is_empty() || requests.len() > MAX_INT4_SEQUENCES || raw.schema_version != 1
         || raw.execution != execution || raw.runs.len() != requests.len() {
@@ -151,11 +152,11 @@ fn finish_with_schedule(requests: &[Int4ChatBatchRequest<'_>], raw: Int4BatchGen
     for (request, run) in requests.iter().zip(raw.runs) {
         // Existing finalizer re-decodes tokens and checks UTF-8, stops, controls,
         // sample identity, complete work, task validity and each wrapper's size.
-        results.push(request.prepared.finish(run)?);
+        results.push(request.prepared.finish(run, control)?);
     }
     let output = Int4ChatBatchResult { schema_version: 1, execution,
         results, group_steps: raw.group_steps, planned_work: planned, model_work: actual };
-    bounds::result(&output, max_bytes)?;
+    bounds::result(&output, max_bytes, control, 0)?;
     Ok(output)
 }
 

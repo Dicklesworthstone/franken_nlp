@@ -172,12 +172,12 @@ fn identity_and_seeded_request_fields_remain_bound_after_prompt_compilation() {
 fn finalizer_keeps_full_model_work_and_never_returns_private_prompt_metadata() {
     let (planner, eos) = fixture(128); let plan = planner.plan_generate(&request(eos)).unwrap();
     let raw = completed(&plan, eos); let expected = raw.model_work;
-    let output = plan.finish(raw).unwrap();
+    let output = plan.finish(raw, &mut PlanningContinue).unwrap();
     assert_eq!(output.result.content, "A"); assert_eq!(output.result.numerics_profile, STRICT_INT4_PROFILE);
     assert_eq!(output.model_work, expected);
     let json = canonjson::canonical_string(&output).unwrap();
     for private in ["PRIVATE_INPUT", "prompt_digest", "decision_policy_digest", "stable_request_key"] { assert!(!json.contains(private)); }
-    let empty = plan.finish(completion(&plan, vec![], vec![], GenerationFinish::ByteLimit)).unwrap();
+    let empty = plan.finish(completion(&plan, vec![], vec![], GenerationFinish::ByteLimit), &mut PlanningContinue).unwrap();
     assert!(empty.result.content.is_empty());
     assert_eq!(empty.model_work.projected_logits, NANBEIGE_VOCAB_SIZE as u64);
 }
@@ -193,10 +193,10 @@ fn every_forged_work_profile_and_content_axis_is_refused() {
             6 => raw.model_work.projections.dot_products += 1, 7 => raw.model_work.projections.multiply_accumulates += 1,
             8 => raw.sequence.native_work.forward_positions += 1, 9 => raw.sequence.content_bytes = b"B".to_vec(),
             10 => raw.sequence.sample_index += 1, _ => raw.sequence.finish_reason = GenerationFinish::TokenLimit }
-        assert!(plan.finish(raw).is_err());
+        assert!(plan.finish(raw, &mut PlanningContinue).is_err());
     }
     let invalid = plan.tokenizer.tokenizer().encode_byte_fallback_only(&[0xff]).unwrap()[0];
-    assert!(matches!(plan.finish(completion(&plan, vec![invalid, eos], vec![0xff], GenerationFinish::Eos)),
+    assert!(matches!(plan.finish(completion(&plan, vec![invalid, eos], vec![0xff], GenerationFinish::Eos), &mut PlanningContinue),
         Err(Int4ChatError::Chat(ChatError::NoResult("incomplete UTF-8")))));
 }
 
@@ -204,10 +204,10 @@ fn every_forged_work_profile_and_content_axis_is_refused() {
 fn serialized_whole_wrapper_not_only_assistant_text_is_bounded() {
     let (planner, eos) = fixture(128); let mut req = request(eos);
     let plan = planner.plan_generate(&req).unwrap();
-    let output = plan.finish(completed(&plan, eos)).unwrap();
+    let output = plan.finish(completed(&plan, eos), &mut PlanningContinue).unwrap();
     let length = canonjson::canonical_bytes(&output).unwrap().len();
     assert!(length > req.generation.max_output_bytes);
     req.budget.max_output_bytes = (length - 1) as u64;
     let limited = planner.plan_generate(&req).unwrap();
-    assert!(limited.finish(completed(&limited, eos)).is_err());
+    assert!(limited.finish(completed(&limited, eos), &mut PlanningContinue).is_err());
 }

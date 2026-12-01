@@ -49,7 +49,7 @@ pub fn execute_with_sink<S: DecodeEventSink, C: DecodeStepControl>(engine: &mut 
     let required = preflight(engine, requests, budget)?;
     let rows = native_requests(requests)?;
     let raw = native::execute_with_sink(engine, &rows, budget.generation, sink, control)?;
-    finalize(requests, raw, required, budget.max_result_bytes)
+    finalize(requests, raw, required, budget.max_result_bytes, control)
 }
 fn native_requests<'a>(requests: &[Int8ChatCohortRequest<'a>])
     -> Result<Vec<Int8CohortRequest<'a, SpBpeTokenizer>>, Int8ChatError> {
@@ -63,7 +63,8 @@ fn native_requests<'a>(requests: &[Int8ChatCohortRequest<'a>])
     Ok(rows)
 }
 fn finalize(requests: &[Int8ChatCohortRequest<'_>], raw: Int8GenerationCohortRun,
-    required: Int8CohortRequirements, max_result_bytes: u64) -> Result<Int8ChatCohortResult, Int8ChatError> {
+    required: Int8CohortRequirements, max_result_bytes: u64, control: &mut impl DecodeStepControl) -> Result<Int8ChatCohortResult, Int8ChatError> {
+    completion_checkpoint(control, 0)?;
     if raw.schema_version != 1 || raw.execution != INT8_COHORT_EXECUTION
         || raw.sequences.len() != requests.len() || raw.planned_work != required.planned_work {
         return Err(Int8ChatError::WorkMismatch);
@@ -74,12 +75,12 @@ fn finalize(requests: &[Int8ChatCohortRequest<'_>], raw: Int8GenerationCohortRun
             || row.sequence.execution != INT8_GENERATION_VERSION { return Err(Int8ChatError::WorkMismatch); }
         actual = actual.checked_add(row.model_work).map_err(|_| Int8ChatError::WorkMismatch)?;
         longest = longest.max(row.model_work.forward_positions);
-        results.push(request.prepared.finish(row)?);
+        results.push(request.prepared.finish(row, control)?);
     }
     if actual != raw.model_work || longest != raw.group_steps { return Err(Int8ChatError::WorkMismatch); }
     let result = Int8ChatCohortResult { schema_version: 1, execution: INT8_COHORT_EXECUTION.to_owned(), results,
         group_steps: raw.group_steps, planned_work: raw.planned_work, model_work: actual };
-    bounds::result(&result, max_result_bytes)?; Ok(result)
+    bounds::result(&result, max_result_bytes, control, 0)?; Ok(result)
 }
 fn reserve<T>(count: usize) -> Result<Vec<T>, Int8ChatError> {
     let mut rows = Vec::new(); rows.try_reserve_exact(count).map_err(|_| ChatError::Allocation)?; Ok(rows)

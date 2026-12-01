@@ -180,12 +180,12 @@ fn planned_model_work_includes_all_layers_attention_and_final_prefill_head_only(
 fn complete_result_retains_integer_and_attention_work_without_prompt_metadata() {
     let (planner, eos) = fixture(); let plan = planner.plan_generate(&request(eos)).unwrap();
     let raw = completed(&plan, eos); let work = raw.model_work;
-    let result = plan.finish(raw).unwrap();
+    let result = plan.finish(raw, &mut PlanningContinue).unwrap();
     assert_eq!(result.result.content, "A"); assert_eq!(result.result.request_seq, 9);
     assert_eq!(result.model_work, work); assert_eq!(result.result.numerics_profile, STRICT_INT8_PROFILE);
     let json = canonjson::canonical_string(&result).unwrap();
     for private in ["REQUEST_SECRET", "prompt_digest", "decision_policy_digest", "stable_request_key"] { assert!(!json.contains(private)); }
-    assert_eq!(canonjson::canonical_string(&plan.finish(completed(&plan, eos)).unwrap()).unwrap(), json);
+    assert_eq!(canonjson::canonical_string(&plan.finish(completed(&plan, eos), &mut PlanningContinue).unwrap()).unwrap(), json);
 }
 
 #[test]
@@ -198,7 +198,7 @@ fn finalizer_rejects_forged_profile_execution_and_every_model_work_axis() {
             4 => raw.model_work.forward_positions += 1, 5 => raw.model_work.projected_logits += 1,
             6 => raw.model_work.attention_pairs += 1, 7 => raw.model_work.projections.dot_products += 1,
             8 => raw.model_work.projections.multiply_accumulates += 1, _ => raw.sequence.native_work.forward_positions += 1 }
-        assert!(plan.finish(raw).is_err());
+        assert!(plan.finish(raw, &mut PlanningContinue).is_err());
     }
 }
 
@@ -206,12 +206,12 @@ fn finalizer_rejects_forged_profile_execution_and_every_model_work_axis() {
 fn task_finalizer_rechecks_exact_bytes_terminal_policy_and_valid_utf8() {
     let (planner, eos) = fixture(); let plan = planner.plan_generate(&request(eos)).unwrap();
     let raw = completed(&plan, eos);
-    let mut bad = raw.clone(); bad.sequence.content_bytes = b"B".to_vec(); assert!(plan.finish(bad).is_err());
-    let mut bad = raw.clone(); bad.sequence.token_ids[0] = eos; assert!(plan.finish(bad).is_err());
-    let mut bad = raw.clone(); bad.sequence.finish_reason = GenerationFinish::TokenLimit; assert!(plan.finish(bad).is_err());
-    let mut bad = raw; bad.sequence.sample_index += 1; assert!(plan.finish(bad).is_err());
+    let mut bad = raw.clone(); bad.sequence.content_bytes = b"B".to_vec(); assert!(plan.finish(bad, &mut PlanningContinue).is_err());
+    let mut bad = raw.clone(); bad.sequence.token_ids[0] = eos; assert!(plan.finish(bad, &mut PlanningContinue).is_err());
+    let mut bad = raw.clone(); bad.sequence.finish_reason = GenerationFinish::TokenLimit; assert!(plan.finish(bad, &mut PlanningContinue).is_err());
+    let mut bad = raw; bad.sequence.sample_index += 1; assert!(plan.finish(bad, &mut PlanningContinue).is_err());
     let invalid = plan.tokenizer.tokenizer().encode_byte_fallback_only(&[0xff]).unwrap()[0];
-    assert!(matches!(plan.finish(completion(&plan, vec![invalid, eos], vec![0xff], GenerationFinish::Eos)),
+    assert!(matches!(plan.finish(completion(&plan, vec![invalid, eos], vec![0xff], GenerationFinish::Eos), &mut PlanningContinue),
         Err(Int8ChatError::Chat(ChatError::NoResult("incomplete UTF-8")))));
 }
 
@@ -223,32 +223,32 @@ fn sampled_completion_counts_refused_byte_proposal_and_raw_full_vocab_scores() {
     req.generation.capture_logprobs = true;
     let plan = planner.plan_generate(&req).unwrap();
     let raw = completion(&plan, Vec::new(), Vec::new(), GenerationFinish::ByteLimit);
-    let result = plan.finish(raw.clone()).unwrap();
+    let result = plan.finish(raw.clone(), &mut PlanningContinue).unwrap();
     assert_eq!(result.result.native_work.sampled_steps, 1);
     assert_eq!(result.model_work.projected_logits, NANBEIGE_VOCAB_SIZE as u64);
-    let mut bad = raw; bad.sequence.native_work.sampled_steps = 0; assert!(plan.finish(bad).is_err());
+    let mut bad = raw; bad.sequence.native_work.sampled_steps = 0; assert!(plan.finish(bad, &mut PlanningContinue).is_err());
     let raw = completed(&plan, eos);
-    assert!(plan.finish(raw.clone()).is_ok());
+    assert!(plan.finish(raw.clone(), &mut PlanningContinue).is_ok());
     for axis in 0..4 {
         let mut bad = raw.clone();
         match axis { 0 => bad.sequence.effective_seed = None, 1 => bad.sequence.logprob_score_space = None,
             2 => bad.sequence.token_logprobs.as_mut().unwrap()[0] = f32::NAN,
             _ => bad.sequence.token_logprobs.as_mut().unwrap()[0] = 0.1 }
-        assert!(plan.finish(bad).is_err());
+        assert!(plan.finish(bad, &mut PlanningContinue).is_err());
     }
 }
 
 #[test]
 fn complete_outer_envelope_obeys_exact_output_byte_ceiling() {
     let (planner, eos) = fixture(); let req = request(eos); let plan = planner.plan_generate(&req).unwrap();
-    let output = plan.finish(completed(&plan, eos)).unwrap();
+    let output = plan.finish(completed(&plan, eos), &mut PlanningContinue).unwrap();
     let size = canonjson::canonical_bytes(&output).unwrap().len() as u64;
     assert!(size > canonjson::canonical_bytes(&output.result).unwrap().len() as u64);
     let mut exact = req.clone(); exact.budget.max_output_bytes = size;
-    let plan = planner.plan_generate(&exact).unwrap(); assert!(plan.finish(completed(&plan, eos)).is_ok());
+    let plan = planner.plan_generate(&exact).unwrap(); assert!(plan.finish(completed(&plan, eos), &mut PlanningContinue).is_ok());
     exact.budget.max_output_bytes -= 1;
     let plan = planner.plan_generate(&exact).unwrap();
-    assert!(matches!(plan.finish(completed(&plan, eos)), Err(Int8ChatError::Chat(ChatError::Limit("complete result bytes")))));
+    assert!(matches!(plan.finish(completed(&plan, eos), &mut PlanningContinue), Err(Int8ChatError::Chat(ChatError::Limit("complete result bytes")))));
 }
 
 #[test]
@@ -265,5 +265,5 @@ fn typed_cancellation_is_not_converted_to_task_success_or_a_generic_error() {
 pub(crate) fn completed_result(plan: &PreparedInt8Chat, request_seq: u64) -> Int8ChatResult {
     let eos = plan.native.options().eos_token_ids[0];
     let mut raw = completed(plan, eos); raw.sequence.request_seq = request_seq;
-    plan.finish(raw).unwrap()
+    plan.finish(raw, &mut PlanningContinue).unwrap()
 }

@@ -34,14 +34,14 @@ fn envelope(plan: &PreparedInt8Chat, eos: u32, width: usize) -> (Int8GenerationC
 fn physical_pack_count_does_not_replace_semantic_forward_count() {
     let (planner, eos) = fixture(); let plan = planner.plan_generate(&request(eos)).unwrap();
     let (raw, required) = envelope(&plan, eos, 8);
-    let result = finalize(&[row(&plan, 9)], raw, required, 1_000_000, limits(8)).unwrap();
+    let result = finalize(&[row(&plan, 9)], raw, required, 1_000_000, limits(8), &mut PlanningContinue).unwrap();
     assert_eq!(result.group_steps, plan.native.prompt_tokens().div_ceil(8) as u64);
     assert_eq!(result.model_work.forward_positions, plan.native.prompt_tokens() as u64);
     assert_eq!(result.results[0].result.execution, INT8_GENERATION_VERSION);
     assert_eq!(result.execution, INT8_PACKED_COHORT_EXECUTION);
     let bytes = canonjson::canonical_bytes(&result).unwrap().len() as u64;
     let (raw, required) = envelope(&plan, eos, 8);
-    assert!(finalize(&[row(&plan, 9)], raw, required, bytes - 1, limits(8)).is_err());
+    assert!(finalize(&[row(&plan, 9)], raw, required, bytes - 1, limits(8), &mut PlanningContinue).is_err());
 }
 #[test]
 fn strategy_width_routing_and_work_are_all_checked_before_publication() {
@@ -52,16 +52,16 @@ fn strategy_width_routing_and_work_are_all_checked_before_publication() {
             2 => raw.sequences[0].sequence.request_seq = 8, 3 => raw.sequences[0].sequence.sample_index += 1,
             4 => raw.model_work.attention_pairs += 1, 5 => raw.group_steps += 1,
             6 => raw.planned_work.forward_positions += 1, _ => raw.sequences[0].sequence.content_bytes.push(b'x') }
-        assert!(finalize(&[row(&plan, 9)], raw, required, 1_000_000, limits(8)).is_err());
+        assert!(finalize(&[row(&plan, 9)], raw, required, 1_000_000, limits(8), &mut PlanningContinue).is_err());
     }
     let (raw, required) = envelope(&plan, eos, 8);
-    assert!(finalize(&[row(&plan, 9)], raw, required, 1_000_000, limits(1)).is_err());
+    assert!(finalize(&[row(&plan, 9)], raw, required, 1_000_000, limits(1), &mut PlanningContinue).is_err());
 }
 #[test]
 fn ordinary_cohort_finalizer_does_not_silently_accept_packed_execution() {
     let (planner, eos) = fixture(); let plan = planner.plan_generate(&request(eos)).unwrap();
     let (raw, required) = envelope(&plan, eos, 8);
-    assert!(super::super::finalize(&[row(&plan, 9)], raw, required, 1_000_000).is_err());
+    assert!(super::super::finalize(&[row(&plan, 9)], raw, required, 1_000_000, &mut PlanningContinue).is_err());
 }
 #[test]
 fn independently_finalized_documents_preserve_input_order_and_full_work() {
@@ -76,7 +76,7 @@ fn independently_finalized_documents_preserve_input_order_and_full_work() {
     let raw = Int8GenerationCohortRun { schema_version: 1, execution: INT8_PACKED_COHORT_EXECUTION.into(),
         sequences: vec![a, b], group_steps: steps, planned_work: planned, model_work: actual };
     let required = Int8CohortRequirements { planned_work: planned, kv_bytes: 0, sampler_bytes: 0 };
-    let result = finalize(&[row(&first, 9), row(&second, 2)], raw, required, 1_000_000, limits(3)).unwrap();
+    let result = finalize(&[row(&first, 9), row(&second, 2)], raw, required, 1_000_000, limits(3), &mut PlanningContinue).unwrap();
     assert_eq!(result.results.iter().map(|row| row.result.request_seq).collect::<Vec<_>>(), [9, 2]);
     assert_eq!(result.model_work, actual); assert_eq!(result.group_steps, steps);
 }

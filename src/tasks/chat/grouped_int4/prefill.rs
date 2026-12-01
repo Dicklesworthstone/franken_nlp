@@ -9,7 +9,7 @@ impl PreparedInt4Chat {
         prefill: Int4PrefillLimits, control: &mut C) -> Result<Int4ChatResult, Int4ChatError> {
         let raw = self.native.execute_layer_major(admitted, engine, self.tokenizer.tokenizer(),
             request_seq, self.task_budget(budget), prefill, control)?;
-        self.finish(raw)
+        self.finish(raw, control)
     }
     /// Events are provisional until independent decoding, UTF-8, termination,
     /// exact native work and complete task-size checks all pass in finish.
@@ -20,6 +20,6 @@ impl PreparedInt4Chat {
         -> Result<Int4ChatResult, Int4ChatError> {
         let raw = self.native.execute_layer_major_with_sink(admitted, engine, self.tokenizer.tokenizer(),
             request_seq, self.task_budget(budget), prefill, sink, control)?;
-        self.finish(raw)
+        self.finish(raw, control)
     }
 }

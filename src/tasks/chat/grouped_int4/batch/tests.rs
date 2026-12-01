@@ -66,8 +66,8 @@ fn raw(plans: &[PreparedInt4Chat], eos: u32) -> Int4BatchGenerationOutput {
 fn mixed_generate_and_chat_results_reuse_the_independent_single_row_finalizer() {
     let (plans, eos) = fixture(); let requests = requests(&plans);
     let expected: Vec<_> = plans.iter().zip(raw(&plans, eos).runs)
-        .map(|(plan, run)| plan.finish(run).unwrap()).collect();
-    let output = finish(&requests, raw(&plans, eos), limits().max_result_bytes).unwrap();
+        .map(|(plan, run)| plan.finish(run, &mut PlanningContinue).unwrap()).collect();
+    let output = finish(&requests, raw(&plans, eos), limits().max_result_bytes, &mut PlanningContinue).unwrap();
     assert!(output.results == expected);
     assert_eq!(output.execution, INT4_BATCH_GENERATION_VERSION);
     assert!(serde_json::to_vec(&output).unwrap().len() < limits().max_result_bytes as usize);
@@ -83,7 +83,7 @@ fn incomplete_misrouted_or_forged_batch_work_never_yields_a_successful_prefix() 
             3 => output.planned_work.forward_positions += 1, 4 => output.group_steps += 1,
             5 => output.runs[1].sequence.content_bytes = b"not decoded A".to_vec(),
             _ => output.runs[1].model_work.projections.multiply_accumulates += 1 }
-        assert!(finish(&requests, output, limits().max_result_bytes).is_err());
+        assert!(finish(&requests, output, limits().max_result_bytes, &mut PlanningContinue).is_err());
     }
 }
 
@@ -128,19 +128,19 @@ fn packed_raw(plans: &[PreparedInt4Chat], eos: u32, width: usize) -> Int4BatchGe
 #[test]
 fn packed_finalization_preserves_results_but_independently_replays_the_new_schedule() {
     let (plans, eos) = fixture(); let requests = requests(&plans);
-    let expected = finish(&requests, raw(&plans, eos), limits().max_result_bytes).unwrap();
+    let expected = finish(&requests, raw(&plans, eos), limits().max_result_bytes, &mut PlanningContinue).unwrap();
     for width in [1, 4, 16, 64] {
         let output = finish_with_schedule(&requests, packed_raw(&plans, eos, width), limits().max_result_bytes,
-            Some(packed_limits(width))).unwrap();
+            Some(packed_limits(width)), &mut PlanningContinue).unwrap();
         assert!(output.results == expected.results); assert_eq!(output.model_work, expected.model_work);
         assert_eq!(output.execution, INT4_PACKED_COHORT_EXECUTION);
         for axis in 0..3 {
             let mut altered = packed_raw(&plans, eos, width);
             match axis { 0 => altered.group_steps += 1, 1 => altered.execution = INT4_BATCH_GENERATION_VERSION,
                 _ => altered.runs[1].sequence.content_bytes = b"wrong content".to_vec() }
-            assert!(finish_with_schedule(&requests, altered, limits().max_result_bytes, Some(packed_limits(width))).is_err());
+            assert!(finish_with_schedule(&requests, altered, limits().max_result_bytes, Some(packed_limits(width)), &mut PlanningContinue).is_err());
         }
-        assert!(finish(&requests, packed_raw(&plans, eos, width), limits().max_result_bytes).is_err());
+        assert!(finish(&requests, packed_raw(&plans, eos, width), limits().max_result_bytes, &mut PlanningContinue).is_err());
     }
 }
 #[test]

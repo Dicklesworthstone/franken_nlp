@@ -37,12 +37,12 @@ fn finalization_preserves_input_order_not_delivery_number_or_slot_order() {
     let plans = [planner.plan_generate(&request(eos)).unwrap(), planner.plan_generate(&request(eos)).unwrap()];
     let rows = [row(&plans[0], 90), row(&plans[1], 89)];
     let (raw, required) = envelope(&plans, eos);
-    let result = finalize(&rows, raw, required, 1_000_000, 1, limits()).unwrap();
+    let result = finalize(&rows, raw, required, 1_000_000, 1, limits(), &mut PlanningContinue).unwrap();
     assert_eq!(result.execution, INT8_REFILL_EXECUTION);
     assert_eq!(result.results.iter().map(|row| row.result.request_seq).collect::<Vec<_>>(), [90, 89]);
     let bytes = canonjson::canonical_bytes(&result).unwrap().len() as u64;
     let (raw, required) = envelope(&plans, eos);
-    assert!(finalize(&rows, raw, required, bytes - 1, 1, limits()).is_err());
+    assert!(finalize(&rows, raw, required, bytes - 1, 1, limits(), &mut PlanningContinue).is_err());
 }
 #[test]
 fn changed_execution_routing_work_and_partial_epochs_never_finalize() {
@@ -54,10 +54,10 @@ fn changed_execution_routing_work_and_partial_epochs_never_finalize() {
             4 => raw.model_work.attention_pairs += 1, 5 => raw.group_steps += 1,
             6 => raw.planned_work.forward_positions += 1, 7 => { raw.sequences.clear(); },
             _ => raw.sequences[0].sequence.content_bytes = vec![0xff] }
-        assert!(finalize(&[row(&plans[0], 90)], raw, required, 1_000_000, 1, limits()).is_err());
+        assert!(finalize(&[row(&plans[0], 90)], raw, required, 1_000_000, 1, limits(), &mut PlanningContinue).is_err());
     }
     let (raw, required) = envelope(&plans, eos);
-    assert!(finalize(&[row(&plans[0], 90)], raw, required, 1_000_000, 0, limits()).is_err());
+    assert!(finalize(&[row(&plans[0], 90)], raw, required, 1_000_000, 0, limits(), &mut PlanningContinue).is_err());
 }
 #[test]
 fn native_request_conversion_retains_pinned_task_limits_and_decoder() {

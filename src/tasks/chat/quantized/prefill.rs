@@ -11,7 +11,7 @@ impl PreparedInt8Chat {
         prefill: Int8PrefillLimits, control: &mut C) -> Result<Int8ChatResult, Int8ChatError> {
         let raw = self.native.execute_layer_major(admitted, engine, self.tokenizer.tokenizer(),
             request_seq, self.task_budget(budget), prefill, control)?;
-        self.finish(raw)
+        self.finish(raw, control)
     }
 
     /// Provisional token events use exactly the ordinary reserve/permit seam.
@@ -23,6 +23,6 @@ impl PreparedInt8Chat {
         -> Result<Int8ChatResult, Int8ChatError> {
         let raw = self.native.execute_layer_major_with_sink(admitted, engine, self.tokenizer.tokenizer(),
             request_seq, self.task_budget(budget), prefill, sink, control)?;
-        self.finish(raw)
+        self.finish(raw, control)
     }
 }

@@ -20,11 +20,12 @@ pub fn execute_with_sink<S: DecodeEventSink, C: DecodeStepControl>(engine: &mut 
     let required = super::preflight(engine, requests, budget)?;
     let rows = native_requests(requests)?;
     let raw = native::packed::execute_with_sink(engine, &rows, budget.generation, limits, sink, control)?;
-    finalize(requests, raw, required, budget.max_result_bytes, limits)
+    finalize(requests, raw, required, budget.max_result_bytes, limits, control)
 }
 fn finalize(requests: &[Int8ChatCohortRequest<'_>], raw: Int8GenerationCohortRun,
-    required: Int8CohortRequirements, max_result_bytes: u64, limits: Int8PrefillLimits)
+    required: Int8CohortRequirements, max_result_bytes: u64, limits: Int8PrefillLimits, control: &mut impl DecodeStepControl)
     -> Result<Int8ChatCohortResult, Int8ChatError> {
+    completion_checkpoint(control, 0)?;
     limits.validate().map_err(Int8GenerationError::from)?;
     if raw.schema_version != 1 || raw.execution != INT8_PACKED_COHORT_EXECUTION
         || raw.sequences.len() != requests.len() || raw.planned_work != required.planned_work {
@@ -37,7 +38,7 @@ fn finalize(requests: &[Int8ChatCohortRequest<'_>], raw: Int8GenerationCohortRun
             || row.sequence.execution != INT8_GENERATION_VERSION { return Err(Int8ChatError::WorkMismatch); }
         actual = actual.checked_add(row.model_work).map_err(|_| Int8ChatError::WorkMismatch)?;
         prompts.push(request.prepared.native.prompt_tokens()); positions.push(row.model_work.forward_positions);
-        results.push(request.prepared.finish(row)?);
+        results.push(request.prepared.finish(row, control)?);
     }
     if actual != raw.model_work
         || native::packed::expected_group_steps(&prompts, &positions, limits.max_batch_rows)? != raw.group_steps {
@@ -45,7 +46,7 @@ fn finalize(requests: &[Int8ChatCohortRequest<'_>], raw: Int8GenerationCohortRun
     }
     let result = Int8ChatCohortResult { schema_version: 1, execution: INT8_PACKED_COHORT_EXECUTION.to_owned(), results,
         group_steps: raw.group_steps, planned_work: raw.planned_work, model_work: actual };
-    bounds::result(&result, max_result_bytes)?; Ok(result)
+    bounds::result(&result, max_result_bytes, control, 0)?; Ok(result)
 }
 #[cfg(test)] mod tests;
 pub mod refill;

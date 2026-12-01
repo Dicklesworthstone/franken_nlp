@@ -170,7 +170,7 @@ impl PreparedInt4Chat {
         control: &mut C) -> Result<Int4ChatResult, Int4ChatError> {
         let raw = self.native.execute(admitted, engine, self.tokenizer.tokenizer(),
             request_seq, self.task_budget(budget), control)?;
-        self.finish(raw)
+        self.finish(raw, control)
     }
     /// Token events remain provisional until the complete task result passes
     /// independent decoding, UTF-8, termination, work and wrapper-size checks.
@@ -180,9 +180,11 @@ impl PreparedInt4Chat {
         budget: Int4GenerationBudget, sink: &mut S, control: &mut C) -> Result<Int4ChatResult, Int4ChatError> {
         let raw = self.native.execute_with_sink(admitted, engine, self.tokenizer.tokenizer(),
             request_seq, self.task_budget(budget), sink, control)?;
-        self.finish(raw)
+        self.finish(raw, control)
     }
-    fn finish(&self, raw: Int4GenerationRun) -> Result<Int4ChatResult, Int4ChatError> {
+    fn finish(&self, raw: Int4GenerationRun, control: &mut impl DecodeStepControl) -> Result<Int4ChatResult, Int4ChatError> {
+        let next = raw.sequence.token_ids.len();
+        completion_checkpoint(control, next)?;
         if raw.schema_version != 1 { return Err(Int4ChatError::WorkMismatch); }
         let work = raw.model_work;
         let expected = Int4Work::for_sequence(self.native.group_width(), 0,
@@ -193,9 +195,9 @@ impl PreparedInt4Chat {
         let result = ChatCompletion { task: &self.task, tokenizer: &self.tokenizer, options: self.native.options(),
             sample_index: self.sample_index, prompt_tokens: self.native.prompt_tokens(),
             max_forward_positions: self.native.planned_work().forward_positions, backend: ChatBackend::GroupedInt4 }
-            .finish(raw.sequence)?;
+            .finish(raw.sequence, control)?;
         let output = Int4ChatResult { schema_version: 1, result, model_work: work };
-        bounds::result(&output, self.task.ir().budget().max_output_bytes)?;
+        bounds::result(&output, self.task.ir().budget().max_output_bytes, control, next)?;
         Ok(output)
     }
 }

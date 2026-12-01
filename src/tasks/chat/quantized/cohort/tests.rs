@@ -37,11 +37,11 @@ fn pinned_task_kv_limit_is_not_weakened_by_cohort_admission() {
 fn finalizer_keeps_ordinary_task_semantics_and_checks_whole_envelope() {
     let (planner, eos) = fixture(); let plan = planner.plan_generate(&request(eos)).unwrap();
     let (raw, required) = envelope(&plan, eos);
-    let result = finalize(&[row(&plan, 9)], raw, required, 1_000_000).unwrap();
+    let result = finalize(&[row(&plan, 9)], raw, required, 1_000_000, &mut PlanningContinue).unwrap();
     assert_eq!(result.results.len(), 1); assert_eq!(result.group_steps, plan.native.prompt_tokens() as u64);
     let bytes = canonjson::canonical_bytes(&result).unwrap().len() as u64;
     let (raw, required) = envelope(&plan, eos);
-    assert!(finalize(&[row(&plan, 9)], raw, required, bytes - 1).is_err());
+    assert!(finalize(&[row(&plan, 9)], raw, required, bytes - 1, &mut PlanningContinue).is_err());
 }
 #[test]
 fn routing_execution_and_work_tampering_cannot_publish_a_cohort() {
@@ -52,6 +52,6 @@ fn routing_execution_and_work_tampering_cannot_publish_a_cohort() {
             2 => raw.sequences[0].sequence.request_seq = 8, 3 => raw.sequences[0].sequence.sample_index += 1,
             4 => raw.model_work.attention_pairs += 1, 5 => raw.group_steps += 1,
             _ => raw.planned_work.forward_positions += 1 }
-        assert!(finalize(&[row(&plan, 9)], raw, required, 1_000_000).is_err());
+        assert!(finalize(&[row(&plan, 9)], raw, required, 1_000_000, &mut PlanningContinue).is_err());
     }
 }

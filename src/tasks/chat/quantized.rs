@@ -174,7 +174,7 @@ impl PreparedInt8Chat {
         control: &mut C) -> Result<Int8ChatResult, Int8ChatError> {
         let raw = self.native.execute(admitted, engine, self.tokenizer.tokenizer(),
             request_seq, self.task_budget(budget), control)?;
-        self.finish(raw)
+        self.finish(raw, control)
     }
     /// Stream events are provisional until the completed task result validates.
     /// Incomplete UTF-8, delivery failure or cancellation cannot mint success.
@@ -185,11 +185,13 @@ impl PreparedInt8Chat {
         budget: Int8GenerationBudget, sink: &mut S, control: &mut C) -> Result<Int8ChatResult, Int8ChatError> {
         let raw = self.native.execute_with_sink(admitted, engine, self.tokenizer.tokenizer(),
             request_seq, self.task_budget(budget), sink, control)?;
-        self.finish(raw)
+        self.finish(raw, control)
     }
     // Only a native execution (or private unit fixture) reaches this method.
     // Deserializing an Int8GenerationRun never becomes public task authority.
-    fn finish(&self, raw: Int8GenerationRun) -> Result<Int8ChatResult, Int8ChatError> {
+    fn finish(&self, raw: Int8GenerationRun, control: &mut impl DecodeStepControl) -> Result<Int8ChatResult, Int8ChatError> {
+        let next = raw.sequence.token_ids.len();
+        completion_checkpoint(control, next)?;
         if raw.schema_version != 1 { return Err(Int8ChatError::WorkMismatch); }
         let work = raw.model_work;
         let expected = Int8Work::for_sequence(0,
@@ -200,10 +202,10 @@ impl PreparedInt8Chat {
         let result = ChatCompletion { task: &self.task, tokenizer: &self.tokenizer, options: self.native.options(),
             sample_index: self.sample_index, prompt_tokens: self.native.prompt_tokens(),
             max_forward_positions: self.native.planned_work().forward_positions, backend: ChatBackend::Int8 }
-            .finish(raw.sequence)?;
+            .finish(raw.sequence, control)?;
         let output = Int8ChatResult { schema_version: 1, result, model_work: work };
         // Charge the WHOLE wrapper, not just ChatResult or assistant text.
-        bounds::result(&output, self.task.ir().budget().max_output_bytes)?;
+        bounds::result(&output, self.task.ir().budget().max_output_bytes, control, next)?;
         Ok(output)
     }
 }
