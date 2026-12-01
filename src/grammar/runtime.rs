@@ -38,7 +38,7 @@ struct Property {
 #[derive(Clone, Debug)]
 enum Kind {
     Object(Vec<Property>),
-    Array { child: usize, maximum: usize },
+    Array { child: usize, minimum: usize, maximum: usize },
     String { max_bytes: usize, max_chars: usize, verbatim: bool },
     Number { integer: bool },
     Literals(Vec<Vec<u8>>),
@@ -142,7 +142,7 @@ impl JsonProgram {
                 number(hash, properties.len());
                 for (key, child) in properties { bytes(hash, key.as_bytes()); lengths(hash, child); }
             } else { number(hash, 0); }
-            if let SchemaNode::Array { items, .. } = schema {
+            if let SchemaNode::Array { items, .. } | SchemaNode::ArrayWithMinimum { items, .. } = schema {
                 hash.update([1]); lengths(hash, items);
             } else { hash.update([0]); }
         }
@@ -160,6 +160,9 @@ impl JsonProgram {
                 }
                 SchemaNode::Array { items, max_items } => {
                     hash.update([1]); number(hash, *max_items); declaration(hash, items);
+                }
+                SchemaNode::ArrayWithMinimum { items, min_items, max_items } => {
+                    hash.update([6]); number(hash, *min_items); number(hash, *max_items); declaration(hash, items);
                 }
                 SchemaNode::String { max_bytes, allowed, source, .. } => {
                     hash.update([2, u8::from(allowed.is_some()), u8::from(*source == SourceAnnotation::Verbatim)]);
@@ -187,8 +190,10 @@ impl JsonProgram {
                         hash.update([u8::from(property.required)]);
                     }
                 }
-                Kind::Array { child, maximum } => {
-                    hash.update([1]); number(&mut hash, *child); number(&mut hash, *maximum);
+                Kind::Array { child, minimum, maximum } => {
+                    if *minimum == 0 { hash.update([1]); }
+                    else { hash.update([5]); number(&mut hash, *minimum); }
+                    number(&mut hash, *child); number(&mut hash, *maximum);
                 }
                 Kind::String { max_bytes, max_chars, verbatim } => {
                     hash.update([2, u8::from(*verbatim)]); number(&mut hash, *max_bytes); number(&mut hash, *max_chars);
@@ -242,7 +247,14 @@ impl JsonProgram {
                 }
                 bytes.push(b'}');
             }
-            Kind::Array { .. } => bytes.extend_from_slice(b"[]"),
+            Kind::Array { child, minimum, .. } => {
+                bytes.push(b'[');
+                for index in 0..*minimum {
+                    if index != 0 { bytes.push(b','); }
+                    self.write_minimum(*child, bytes)?;
+                }
+                bytes.push(b']');
+            }
             Kind::String { .. } => bytes.extend_from_slice(b"\"\""),
             Kind::Number { .. } => bytes.push(b'0'),
             Kind::Literals(values) => {
@@ -336,9 +348,11 @@ fn build(schema: &SchemaNode, nodes: &mut Vec<Node>,
             }
             Kind::Object(fields)
         }
-        SchemaNode::Array { items, max_items } => {
+        SchemaNode::Array { items, max_items } | SchemaNode::ArrayWithMinimum { items, max_items, .. } => {
+            let minimum = schema.minimum_items();
             match build(items, nodes, cap, depth + 1, source, declaration_only)? {
-                Some(child) => Kind::Array { child, maximum: *max_items },
+                Some(child) => Kind::Array { child, minimum, maximum: *max_items },
+                None if minimum > 0 => return Ok(None),
                 None => Kind::Literals(vec![b"[]".to_vec()]),
             }
         }
@@ -374,7 +388,10 @@ fn build(schema: &SchemaNode, nodes: &mut Vec<Node>,
             // The opening brace takes the place of the first comma.
             required.max(1).checked_add(1).ok_or_else(|| resource("minimum output overflow"))?
         }
-        Kind::Array { .. } | Kind::String { .. } => 2,
+        Kind::Array { child, minimum, .. } => nodes[*child].minimum.checked_mul(*minimum)
+            .and_then(|n| n.checked_add(minimum.saturating_sub(1)))
+            .and_then(|n| n.checked_add(2)).ok_or_else(|| resource("minimum array output overflow"))?,
+        Kind::String { .. } => 2,
         Kind::Number { .. } => 1,
         Kind::Literals(values) => values.iter().map(Vec::len).min().ok_or_else(|| invalid("empty scalar language"))?,
     };
@@ -437,9 +454,9 @@ impl<'a> JsonState<'a> {
         let Kind::Literals(values) = &self.program.nodes[node].kind else { unreachable!("literal frame") };
         values
     }
-    fn array(&self, node: usize) -> (usize, usize) {
-        let Kind::Array { child, maximum } = self.program.nodes[node].kind else { unreachable!("array frame") };
-        (child, maximum)
+    fn array(&self, node: usize) -> (usize, usize, usize) {
+        let Kind::Array { child, minimum, maximum } = self.program.nodes[node].kind else { unreachable!("array frame") };
+        (child, minimum, maximum)
     }
     fn object_tail(&self, node: usize, next: usize, comma: bool) -> usize {
         let required = self.fields(node).get(next).map_or(0, |field| field.required_suffix_bytes);
@@ -461,8 +478,24 @@ impl<'a> JsonState<'a> {
                 let field = &self.fields(*node)[i];
                 field.key.len() - position + self.program.nodes[field.child].minimum + self.object_tail(*node, i + 1, true)
             }).min()?,
-            Frame::ArrayNext { node, close, .. } => if *close { 1 } else { self.program.nodes[self.array(*node).0].minimum + 1 },
-            Frame::ArrayAfter { .. } => 1,
+            Frame::ArrayNext { node, count, close } => {
+                let (child, minimum, _) = self.array(*node);
+                // An opening bracket can close immediately at minimum zero.
+                // After a comma at least one more item is obligatory.
+                let needed = minimum.saturating_sub(*count).max(usize::from(!*close));
+                if needed == 0 { 1 } else {
+                    let child_bytes = self.program.nodes[child].minimum;
+                    child_bytes.checked_add(1)?.checked_mul(needed)?
+                }
+            }
+            Frame::ArrayAfter { node, count } => {
+                let (child, minimum, _) = self.array(*node);
+                let needed = minimum.saturating_sub(*count);
+                if needed == 0 { 1 } else {
+                    let child_bytes = self.program.nodes[child].minimum;
+                    child_bytes.checked_add(1)?.checked_mul(needed)?.checked_add(1)?
+                }
+            }
             Frame::Literal { node, choices, position } => self.literals(*node)[choices.clone()].iter()
                 .map(|literal| literal.len() - position).min()?,
             Frame::String { mode, source, .. } => 1 + match mode {
@@ -525,15 +558,16 @@ impl<'a> JsonState<'a> {
                     self.stack.push(Frame::ObjectNext { node, next, close: false }); return true;
                 }
                 Frame::ArrayNext { node, count, close } => {
-                    if byte == b']' && close { return true; }
-                    let (child, maximum) = self.array(node);
+                    let (child, minimum, maximum) = self.array(node);
+                    if byte == b']' && close && count >= minimum { return true; }
                     if count >= maximum { return false; }
                     self.stack.push(Frame::ArrayAfter { node, count: count + 1 });
                     self.stack.push(Frame::Value(child));
                 }
                 Frame::ArrayAfter { node, count } => {
-                    if byte == b']' { return true; }
-                    if byte != b',' || count >= self.array(node).1 { return false; }
+                    let (_, minimum, maximum) = self.array(node);
+                    if byte == b']' { return count >= minimum; }
+                    if byte != b',' || count >= maximum { return false; }
                     self.stack.push(Frame::ArrayNext { node, count, close: false }); return true;
                 }
                 Frame::Literal { node, choices, position } => {
@@ -768,6 +802,59 @@ mod tests {
     }
 
     #[test]
+    fn minimum_array_counts_agree_at_every_budget_and_prefix() {
+        let schema = r#"{"type":"array","minItems":2,"maxItems":3,"items":{"type":"boolean"}}"#;
+        let values = ["[true,true]", "[true,false]", "[false,true]", "[false,false]",
+            "[true,true,true]", "[true,true,false]", "[true,false,true]", "[false,true,true]",
+            "[false,false,true]", "[false,true,false]", "[true,false,false]", "[false,false,false]"];
+        for cap in 9..=22 {
+            let limits = CompileLimits { max_output_bytes: cap, ..CompileLimits::default() };
+            let compiled = compile_json_schema(schema, limits);
+            let runtime = JsonProgram::compile(schema, limits);
+            let fitting: Vec<_> = values.iter().copied().filter(|text| text.len() <= cap).collect();
+            if fitting.is_empty() {
+                assert!(runtime.is_err() && compiled.is_err()); continue;
+            }
+            let (runtime, compiled) = (runtime.unwrap(), compiled.unwrap());
+            assert_eq!(compiled.estimate().minimum_output_bytes, 11);
+            assert!(fitting.contains(&compiled.sample_json().unwrap().as_str()));
+            assert_eq!(runtime.sample_json().unwrap(), "[true,true]");
+            for value in values {
+                for offset in 0..=value.len() {
+                    let prefix = &value[..offset];
+                    assert_eq!(runtime.initial_state().consume_bytes(prefix.as_bytes()),
+                        fitting.iter().any(|candidate| candidate.starts_with(prefix)), "{cap} {prefix}");
+                }
+            }
+            for invalid in ["[]","[true]","[true,]","[true,true,true,true]"] {
+                assert!(!accepts(&runtime, invalid));
+                assert!(compiled.validate_json(invalid).is_err());
+                assert!(runtime.validate_json(invalid).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn array_minimum_survives_source_binding_and_preserves_zero_minimum_identity() {
+        let schema = r#"{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string","enum":["NY","LA"],"x-fnlp-source":"verbatim"}}"#;
+        let bound = |schema: &str, source: &str| JsonProgram::compile_with_source(schema, source,
+            CompileLimits::default(), SourceRuntimeLimits::default());
+        assert!(bound(schema, "Paris").is_err());
+        let p = bound(schema, "in NY").unwrap();
+        let sample = p.sample_json().unwrap();
+        assert_eq!(sample, r#"["NY","NY"]"#);
+        assert_eq!(p.source_fields(&sample).unwrap().len(), 2);
+        let zero = schema.replace(r#""minItems":2,"#, r#""minItems":0,"#);
+        let absent = schema.replace(r#""minItems":2,"#, "");
+        assert_eq!(bound(&zero, "Paris").unwrap().sample_json().unwrap(), "[]");
+        assert_eq!(bound(&zero, "in NY").unwrap().sampling_digest(), bound(&absent, "in NY").unwrap().sampling_digest());
+        assert_ne!(bound(&zero, "in NY").unwrap().sampling_digest(), p.sampling_digest());
+        assert!(compile_json_schema(schema, CompileLimits { max_array_items: 1, ..CompileLimits::default() }).is_err());
+        let optional = format!(r#"{{"type":"object","properties":{{"cities":{schema}}},"additionalProperties":false}}"#);
+        assert_eq!(bound(&optional, "Paris").unwrap().sample_json().unwrap(), "{}");
+    }
+
+    #[test]
     fn invalid_utf8_surrogates_and_noncanonical_escapes_are_excluded() {
         let p = program(r#"{"type":"string"}"#);
         for bytes in [vec![b'"', 0xc0], vec![b'"', 0xed, 0xa0], vec![b'"', 0xf4, 0x90], b"\"\\uD800\"".to_vec(), b"\"\\/\"".to_vec(), b"\"\\u000a\"".to_vec()] {
@@ -935,7 +1022,7 @@ mod tests {
         fn stored_key_bytes(schema: &SchemaNode) -> usize {
             match schema {
                 SchemaNode::Object { properties, .. } => properties.iter().map(|(key, child)| key.len() + stored_key_bytes(child)).sum(),
-                SchemaNode::Array { items, .. } => stored_key_bytes(items),
+                SchemaNode::Array { items, .. } | SchemaNode::ArrayWithMinimum { items, .. } => stored_key_bytes(items),
                 _ => 0,
             }
         }

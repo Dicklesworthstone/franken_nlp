@@ -228,10 +228,14 @@ fn validate_node(
             }
             Ok(())
         }
-        SchemaNode::Array { items, max_items } => {
+        SchemaNode::Array { items, max_items } | SchemaNode::ArrayWithMinimum { items, max_items, .. } => {
             let JsonValue::Array(values) = value else {
                 return Err(type_error(pointer, "array", value));
             };
+            if values.len() < schema.minimum_items() {
+                return Err(ValidationError::constraint(pointer,
+                    format!("array length must be at least {}", schema.minimum_items())));
+            }
             if values.len() > *max_items {
                 return Err(ValidationError::constraint(
                     pointer,
@@ -341,7 +345,7 @@ fn collect_grounded_strings(
                 }
             }
         }
-        (SchemaNode::Array { items, .. }, JsonValue::Array(values)) => {
+        (SchemaNode::Array { items, .. } | SchemaNode::ArrayWithMinimum { items, .. }, JsonValue::Array(values)) => {
             for (index, child) in values.iter().enumerate() {
                 collect_grounded_strings(items, child, &pointer_index(pointer, index), output)?;
             }

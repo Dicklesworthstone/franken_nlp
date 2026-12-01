@@ -68,7 +68,7 @@ fn compile_rules<'a>(schema: &SchemaNode, rules: &'a [ClaimRule], limits: Semant
                     template_bytes = template_bytes.checked_add(key.len()).ok_or(SemanticError::Limit("claim_templates"))?;
                     properties.get(key).ok_or(SemanticError::Contract("claim path absent from schema"))?
                 }
-                (SchemaNode::Array { items, .. }, ClaimPathStep::EachItem) => items,
+                (SchemaNode::Array { items, .. } | SchemaNode::ArrayWithMinimum { items, .. }, ClaimPathStep::EachItem) => items,
                 _ => return Err(SemanticError::Contract("claim path kind differs from schema")),
             };
         }
@@ -117,7 +117,7 @@ impl Walker<'_> {
                 }
                 return Ok(());
             }
-            (SchemaNode::Array { items, .. }, JsonValue::Array(values)) if !values.is_empty() => {
+            (SchemaNode::Array { items, .. } | SchemaNode::ArrayWithMinimum { items, .. }, JsonValue::Array(values)) if !values.is_empty() => {
                 path.push(ClaimPathStep::EachItem);
                 for (index, value) in values.iter().enumerate() { self.walk(items, value, &child_pointer(pointer, &index.to_string()), path)?; }
                 path.pop();

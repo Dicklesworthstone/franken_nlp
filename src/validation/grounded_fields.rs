@@ -155,7 +155,7 @@ impl Verification<'_> {
                     path.truncate(parent_len);
                 }
             }
-            (SchemaNode::Array { items, .. }, JsonValue::Array(values)) => {
+            (SchemaNode::Array { items, .. } | SchemaNode::ArrayWithMinimum { items, .. }, JsonValue::Array(values)) => {
                 for (i, value) in values.iter().enumerate() {
                     let parent_len = path.len();
                     if self.fields.is_some() {

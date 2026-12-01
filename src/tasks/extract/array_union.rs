@@ -92,7 +92,7 @@ impl RootArrayUnionLimits {
     /// Pure schema restriction check; no source, model or executable authority.
     pub fn validate_schema(self, schema: &SchemaNode) -> Result<(), RootArrayUnionError> {
         self.requirements()?;
-        if !matches!(schema, SchemaNode::Array { .. }) { return Err(RootArrayUnionError::Schema); }
+        if !matches!(schema, SchemaNode::Array { .. } | SchemaNode::ArrayWithMinimum { .. }) { return Err(RootArrayUnionError::Schema); }
         schema_shape(schema, 0)
     }
 
@@ -108,7 +108,7 @@ impl RootArrayUnionLimits {
 pub(super) fn schema_shape(schema: &SchemaNode, depth: usize) -> Result<(), RootArrayUnionError> {
     if depth > MAX_DEPTH { return Err(RootArrayUnionError::Schema); }
     match schema {
-        SchemaNode::Array { items, .. } => schema_shape(items, depth + 1)?,
+        SchemaNode::Array { items, .. } | SchemaNode::ArrayWithMinimum { items, .. } => schema_shape(items, depth + 1)?,
         SchemaNode::Object { properties, .. } => for (key, child) in properties {
             if key.len() > MAX_KEY_BYTES { return Err(RootArrayUnionError::Schema); }
             schema_shape(child, depth + 1)?;
@@ -181,7 +181,7 @@ pub(crate) fn reduce<'a, C: DecodeStepControl>(schema: &SchemaNode, binding: Sha
     control: &mut C) -> Result<RootArrayUnionResult, RootArrayUnionError> {
     poll(control)?;
     limits.validate_schema(schema)?;
-    let SchemaNode::Array { max_items, .. } = schema else { return Err(RootArrayUnionError::Schema); };
+    let (SchemaNode::Array { max_items, .. } | SchemaNode::ArrayWithMinimum { max_items, .. }) = schema else { return Err(RootArrayUnionError::Schema); };
     let record_cap = limits.max_records.min(*max_items);
     let mut index = BTreeMap::<String, usize>::new();
     let mut records: Vec<RootArrayUnionRecord> = Vec::new();

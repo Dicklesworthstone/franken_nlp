@@ -325,7 +325,7 @@ fn verify_fields<C: DecodeStepControl>(schema: &SchemaNode, value: &JsonValue, s
             let next = if path == "$" { pointer(key) } else { format!("{path}{}", pointer(key)) };
             verify_fields(properties.get(key).ok_or(RootObjectError::Input)?, value, source, &next, budget, fields, control)?;
         },
-        (SchemaNode::Array { items, .. }, JsonValue::Array(values)) => for (index, value) in values.iter().enumerate() {
+        (SchemaNode::Array { items, .. } | SchemaNode::ArrayWithMinimum { items, .. }, JsonValue::Array(values)) => for (index, value) in values.iter().enumerate() {
             verify_fields(items, value, source, &format!("{path}/{index}"), budget, fields, control)?;
         },
         _ => {}, // The independently validated final value already proves shape.

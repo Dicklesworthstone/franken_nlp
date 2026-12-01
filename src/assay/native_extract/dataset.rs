@@ -333,7 +333,7 @@ fn source_field_bound(schema: &SchemaNode, cap: usize) -> usize {
         SchemaNode::String { source: SourceAnnotation::Verbatim, .. } => 1.min(cap),
         SchemaNode::Object { properties, .. } => properties.values().fold(0_usize,
             |count, value| count.saturating_add(source_field_bound(value, cap)).min(cap)),
-        SchemaNode::Array { items, max_items } => source_field_bound(items, cap).saturating_mul(*max_items).min(cap),
+        SchemaNode::Array { items, max_items } | SchemaNode::ArrayWithMinimum { items, max_items, .. } => source_field_bound(items, cap).saturating_mul(*max_items).min(cap),
         _ => 0,
     }
 }
@@ -354,7 +354,7 @@ fn verify_gold(schema: &SchemaNode, value: &JsonValue, source: &str,
                 verify_gold(properties.get(key).ok_or(AssayError::Observation)?, value, source, verification, depth + 1)?;
             }
         }
-        (SchemaNode::Array { items, .. }, JsonValue::Array(values)) => {
+        (SchemaNode::Array { items, .. } | SchemaNode::ArrayWithMinimum { items, .. }, JsonValue::Array(values)) => {
             for value in values { verify_gold(items, value, source, verification, depth + 1)?; }
         }
         (SchemaNode::String { .. }, JsonValue::String(_))

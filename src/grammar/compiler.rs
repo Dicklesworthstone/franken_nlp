@@ -67,6 +67,13 @@ pub enum SchemaNode {
         items: Box<SchemaNode>,
         max_items: usize,
     },
+    /// Array whose schema explicitly requires one or more items.
+    /// Arrays with a zero lower bound retain the original Array representation.
+    ArrayWithMinimum {
+        items: Box<SchemaNode>,
+        min_items: usize,
+        max_items: usize,
+    },
     String {
         /// Engine limit on the decoded UTF-8 representation.
         max_bytes: usize,
@@ -88,10 +95,14 @@ pub enum SchemaNode {
 }
 
 impl SchemaNode {
+    pub(crate) const fn minimum_items(&self) -> usize {
+        match self { Self::ArrayWithMinimum { min_items, .. } => *min_items, _ => 0 }
+    }
+
     const fn kind_name(&self) -> &'static str {
         match self {
             Self::Object { .. } => "object",
-            Self::Array { .. } => "array",
+            Self::Array { .. } | Self::ArrayWithMinimum { .. } => "array",
             Self::String { .. } => "string",
             Self::Number { integer: true, .. } => "integer",
             Self::Number { integer: false, .. } => "number",
@@ -106,7 +117,7 @@ impl SchemaNode {
             | Self::Number { allowed, .. }
             | Self::Boolean { allowed }
             | Self::Null { allowed } => allowed.as_deref(),
-            Self::Object { .. } | Self::Array { .. } => None,
+            Self::Object { .. } | Self::Array { .. } | Self::ArrayWithMinimum { .. } => None,
         }
     }
 
@@ -115,7 +126,7 @@ impl SchemaNode {
             Self::Object { properties, .. } => {
                 properties.values().any(Self::requires_verbatim_source)
             }
-            Self::Array { items, .. } => items.requires_verbatim_source(),
+            Self::Array { items, .. } | Self::ArrayWithMinimum { items, .. } => items.requires_verbatim_source(),
             Self::String { source, .. } => *source == SourceAnnotation::Verbatim,
             Self::Number { .. } | Self::Boolean { .. } | Self::Null { .. } => false,
         }
@@ -318,6 +329,7 @@ const SUPPORTED_KEYWORDS: &[&str] = &[
     "required",
     "additionalProperties",
     "items",
+    "minItems",
     "maxItems",
     "maxLength",
     "x-fnlp-source",
@@ -411,7 +423,7 @@ fn compile_node(
             })
         }
         SchemaType::Array => {
-            reject_irrelevant(object, pointer, &["type", "items", "maxItems"])?;
+            reject_irrelevant(object, pointer, &["type", "items", "minItems", "maxItems"])?;
             let item_value = object
                 .get("items")
                 .ok_or_else(|| SchemaError::InvalidSchema {
@@ -430,10 +442,18 @@ fn compile_node(
                     reason: "enum and const only accept JSON scalars in v1".to_owned(),
                 });
             }
-            Ok(SchemaNode::Array {
-                items: Box::new(items),
-                max_items,
-            })
+            let min_items = object.get("minItems")
+                .map(|value| bounded_count(value, &pointer_key(pointer, "minItems"), "minItems"))
+                .transpose()?.unwrap_or(0);
+            if min_items > max_items {
+                return Err(SchemaError::InvalidSchema {
+                    pointer: pointer_key(pointer, "minItems"),
+                    reason: format!("minItems {min_items} exceeds effective maxItems {max_items}"),
+                });
+            }
+            let items = Box::new(items);
+            if min_items == 0 { Ok(SchemaNode::Array { items, max_items }) }
+            else { Ok(SchemaNode::ArrayWithMinimum { items, min_items, max_items }) }
         }
         SchemaType::String => {
             reject_irrelevant(
@@ -809,7 +829,7 @@ fn estimate_node_inner(
             }
             Ok(output)
         }
-        SchemaNode::Array { items, max_items } => {
+        SchemaNode::Array { items, max_items } | SchemaNode::ArrayWithMinimum { items, max_items, .. } => {
             let counter_states = u64::try_from(*max_items)
                 .ok()
                 .and_then(|value| value.checked_add(1))
@@ -826,8 +846,12 @@ fn estimate_node_inner(
                 pointer,
                 "array item transition estimate",
             )?;
-            let _ = estimate_node_inner(items, &pointer_key(pointer, "items"), raw)?;
-            Ok(2)
+            let item_bytes = estimate_node_inner(items, &pointer_key(pointer, "items"), raw)?;
+            let count = node.minimum_items() as u64;
+            item_bytes.checked_mul(count)
+                .and_then(|n| n.checked_add(count.saturating_sub(1)))
+                .and_then(|n| n.checked_add(2))
+                .ok_or_else(|| resource_overflow(pointer, "minimum array output bytes"))
         }
         SchemaNode::String { allowed, .. }
         | SchemaNode::Boolean { allowed }
@@ -879,7 +903,7 @@ fn estimate_node_inner(
                     )?;
                     Ok(1)
                 }
-                SchemaNode::Object { .. } | SchemaNode::Array { .. } => {
+                SchemaNode::Object { .. } | SchemaNode::Array { .. } | SchemaNode::ArrayWithMinimum { .. } => {
                     Err(SchemaError::InvalidSchema {
                         pointer: pointer.to_owned(),
                         reason: "internal scalar-estimate type mismatch".to_owned(),
@@ -955,7 +979,7 @@ fn build_node(
                 });
             }
         }
-        SchemaNode::Array { items, .. } => {
+        SchemaNode::Array { items, .. } | SchemaNode::ArrayWithMinimum { items, .. } => {
             let item_state = build_node(automaton, items, accept, 0)?;
             automaton.transitions.push(AutomatonTransition {
                 from: state,
@@ -1038,10 +1062,15 @@ fn validate_node(node: &SchemaNode, value: &JsonValue, pointer: &str) -> Result<
                 validate_node(child, value, &pointer_key(pointer, name))?;
             }
         }
-        SchemaNode::Array { items, max_items } => {
+        SchemaNode::Array { items, max_items } | SchemaNode::ArrayWithMinimum { items, max_items, .. } => {
             let array = value
                 .as_array()
                 .ok_or_else(|| expected_type(pointer, "array", value.kind_name()))?;
+            if array.len() < node.minimum_items() {
+                return Err(SchemaError::Validation {
+                    pointer: pointer.to_owned(), reason: format!("array shorter than minItems {}", node.minimum_items()),
+                });
+            }
             if array.len() > *max_items {
                 return Err(SchemaError::Validation {
                     pointer: pointer.to_owned(),
@@ -1180,6 +1209,15 @@ fn sample_node(node: &SchemaNode, pointer: &str, extra: &mut usize) -> Result<St
             Ok(output)
         }
         SchemaNode::Array { .. } => Ok("[]".to_owned()),
+        SchemaNode::ArrayWithMinimum { items, min_items, .. } => {
+            let mut output = String::from("[");
+            for index in 0..*min_items {
+                if index != 0 { output.push(','); }
+                output.push_str(&sample_node(items, &pointer_index(pointer, index), extra)?);
+            }
+            output.push(']');
+            Ok(output)
+        }
         SchemaNode::String { .. } => Ok("\"\"".to_owned()),
         SchemaNode::Number { .. } => Ok("0".to_owned()),
         SchemaNode::Boolean { .. } if *extra > 0 => {
