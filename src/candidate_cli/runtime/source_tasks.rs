@@ -65,12 +65,8 @@ impl Session {
     pub(super) fn read_recipe(&self, path: &std::path::Path, task_name: &str,
         max_input_bytes: usize, budget: crate::tasks::ir::TaskBudget)
         -> Result<crate::tasks::recipe::CompiledBuiltinRecipe, CandidateError> {
-        checked_session_stage(|| {
-            if path.as_os_str().is_empty() || path.as_os_str() == "-" { return Err(CandidateError::Arguments); }
-            let mut file = crate::local_io::open_document(path).map_err(|_| CandidateError::Input)?;
-            let source = read_input(&mut file, crate::tasks::recipe::BuiltinRecipeLimits::CLI_DEFINITION_BYTES)?;
-            crate::candidate_cli::recipes::compile(&source, task_name, max_input_bytes, budget)
-        }, || self.remaining().map(|_| ()))
+        checked_session_stage(|| crate::candidate_cli::recipes::read(path, task_name, max_input_bytes, budget),
+            || self.remaining().map(|_| ()))
     }
     pub(super) fn facts(&self, args: &CandidateArgs) -> Result<ArtifactIdentity, CandidateError> {
         checked_session_stage(|| self.facts_with_error_detail(args).map_err(session_stage_error),

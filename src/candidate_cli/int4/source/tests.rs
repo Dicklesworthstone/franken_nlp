@@ -50,6 +50,21 @@ fn all_four_tasks_accept_sources_or_independently_pinned_snapshots() {
 }
 
 #[test]
+fn one_shot_recipes_share_the_task_parser_and_require_their_own_file() {
+    for task in ["classify", "ner", "keyphrases", "summarize", "answer"] {
+        assert_eq!(command(task, &["--recipe", "recipe.json"]).args.recipe.as_deref(),
+            Some(std::path::Path::new("recipe.json")));
+        assert_eq!(command(task, &["--recipe", "-"]).execute(&mut NoRead, &mut Vec::new()),
+            Err(CandidateError::Arguments));
+        let conflicting = if task == "classify" { ["--labels", "x,y"] } else { ["--options", "opts.json"] };
+        assert!(crate::candidate_cli::definition().try_get_matches_from([
+            "candidate", "source-int4", task, "--source-dir", "src", "--source-manifest", "manifest",
+            "--memory-mib", "8192", "--recipe", "r.json", conflicting[0], conflicting[1],
+        ]).is_err());
+    }
+}
+
+#[test]
 fn structured_routes_reject_generation_controls_even_when_explicit_defaults() {
     for name in ["ner", "keyphrases", "summarize", "answer"] {
         for flags in [vec!["--max-output-bytes", "65536"],

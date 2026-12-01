@@ -42,6 +42,7 @@ pub(super) fn definitions() -> Vec<clap::Command> {
 /// direct commands bind explicit input encoding and selected output rows.
 pub(super) fn one_off_definitions() -> Vec<clap::Command> {
     definitions().into_iter().map(|command| input_encoding::definition(command
+        .arg(recipes::argument().conflicts_with("options"))
         .arg(clap::Arg::new("max_selected_rows").long("max-selected-rows")
             .value_name("N").value_parser(clap::value_parser!(usize))
             .help("Opt into all legal grammar-row projections; 1..=166144 rows per step including accepted EOS; excess refuses"))

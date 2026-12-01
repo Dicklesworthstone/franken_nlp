@@ -35,7 +35,16 @@ fnlp candidate classify --recipe triage.json --model local.fnlpq --memory-mib 81
 
 `check` validates the definition without opening weights or documents. `explain` also gives the input format, decode strategy, declared task budget and applicable label count or passage ceiling. Both accept `-` to read the definition from stdin. Reports omit the owner-supplied recipe name, label descriptions and configuration fingerprint.
 
-For native execution, use `fnlp candidate TASK --recipe FILE` with the same model and host options as the ordinary one-shot INT8 command. The task name must match the definition. Each task budget axis must fit the host's limits. Lower axes stay in force through planning and execution. The runtime requires the `asupersync-runtime` build and explicitly supplied local candidate weights.
+The same recipe also runs on a grouped INT4 candidate. For example, this classifies a raw document using the labels and decision thresholds in `triage.json`.
+
+```sh
+fnlp candidate source-int4 classify document.txt --recipe triage.json \
+  --snapshot ./model.snapshot --expected-model-sha256 "$MODEL_SHA256" --memory-mib 8192
+```
+
+The INT4 one-shot commands accept all five task kinds below. Pass a regular file to `--recipe`; stdin stays available for the document. The runner checks the task kind and all five budget axes before reading input or loading weights. The definition supplies classification labels or source-task options. Host selection of compact input, CPU workers, prefill, and compatible head-projection modes still applies.
+
+For native INT8 execution, use `fnlp candidate TASK --recipe FILE` with the same model and host options as the ordinary one-shot INT8 command. The task name must match the definition. Each task budget axis must fit the host's limits. Lower axes stay in force through planning and execution. The runtime requires the `asupersync-runtime` build and explicitly supplied local candidate weights.
 
 | Task kind | Input with a recipe | Configuration in `task` |
 | --- | --- | --- |

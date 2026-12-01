@@ -212,6 +212,16 @@ pub(super) fn execute_task(task: Int4Task, mut args: Int4Args, limits: Int4Limit
     let _preparation = lease.reserve(MemoryClass::JobBuffers, limits.preparation_bytes)
         .map_err(|_| CandidateError::Memory)?.commit().map_err(|_| CandidateError::Memory)?;
     remaining()?;
+    let recipe = if let Some(path) = args.recipe.as_deref() {
+        let (task_name, ceiling) = match &task {
+            Int4Task::Classify(settings) => ("classify", settings.budget(limits)),
+            Int4Task::Source(kind, settings) => (kind.name(), settings.budget(&args, limits)),
+            _ => return Err(CandidateError::Arguments),
+        };
+        let checked = recipes::read(path, task_name, args.max_input_bytes, ceiling);
+        remaining()?;
+        Some(checked?)
+    } else { None };
     let text = if args.input.as_os_str() == "-" {
         read_input(input, args.max_input_bytes)?
     } else {
@@ -224,7 +234,13 @@ pub(super) fn execute_task(task: Int4Task, mut args: Int4Args, limits: Int4Limit
         Int4Task::SampledSentiment(_) | Int4Task::SampledSentimentMap(_) | Int4Task::SampledSentimentCorpus(_) | Int4Task::SampledSentimentBatch(_) | Int4Task::SampledSentimentJob | Int4Task::SampledSentimentDocumentJob => return Err(CandidateError::Arguments),
         Int4Task::Text(task) => Input::Text(parse_input(task, text, args.max_input_bytes)?),
         Int4Task::Classify(scoring) => {
-            let request = classify::document_request(&mut args, text, scoring.budget(limits))?;
+            let request = match recipe {
+                Some(recipe) => {
+                    if text.is_empty() { return Err(CandidateError::Input); }
+                    recipe.classification_request(&text).map_err(|_| CandidateError::Input)?
+                }
+                None => classify::document_request(&mut args, text, scoring.budget(limits))?,
+            };
             scoring.admit_heads(match request.mode {
                 crate::tasks::classify::ClassificationMode::Exclusive => 1,
                 crate::tasks::classify::ClassificationMode::MultiLabel => request.labels.len(),
@@ -240,12 +256,17 @@ pub(super) fn execute_task(task: Int4Task, mut args: Int4Args, limits: Int4Limit
         }
         Int4Task::Source(kind, options) => {
             remaining()?;
-            let option_json = options.options_path().map(|path| {
-                let mut file = File::open(path).map_err(|_| CandidateError::Input)?;
-                read_input(&mut file, crate::candidate_cli::source::OPTIONS_BYTES)
-            }).transpose()?;
-            let request = crate::candidate_cli::source::request(kind, text, option_json.as_deref(),
-                options.budget(&args, limits), args.max_input_bytes)?;
+            let request = match recipe {
+                Some(recipe) => crate::candidate_cli::source::recipe_request(&recipe, &text, args.max_input_bytes)?,
+                None => {
+                    let option_json = options.options_path().map(|path| {
+                        let mut file = File::open(path).map_err(|_| CandidateError::Input)?;
+                        read_input(&mut file, crate::candidate_cli::source::OPTIONS_BYTES)
+                    }).transpose()?;
+                    crate::candidate_cli::source::request(kind, text, option_json.as_deref(),
+                        options.budget(&args, limits), args.max_input_bytes)?
+                }
+            };
             Input::Source { request, options }
         }
         Int4Task::Stream(..) | Int4Task::ResolveCorpus(_) | Int4Task::RedactCorpus(_) | Int4Task::RedactDocument(_) | Int4Task::Redact(_) | Int4Task::Judge(_) | Int4Task::FaithfulnessMap(_) | Int4Task::FaithfulnessCorpus(_) | Int4Task::Semantic(_) | Int4Task::SemanticBatch(_) | Int4Task::Resolve(_) | Int4Task::Sentiment(_) | Int4Task::SentimentMap(_) | Int4Task::SentimentCorpus(_) | Int4Task::ClassifyMap(_) | Int4Task::ClassifyCorpus(_) | Int4Task::ExtractBatch(_) | Int4Task::SourceBatch(_) | Int4Task::ScoredBatch(_) | Int4Task::ExtractMap(_) | Int4Task::SourceMap(_)
@@ -330,7 +351,7 @@ fn prepare(request: Input, model: &ResidentInt4, args: &Int4Args, limits: Int4Li
             Ok(Prepared::Text(plan))
         }
         Input::Classify(request, scoring) => {
-            let planner = Int4ClassificationPlanner::for_model(model.model_identity(), scoring.budget(limits),
+            let planner = Int4ClassificationPlanner::for_model(model.model_identity(), request.budget,
                 scoring.classification_limits(args)).map_err(|_| CandidateError::Planning)?
                 .with_document_encoding(args.input_encoding.policy(args.max_input_bytes, limits.max_prompt_tokens)?)
                 .map_err(|_| CandidateError::Planning)?;
@@ -383,7 +404,7 @@ fn prepare(request: Input, model: &ResidentInt4, args: &Int4Args, limits: Int4Li
                 args.input_encoding.policy(args.max_input_bytes, limits.max_prompt_tokens)?)
                 .map_err(|_| CandidateError::Planning)?;
             let identity = source::identity(model.model_identity(), &planner, request.task())?;
-            let context = PlanContext::new(&identity, options.budget(args, limits))
+            let context = PlanContext::new(&identity, request.budget())
                 .map_err(|_| CandidateError::Planning)?;
             let prepared = planner.plan_int4_with_control(&request, &context, options.planning(args),
                 model.model_identity().group_width(), control).map_err(|error| {

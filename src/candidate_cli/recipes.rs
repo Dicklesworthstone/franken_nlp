@@ -6,6 +6,18 @@ use crate::{
     tasks::{ir::TaskBudget, recipe::{BuiltinRecipeLimits, CompiledBuiltinRecipe}},
 };
 
+// Preparation headroom for bounded definition text, parsed JSON and lowered options.
+pub(super) const WORKSPACE_BYTES: u64 = BuiltinRecipeLimits::CLI_DEFINITION_BYTES as u64 * 32;
+
+#[cfg(feature = "asupersync-runtime")]
+pub(super) fn read(path: &std::path::Path, task_name: &str, input_bytes: usize, host: TaskBudget)
+    -> Result<CompiledBuiltinRecipe, CandidateError> {
+    if path.as_os_str().is_empty() || path.as_os_str() == "-" { return Err(CandidateError::Arguments); }
+    let mut file = crate::local_io::open_document(path).map_err(|_| CandidateError::Input)?;
+    let source = super::read_input(&mut file, BuiltinRecipeLimits::CLI_DEFINITION_BYTES)?;
+    compile(&source, task_name, input_bytes, host)
+}
+
 pub(super) fn argument() -> clap::Arg {
     clap::Arg::new("recipe").long("recipe").value_name("FILE")
         .value_parser(clap::value_parser!(PathBuf))

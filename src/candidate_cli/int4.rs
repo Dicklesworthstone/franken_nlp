@@ -125,6 +125,9 @@ struct Int4Args {
     /// Supplied by the classify/classify-map CLI when the input is plain document text.
     #[arg(skip)]
     inline_labels: Option<scored::inline_labels::InlineLabels>,
+    /// Compiled once under the one-shot preparation reservation.
+    #[arg(skip)]
+    recipe: Option<PathBuf>,
     /// Parsed only by routes owning a complete request or resident batch team.
     #[arg(skip)]
     compute: compute::Args,
@@ -230,7 +233,8 @@ pub(super) fn definition() -> clap::Command {
         .subcommand(compute::definition(input_encoding::definition(task("generate", "Generate from a bounded UTF-8 prompt using the pinned template"))))
         .subcommand(compute::definition(input_encoding::definition(task("chat", "Complete a bounded JSON system/user/assistant transcript"))))
         .subcommand(stream::definition())
-        .subcommand(scored::inline_labels::definition(compute::definition(input_encoding::definition(classify::prefill_definition(classify::definition())))))
+        .subcommand(scored::inline_labels::definition(compute::definition(input_encoding::definition(classify::prefill_definition(classify::definition()))))
+            .arg(recipes::argument().conflicts_with("labels")))
         .subcommand(scored::inline_labels::definition(classify_map::threaded_definition()))
         .subcommand(classify_map::corpus::definition())
         .subcommand(compute::definition(input_encoding::definition(sentiment::definition())))
@@ -456,6 +460,9 @@ impl Int4Command {
             _ => return Err(clap::Error::raw(clap::error::ErrorKind::InvalidSubcommand, "source-int4 task refused")),
         };
         let mut args = Int4Args::from_arg_matches(matches)?;
+        if matches!(name, "classify" | "ner" | "keyphrases" | "summarize" | "answer") {
+            args.recipe = matches.get_one::<PathBuf>("recipe").cloned();
+        }
         if matches!(name, "classify" | "classify-map") {
             args.inline_labels = scored::inline_labels::parse(matches)?;
         }
@@ -775,7 +782,8 @@ impl Int4Args {
             return Err(CandidateError::Arguments);
         }
         let encoding_workspace = self.input_encoding.workspace_bytes(self.max_input_bytes, max_prompt_tokens)?;
-        let preparation_floor = sum(&[128 * MIB, self.max_input_bytes as u64 * 32,
+        let recipe_workspace = if self.recipe.is_some() { recipes::WORKSPACE_BYTES } else { 0 };
+        let preparation_floor = sum(&[recipe_workspace, 128 * MIB, self.max_input_bytes as u64 * 32,
             (result_bytes as u64 + 4096) * 2, extra_preparation_bytes, encoding_workspace])?;
         if preparation_bytes < preparation_floor { return Err(CandidateError::Arguments); }
         let resident = sum(&[load.weight_payload_bytes, ALLOCATOR_BYTES])?;
@@ -802,6 +810,7 @@ impl Int4Args {
     // constructed arguments too, before input IO or caller-sized allocations.
     fn checked_model_input(&self) -> Result<Option<Int4SnapshotPin>, CandidateError> {
         let valid_path = |p: &PathBuf| !p.as_os_str().is_empty() && p.as_os_str() != "-";
+        if self.recipe.as_ref().is_some_and(|p| !valid_path(p)) { return Err(CandidateError::Arguments); }
         if self.save_snapshot.as_ref().is_some_and(|p| !valid_path(p)) { return Err(CandidateError::Arguments); }
         match (&self.source_dir, &self.source_manifest, &self.snapshot, &self.expected_model_sha256) {
             (Some(directory), Some(manifest), None, None) if valid_path(directory) && valid_path(manifest) => Ok(None),
