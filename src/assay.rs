@@ -22,6 +22,7 @@ pub mod calibrate;
 pub mod qualify;
 pub mod native_classify;
 pub mod native_ner;
+pub mod redaction;
 pub mod native_extract;
 pub mod native_faithfulness;
 pub mod native_sentiment;

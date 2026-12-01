@@ -266,7 +266,7 @@ fn identifier(value: &str) -> bool {
 fn label(value: &str, cap: usize) -> bool {
     !value.trim().is_empty() && value.trim() == value && value.len() <= cap && !value.chars().any(char::is_control)
 }
-fn strict_json<T: serde::de::DeserializeOwned>(bytes: &[u8], max_string_bytes: usize) -> Result<T, AssayError> {
+pub(super) fn strict_json<T: serde::de::DeserializeOwned>(bytes: &[u8], max_string_bytes: usize) -> Result<T, AssayError> {
     let text = std::str::from_utf8(bytes).map_err(|_| AssayError::Json)?;
     let value = crate::canonjson::parse_str_with_limits(text,
         crate::canonjson::ParseLimits { max_depth: 16, max_string_bytes }).map_err(|_| AssayError::Json)?;

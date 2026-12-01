@@ -9,6 +9,7 @@ use crate::{assay::{self, AssayError, BootstrapOptions, Dataset, EvalOptions, Li
 
 mod schema;
 mod native;
+mod redaction;
 mod ner;
 mod extract;
 mod faithfulness;
@@ -133,6 +134,7 @@ pub(crate) struct Qualify {
 }
 
 pub(crate) enum AssayCommand {
+    RedactRules(redaction::Command),
     Scored(ScoredCommand), Native(native::Command), NativeNer(ner::Command), NativeExtract(extract::Command),
     NativeFaithfulness(faithfulness::Command),
     NativeSentiment(sentiment::Command),
@@ -151,10 +153,10 @@ pub(crate) fn definitions() -> Vec<clap::Command> {
                 .subcommand(scored.about(about).after_help(
                     "All output is one complete canonical JSON report under fnlp.assay.scored v1. Scores and human labels are supplied by the caller; this command does not run a model or grant activation authority. Use --schema for the strict wire contract."));
             match name {
-                "eval" => command.about("Evaluate supplied observations or replay pinned native INT4 tasks")
+                "eval" => command.about("Evaluate supplied observations, deterministic redaction rules or pinned native INT4 tasks")
                     .subcommand(native::definition("eval")).subcommand(ner::definition("eval"))
                     .subcommand(extract::definition("eval")).subcommand(faithfulness::definition("eval"))
-                    .subcommand(sentiment::definition("eval")),
+                    .subcommand(sentiment::definition("eval")).subcommand(redaction::definition()),
                 "calibrate" => command.about("Fit supplied observations or actual native INT4 reliability on calibration rows")
                     .subcommand(native::definition("calibrate")),
                 "qualify" => command.about("Compare paired supplied observations or native INT4 models under explicit local gates")
@@ -170,6 +172,8 @@ impl AssayCommand {
     pub(crate) fn recognizes(name: &str) -> bool { matches!(name, "eval" | "calibrate" | "qualify") }
     pub(crate) fn from_matches(name: &str, matches: &ArgMatches) -> Result<Self, clap::Error> {
         match matches.subcommand() {
+            Some(("redact-rules", matches)) if name == "eval" =>
+                redaction::Command::from_arg_matches(matches).map(Self::RedactRules),
             Some(("native-int4", matches)) if Self::recognizes(name) =>
                 native::Command::from_matches(name, matches).map(Self::Native),
             Some(("native-ner-int4", matches)) if matches!(name, "eval" | "qualify") =>
@@ -187,6 +191,7 @@ impl AssayCommand {
     }
     pub(crate) fn run(self, input: &mut impl Read, output: &mut impl Write, errors: &mut impl Write) -> ExitCode {
         match self {
+            Self::RedactRules(command) => command.run(input, output, errors),
             Self::Scored(command) => command.run(input, output, errors),
             Self::Native(command) => command.run(input, output, errors),
             Self::NativeNer(command) => command.run(input, output, errors),

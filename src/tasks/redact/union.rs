@@ -55,9 +55,17 @@ pub(super) struct RuleDetections<'s, 'r> {
 
 impl<'a> DetectedDocument<'a> {
     pub fn rules_only(source: &'a str, rules: &RuleSet, budget: RuleBudget) -> Result<Self, RedactError> {
+        Ok(Self::rules_with_detections(source, rules, budget)?.0)
+    }
+
+    /// Preserve individual detector attribution for evaluation before overlapping
+    /// hits are combined into the regions consumed by the edit engine.
+    pub(crate) fn rules_with_detections(source: &'a str, rules: &RuleSet, budget: RuleBudget)
+        -> Result<(Self, Vec<Detection>), RedactError> {
         let hits = detect(source, rules, budget)?;
-        Ok(Self { source, regions: merge(&hits)?, detection_count: hits.len(),
-            rule_set: rules.clone(), model_types: BTreeSet::new() })
+        let document = Self { source, regions: merge(&hits)?, detection_count: hits.len(),
+            rule_set: rules.clone(), model_types: BTreeSet::new() };
+        Ok((document, hits))
     }
 
     /// Use every verified occurrence, including overlapping repeats. Model
