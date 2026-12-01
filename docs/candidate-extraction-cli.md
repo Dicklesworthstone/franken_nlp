@@ -150,6 +150,13 @@ the stricter constraint applies. Decimal bounds and values above 2⁵³ retain
 their exact meaning. An empty integer interval fails schema compilation unless
 the declaration also permits `null`, in which case only `null` is possible.
 
+Use `multipleOf` on an integer field for known increments. For example,
+`{"type":"integer","minimum":5,"maximum":20,"multipleOf":5}` admits
+`5`, `10`, `15`, and `20`. Positive decimal divisors use exact arithmetic.
+With `multipleOf: 2.5`, integer outputs include `-5`, `0`, and `5`. The
+decoder intersects these increments with ranges and finite choices before
+emitting each digit.
+
 ## Verify an extracted JSON value offline
 
 Use the original schema, the extracted JSON value and the exact source document

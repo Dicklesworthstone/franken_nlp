@@ -44,7 +44,7 @@ enum Kind {
     Array { child: usize, minimum: usize, maximum: usize },
     String { max_bytes: usize, min_chars: usize, max_chars: usize, verbatim: bool },
     Number { integer: bool },
-    BoundedInteger { minimum: i128, maximum: i128 },
+    BoundedInteger { minimum: i128, maximum: i128, step: std::num::NonZeroU128 },
     Literals(Vec<Vec<u8>>),
 }
 
@@ -179,7 +179,8 @@ impl JsonProgram {
                     hash.update([2, u8::from(allowed.is_some()), u8::from(*source == SourceAnnotation::Verbatim)]);
                     number(hash, *max_bytes);
                 }
-                SchemaNode::BoundedInteger { minimum, maximum, allowed } => {
+                SchemaNode::BoundedInteger { minimum, maximum, step, allowed } => {
+                    if step.get() != 1 { hash.update([10]); hash.update(step.get().to_be_bytes()); }
                     hash.update([7, u8::from(allowed.is_some())]);
                     hash.update(minimum.to_be_bytes()); hash.update(maximum.to_be_bytes());
                 }
@@ -214,7 +215,7 @@ impl JsonProgram {
                 Kind::String { max_bytes, max_chars, verbatim, .. } => {
                     hash.update([2, u8::from(*verbatim)]); number(&mut hash, *max_bytes); number(&mut hash, *max_chars);
                 }
-                Kind::BoundedInteger { minimum, maximum } => {
+                Kind::BoundedInteger { minimum, maximum, .. } => {
                     hash.update([6]); hash.update(minimum.to_be_bytes()); hash.update(maximum.to_be_bytes());
                 }
                 Kind::Number { integer } => hash.update([3, u8::from(*integer)]),
@@ -284,7 +285,7 @@ impl JsonProgram {
                 else { bytes.extend(std::iter::repeat_n(b'a', *min_chars)); }
                 bytes.push(b'"');
             }
-            Kind::BoundedInteger { minimum, maximum } =>
+            Kind::BoundedInteger { minimum, maximum, .. } =>
                 bytes.extend_from_slice(0_i128.clamp(*minimum, *maximum).to_string().as_bytes()),
             Kind::Number { .. } => bytes.push(b'0'),
             Kind::Literals(values) => {
@@ -409,9 +410,9 @@ fn build(schema: &SchemaNode, nodes: &mut Vec<Node>,
                 Kind::String { max_bytes: *max_bytes, min_chars: *min_chars, max_chars, verbatim }
             }
         }
-        SchemaNode::BoundedInteger { minimum, maximum, allowed } => match allowed {
+        SchemaNode::BoundedInteger { minimum, maximum, step, allowed } => match allowed {
             Some(values) => literals(values),
-            None => Kind::BoundedInteger { minimum: *minimum, maximum: *maximum },
+            None => Kind::BoundedInteger { minimum: *minimum, maximum: *maximum, step: *step },
         },
         SchemaNode::Number { integer, allowed } => match allowed {
             Some(values) => literals(values), None => Kind::Number { integer: *integer },
@@ -439,7 +440,7 @@ fn build(schema: &SchemaNode, nodes: &mut Vec<Node>,
             } else { *min_chars };
             body.checked_add(2).ok_or_else(|| resource("minimum string output overflow"))?
         }
-        Kind::BoundedInteger { minimum, maximum } => 0_i128.clamp(*minimum, *maximum).to_string().len(),
+        Kind::BoundedInteger { minimum, maximum, .. } => 0_i128.clamp(*minimum, *maximum).to_string().len(),
         Kind::Number { .. } => 1,
         Kind::Literals(values) => values.iter().map(Vec::len).min().ok_or_else(|| invalid("empty scalar language"))?,
     };
@@ -720,7 +721,7 @@ impl<'a> JsonState<'a> {
                     let prefix = &bytes[..=len];
                     let tail = match self.program.nodes[node].kind {
                         Kind::Number { integer } => number_tail(prefix, integer),
-                        Kind::BoundedInteger { minimum, maximum } => integer_range_tail(prefix, minimum, maximum),
+                        Kind::BoundedInteger { minimum, maximum, step } => integer_range_tail(prefix, minimum, maximum, step.get()),
                         _ => unreachable!("number frame"),
                     };
                     let Some(tail) = tail else { return false; };
@@ -746,7 +747,7 @@ impl ByteState for JsonState<'_> {
 /// For k appended digits the magnitudes form one interval
 /// [prefix * 10^k, (prefix + 1) * 10^k - 1]. At most 20 lengths can intersect
 /// the 64-bit output domain, independent of the width of the declared range.
-fn integer_range_tail(bytes: &[u8], minimum: i128, maximum: i128) -> Option<usize> {
+fn integer_range_tail(bytes: &[u8], minimum: i128, maximum: i128, step: u128) -> Option<usize> {
     let (digits, low, high) = if let Some(digits) = bytes.strip_prefix(b"-") {
         if minimum >= 0 { return None; }
         (digits, (-maximum).max(1) as u128, (-minimum) as u128)
@@ -756,7 +757,8 @@ fn integer_range_tail(bytes: &[u8], minimum: i128, maximum: i128) -> Option<usiz
     };
     if digits.is_empty() {
         // The sole reachable empty magnitude follows a minus sign.
-        return Some(low.ilog10() as usize + 1);
+        let first = if step == 1 { low } else { low.div_ceil(step) * step };
+        return (first <= high).then(|| first.ilog10() as usize + 1);
     }
     if digits[0] == b'0' {
         return (digits.len() == 1 && low == 0).then_some(0);
@@ -769,13 +771,18 @@ fn integer_range_tail(bytes: &[u8], minimum: i128, maximum: i128) -> Option<usiz
     }
     let mut last = first;
     let mut remaining = 0;
-    while last < low {
+    loop {
+        // The first grid point at or above the prefix interval must
+        // also fit its upper end. Checking only interval overlap can
+        // admit a prefix whose every numeric completion misses the grid.
+        let start = first.max(low);
+        let candidate = if step == 1 { start } else { start.div_ceil(step) * step };
+        if candidate <= last.min(high) { return Some(remaining); }
         first *= 10;
         if first > high { return None; }
         last = last * 10 + 9;
         remaining += 1;
     }
-    Some(remaining)
 }
 
 // The finite canonical number language is: i64/u64 integers, or normalized
@@ -1036,6 +1043,74 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn integer_multiple_prefixes_match_the_complete_finite_language() {
+        for (minimum, maximum, divisor, step) in [
+            (-108, -9, "1.2", 6), (-24, 104, "0.375", 3), (91, 180, "17", 17),
+            (-5, 15, "2.5", 5), (-8, 8, "2e-3", 1), (1, 5, "7", 7),
+        ] {
+            let schema = format!(r#"{{"type":"array","minItems":1,"maxItems":1,"items":{{"type":"integer","minimum":{minimum},"maximum":{maximum},"multipleOf":{divisor}}}}}"#);
+            let all: Vec<_> = (minimum..=maximum).filter(|n| n % step == 0).map(|n| format!("[{n}]")).collect();
+            for cap in 3..=6 {
+                let limits = CompileLimits { max_output_bytes: cap, ..CompileLimits::default() };
+                let fitting: Vec<_> = all.iter().filter(|value| value.len() <= cap).collect();
+                let runtime = JsonProgram::compile(&schema, limits);
+                let declaration = compile_json_schema(&schema, limits);
+                if fitting.is_empty() {
+                    assert!(runtime.is_err() && declaration.is_err()); continue;
+                }
+                let runtime = runtime.unwrap();
+                let declaration = declaration.unwrap();
+                for sample in [runtime.sample_json().unwrap(), declaration.sample_json().unwrap()] {
+                    assert!(fitting.contains(&&sample));
+                }
+                for n in (minimum - 2)..=(maximum + 2) {
+                    let candidate = format!("[{n}]");
+                    let expected = fitting.contains(&&candidate);
+                    assert_eq!(accepts(&runtime, &candidate), expected);
+                    assert_eq!(runtime.validate_json(&candidate).is_ok(), expected);
+                    assert_eq!(declaration.validate_json(&candidate).is_ok(), expected);
+                    for end in 1..=candidate.len() {
+                        let prefix = &candidate[..end];
+                        assert_eq!(runtime.initial_state().consume_bytes(prefix.as_bytes()),
+                            fitting.iter().any(|s| s.starts_with(prefix)), "{schema} {cap} {prefix}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn integer_multiple_of_preserves_extreme_decimals_enum_intersections_and_null() {
+        for (divisor, good, bad) in [
+            ("9007199254740993", "9007199254740993", "9007199254740992"),
+            ("18446744073709551615", "18446744073709551615", "18446744073709551614"),
+            ("9223372036854775808", "-9223372036854775808", "-9223372036854775807"),
+            ("1e308", "0", "18446744073709551615"), ("3e-308", "-6", "-7"),
+            ("3.125", "-25", "-24"),
+        ] {
+            let schema = format!(r#"{{"type":"integer","multipleOf":{divisor}}}"#);
+            let runtime = program(&schema);
+            assert!(accepts(&runtime, good));
+            assert!(runtime.validate_json(&format!("{good}.0")).is_ok());
+            assert!(!accepts(&runtime, bad));
+            assert!(runtime.validate_json(bad).is_err());
+        }
+        let e = program(r#"{"type":["null","integer"],"multipleOf":3,"enum":[null,1,3,6,7]}"#);
+        for text in ["null","3","6"] { assert!(accepts(&e, text)); }
+        for text in ["0","1","7","9"] { assert!(!accepts(&e, text)); }
+        let only_null = program(r#"{"type":["null","integer"],"exclusiveMinimum":0,"maximum":3,"multipleOf":10}"#);
+        assert_eq!(only_null.sample_json().unwrap(), "null");
+        assert!(!accepts(&only_null, "0"));
+        for divisor in ["false","0","-0.0","-1","null"] {
+            let schema = format!(r#"{{"type":"integer","multipleOf":{divisor}}}"#);
+            assert_eq!(JsonProgram::compile(&schema, CompileLimits::default()).unwrap_err().pointer(), "/multipleOf");
+        }
+        let bounded = |d| program(&format!(r#"{{"type":"integer","minimum":0,"maximum":30,"multipleOf":{d}}}"#));
+        assert_eq!(bounded("2.50").sampling_digest(), bounded("5").sampling_digest());
+        assert_ne!(bounded("3").sampling_digest(), bounded("5").sampling_digest());
     }
 
     #[test]

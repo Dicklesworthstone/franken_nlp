@@ -280,6 +280,26 @@ impl ExactDecimal {
         self.sign == 0
     }
 
+    /// For a positive decimal p/q in lowest terms, an integer is a
+    /// multiple of p/q exactly when it is divisible by p. The denominator
+    /// is a power of ten before reduction, even for scientific notation.
+    pub(crate) fn integer_multiple_step(&self) -> Option<std::num::NonZeroU128> {
+        if self.sign <= 0 { return None; }
+        let mut numerator = self.coefficient;
+        if self.exponent >= 0 {
+            numerator = numerator.saturating_mul(10_u128.saturating_pow(self.exponent as u32));
+        } else {
+            for factor in [2, 5] {
+                for _ in 0..self.exponent.unsigned_abs() {
+                    if !numerator.is_multiple_of(factor) { break; }
+                    numerator /= factor;
+                }
+            }
+        }
+        // Larger positive spacings all admit only zero in the integer domain.
+        std::num::NonZeroU128::new(numerator.min(u128::from(u64::MAX) + 1))
+    }
+
     /// Round a schema endpoint toward the interior of an inclusive integer
     /// interval. The i128 saturation sentinels lie outside the output domain
     /// (i64::MIN..=u64::MAX), so clipping them later is exact.

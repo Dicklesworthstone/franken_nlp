@@ -270,7 +270,7 @@ fn validate_node(
             }
             ensure_allowed(allowed.as_deref(), value, pointer)
         }
-        SchemaNode::BoundedInteger { minimum, maximum, allowed } => {
+        SchemaNode::BoundedInteger { minimum, maximum, step, allowed } => {
             use super::json::IntegerValue;
             let JsonValue::Number(number) = value else {
                 return Err(type_error(pointer, "integer", value));
@@ -279,8 +279,8 @@ fn validate_node(
                 IntegerValue::Signed(value) => i128::from(value),
                 IntegerValue::Unsigned(value) => i128::from(value),
             });
-            if !integer.is_some_and(|n| (*minimum..=*maximum).contains(&n)) {
-                return Err(ValidationError::constraint(pointer, "integer within inclusive schema bounds"));
+            if !integer.is_some_and(|n| (*minimum..=*maximum).contains(&n) && n.unsigned_abs().is_multiple_of(step.get())) {
+                return Err(ValidationError::constraint(pointer, "integer within bounds and divisible by the declared spacing"));
             }
             ensure_allowed(allowed.as_deref(), value, pointer)
         }

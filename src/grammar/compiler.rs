@@ -9,7 +9,7 @@ mod local_defs;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::schema::{
-    IntegerValue, JsonValue, ScalarValue, SchemaError, escape_json_string, parse_json,
+    ExactDecimal, IntegerValue, JsonValue, ScalarValue, SchemaError, escape_json_string, parse_json,
     pointer_index, pointer_key,
 };
 
@@ -96,6 +96,8 @@ pub enum SchemaNode {
     BoundedInteger {
         minimum: i128,
         maximum: i128,
+        /// Positive spacing between representable integers. Endpoints lie on this grid.
+        step: std::num::NonZeroU128,
         allowed: Option<Vec<ScalarValue>>,
     },
     Boolean {
@@ -257,7 +259,7 @@ struct EnumTrie {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct CanonicalNumberLexer {
     integer_only: bool,
-    integer_bounds: Option<(i128, i128)>,
+    integer_interval: Option<(i128, i128, std::num::NonZeroU128)>,
     maximum_significant_digits: usize,
     minimum_adjusted_exponent: i32,
     maximum_adjusted_exponent: i32,
@@ -375,6 +377,7 @@ const SUPPORTED_KEYWORDS: &[&str] = &[
     "maximum",
     "exclusiveMinimum",
     "exclusiveMaximum",
+    "multipleOf",
     "x-fnlp-source",
 ];
 
@@ -420,7 +423,7 @@ fn compile_node(
             reason: "type array must contain null and exactly one other supported type".to_owned() }),
     };
     if schema_type != SchemaType::Integer {
-        for key in ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"] {
+        for key in ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"] {
             if object.contains_key(key) {
                 return Err(SchemaError::UnsupportedKeyword {
                     pointer: pointer_key(pointer, key), keyword: key.to_owned(),
@@ -650,27 +653,43 @@ fn compile_typed_node(object: &BTreeMap<String, JsonValue>, pointer: &str, limit
         }
         SchemaType::Number | SchemaType::Integer => {
             reject_irrelevant(object, pointer, &[
-                "type", "enum", "const", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
+                "type", "enum", "const", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
             ])?;
             if schema_type == SchemaType::Integer {
-                let (minimum, maximum) = integer_interval(object, pointer)?;
+                let (mut minimum, mut maximum) = integer_interval(object, pointer)?;
+                let step = match object.get("multipleOf") {
+                    None => std::num::NonZeroU128::MIN,
+                    Some(value) => value.as_number().and_then(ExactDecimal::integer_multiple_step)
+                        .ok_or_else(|| SchemaError::InvalidSchema {
+                            pointer: pointer_key(pointer, "multipleOf"),
+                            reason: "multipleOf requires a positive bounded decimal".to_owned(),
+                        })?,
+                };
+                // Clip to the first and last grid points. Declared endpoints
+                // outside the 64-bit domain can already make the interval empty.
+                if minimum <= maximum {
+                    let spacing = step.get() as i128;
+                    minimum += (-minimum).rem_euclid(spacing);
+                    maximum -= maximum.rem_euclid(spacing);
+                }
                 if minimum > maximum {
                     if null_allowed { return Ok(SchemaNode::Null { allowed: None }); }
                     return Err(SchemaError::InvalidSchema { pointer: pointer.to_owned(),
                         reason: "no representable integer satisfies the declared bounds".to_owned() });
                 }
-                if minimum != i64::MIN as i128 || maximum != u64::MAX as i128 {
+                if step.get() != 1 || minimum != i64::MIN as i128 || maximum != u64::MAX as i128 {
                     let mut allowed = allowed;
                     if let Some(values) = &mut allowed {
                         values.retain(|value| matches!(value, ScalarValue::Number(n) if n.integer_value()
-                            .is_some_and(|i| (minimum..=maximum).contains(&i.canonical_spelling()))));
+                            .is_some_and(|i| (minimum..=maximum).contains(&i.canonical_spelling())
+                                && i.canonical_spelling().unsigned_abs().is_multiple_of(step.get()))));
                         if values.is_empty() {
                             if null_allowed { return Ok(SchemaNode::Null { allowed: None }); }
                             return Err(SchemaError::InvalidSchema { pointer: pointer.to_owned(),
                                 reason: "no enum/const value satisfies the integer bounds".to_owned() });
                         }
                     }
-                    return Ok(SchemaNode::BoundedInteger { minimum, maximum, allowed });
+                    return Ok(SchemaNode::BoundedInteger { minimum, maximum, step, allowed });
                 }
             }
             Ok(SchemaNode::Number {
@@ -1191,8 +1210,8 @@ fn build_node(
             } else {
                 automaton.number_lexers.push(CanonicalNumberLexer {
                     integer_only: !matches!(node, SchemaNode::Number { integer: false, .. }),
-                    integer_bounds: match node {
-                        SchemaNode::BoundedInteger { minimum, maximum, .. } => Some((*minimum, *maximum)),
+                    integer_interval: match node {
+                        SchemaNode::BoundedInteger { minimum, maximum, step, .. } => Some((*minimum, *maximum, *step)),
                         _ => None,
                     },
                     maximum_significant_digits: super::schema::MAX_SIGNIFICANT_DECIMAL_DIGITS,
@@ -1320,11 +1339,12 @@ fn validate_node(node: &SchemaNode, value: &JsonValue, pointer: &str) -> Result<
                 pointer,
             )?;
         }
-        SchemaNode::BoundedInteger { minimum, maximum, allowed } => {
+        SchemaNode::BoundedInteger { minimum, maximum, step, allowed } => {
             let number = value.as_number().ok_or_else(|| expected_type(pointer, "integer", value.kind_name()))?;
-            if !number.integer_value().is_some_and(|n| (*minimum..=*maximum).contains(&n.canonical_spelling())) {
+            if !number.integer_value().is_some_and(|n| (*minimum..=*maximum).contains(&n.canonical_spelling())
+                && n.canonical_spelling().unsigned_abs().is_multiple_of(step.get())) {
                 return Err(SchemaError::Validation { pointer: pointer.to_owned(),
-                    reason: "integer outside declared bounds".to_owned() });
+                    reason: "integer outside declared range or multipleOf grid".to_owned() });
             }
             validate_allowed(allowed.as_deref(), ScalarValue::Number(number.clone()), pointer)?;
         }
