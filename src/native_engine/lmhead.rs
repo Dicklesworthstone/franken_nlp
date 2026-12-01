@@ -26,8 +26,12 @@ pub fn export_logits_f32(
 /// Deterministic first-index-wins greedy argmax over exported f32 logits.
 #[must_use]
 pub fn greedy_argmax(logits: &[f32]) -> Option<usize> {
+    greedy_argmax_rows(logits.iter().copied())
+}
+
+pub(crate) fn greedy_argmax_rows(logits: impl Iterator<Item = f32>) -> Option<usize> {
     let mut best: Option<(usize, f32)> = None;
-    for (index, logit) in logits.iter().copied().enumerate() {
+    for (index, logit) in logits.enumerate() {
         let replaces_best = match best {
             None => true,
             Some((_, current)) => logit.total_cmp(&current).is_gt(),

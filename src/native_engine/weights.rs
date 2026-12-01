@@ -1,6 +1,6 @@
 //! Shape-checked bf16 model-weight primitives for the reference profile.
 
-use super::tensor::{Bf16, cast_f32_to_bf16};
+use super::tensor::Bf16;
 
 /// A row-major bf16 matrix with no implicit bias vector.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -94,23 +94,29 @@ impl Bf16Matrix {
         &self,
         input: &[Bf16],
     ) -> Result<Vec<Bf16>, WeightShapeError> {
+        Ok(self.projected_rows(input)?.collect())
+    }
+
+    /// Iterate in vocabulary/matrix order and narrow each completed f32 dot
+    /// product once. A streaming consumer can discard the row immediately.
+    pub(crate) fn projected_rows<'a>(&'a self, input: &'a [Bf16])
+        -> Result<impl ExactSizeIterator<Item = Bf16> + 'a, WeightShapeError> {
         if input.len() != self.columns {
             return Err(WeightShapeError::ProjectionInput {
                 expected: self.columns,
                 actual: input.len(),
             });
         }
-        let output = self
-            .values
-            .chunks_exact(self.columns)
-            .map(|row| {
-                row.iter()
-                    .zip(input)
-                    .map(|(weight, activation)| weight.to_f32() * activation.to_f32())
-                    .sum::<f32>()
-            })
-            .collect::<Vec<_>>();
-        Ok(cast_f32_to_bf16(&output))
+        // Construction checked rows * columns. Indexing by row also gives a
+        // well-defined empty dot product for a zero-width diagnostic matrix.
+        Ok((0..self.rows).map(move |index| {
+            let start = index * self.columns;
+            let accumulator = self.values[start..start + self.columns].iter()
+                .zip(input)
+                .map(|(weight, activation)| weight.to_f32() * activation.to_f32())
+                .sum::<f32>();
+            Bf16::from_f32(accumulator)
+        }))
     }
 
     /// Pinned `lm_head` operation result widened for the f32 logit boundary.
@@ -123,23 +129,6 @@ impl Bf16Matrix {
         &self,
         input: &[Bf16],
     ) -> Result<Vec<f32>, WeightShapeError> {
-        if input.len() != self.columns {
-            return Err(WeightShapeError::ProjectionInput {
-                expected: self.columns,
-                actual: input.len(),
-            });
-        }
-        Ok(self
-            .values
-            .chunks_exact(self.columns)
-            .map(|row| {
-                let accumulator = row
-                    .iter()
-                    .zip(input)
-                    .map(|(weight, activation)| weight.to_f32() * activation.to_f32())
-                    .sum::<f32>();
-                Bf16::from_f32(accumulator).to_f32()
-            })
-            .collect())
+        Ok(self.projected_rows(input)?.map(|row| row.to_f32()).collect())
     }
 }

@@ -608,6 +608,25 @@ impl HfBf16EagerEngine {
         }
     }
 
+    /// Run the raw greedy decision without L2 taps. When raw logprob is
+    /// requested the caller needs every row for the full-vocabulary normalizer.
+    /// Otherwise consume logits directly from the same ordered BF16 projection.
+    pub(crate) fn advance_greedy(&mut self, token: u32, capture_logits: bool)
+        -> Result<(usize, Option<Vec<f32>>), HfBf16EagerError> {
+        let position = self.sequence_len()?;
+        let hidden = self.forward_at(token, position, None)?;
+        let head = &self.weights.lm_head;
+        if capture_logits {
+            let logits = export_logits_f32(&hidden, head)?;
+            let token = greedy_argmax(&logits).ok_or(HfBf16EagerError::EmptyLogits)?;
+            Ok((token, Some(logits)))
+        } else {
+            let rows = head.projected_rows(&hidden)?.map(|row| row.to_f32());
+            let token = super::lmhead::greedy_argmax_rows(rows).ok_or(HfBf16EagerError::EmptyLogits)?;
+            Ok((token, None))
+        }
+    }
+
     fn forward_at(&mut self, token_id: u32, position: usize, taps: Option<&mut EagerTaps>)
         -> Result<Vec<Bf16>, HfBf16EagerError> {
         let token = usize::try_from(token_id).map_err(|_| HfBf16EagerError::TokenOutOfRange {
@@ -895,6 +914,29 @@ mod generation_forward_tests {
         let mut reference = small_engine();
         assert_eq!(engine.decode(4).unwrap().logits, reference.decode(4).unwrap().logits);
         assert_eq!(engine.attention_scratch.as_ptr(), scratch_address);
+    }
+
+    #[test]
+    fn raw_greedy_matches_traced_prefill_and_feedback_with_or_without_logprobs() {
+        let mut reference = small_engine();
+        let mut streaming = reference.clone();
+        let mut capturing = reference.clone();
+        for (position, token) in [2, 4, 3].into_iter().enumerate() {
+            let expected = reference.decode(token).unwrap();
+            if position == 0 {
+                assert!(streaming.advance_for_selection(token, false).unwrap().is_none());
+                assert!(capturing.advance_for_selection(token, false).unwrap().is_none());
+            } else {
+                assert_eq!(streaming.advance_greedy(token, false), Ok((expected.greedy_token, None)));
+                assert_eq!(capturing.advance_greedy(token, true), Ok((expected.greedy_token, Some(expected.logits))));
+            }
+            for slot in 0..KV_SLOT_COUNT {
+                for engine in [&streaming, &capturing] {
+                    assert_eq!(engine.kv_cache.key_at(slot, position), reference.kv_cache.key_at(slot, position));
+                    assert_eq!(engine.kv_cache.value_at(slot, position), reference.kv_cache.value_at(slot, position));
+                }
+            }
+        }
     }
 
     #[test]

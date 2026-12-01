@@ -609,26 +609,20 @@ pub fn greedy_decode_with_hooks<D: DecodeByteDecoder, S: DecodeEventSink, C: Dec
         return Ok(output);
     }
 
-    // The oracle's `prefill` intentionally collects every trace. Generation
-    // instead releases each intermediate forward before computing the next.
-    let (mut selected, mut selected_logprob) = {
-        let forward = match prefill_last(prompt_token_ids, control, |token| {
-            engine.decode(token).map_err(DecodeError::from)
-        })? {
-            PrefillOutcome::Complete(forward) => forward,
-            PrefillOutcome::Cancelled(kind) => {
-                output.finish_reason = DecodeFinishReason::Cancelled;
-                output.cancellation = Some(kind);
-                return Ok(output);
-            }
-        };
-        let selected = checked_greedy_token(forward.greedy_token)?;
-        let logprob = if params.capture_logprobs {
-            Some(full_vocabulary_logprob(&forward.logits, selected)?)
+    let (mut selected, mut selected_logprob) = match prefill_last(prompt_token_ids, control, |token, last| {
+        if last {
+            greedy_decision(engine, token, params.capture_logprobs).map(Some)
         } else {
-            None
-        };
-        (selected, logprob)
+            let _ = engine.advance_for_selection(token, false)?;
+            Ok(None)
+        }
+    })? {
+        PrefillOutcome::Complete(selection) => selection.ok_or(HfBf16EagerError::EmptyLogits)?,
+        PrefillOutcome::Cancelled(kind) => {
+            output.finish_reason = DecodeFinishReason::Cancelled;
+            output.cancellation = Some(kind);
+            return Ok(output);
+        }
     };
 
     let mut marker_consumed = false;
@@ -652,14 +646,16 @@ pub fn greedy_decode_with_hooks<D: DecodeByteDecoder, S: DecodeEventSink, C: Dec
             return Ok(output);
         }
 
-        let forward = engine.decode(selected)?;
-        selected = checked_greedy_token(forward.greedy_token)?;
-        selected_logprob = if params.capture_logprobs {
-            Some(full_vocabulary_logprob(&forward.logits, selected)?)
-        } else {
-            None
-        };
+        (selected, selected_logprob) = greedy_decision(engine, selected, params.capture_logprobs)?;
     }
+}
+
+fn greedy_decision(engine: &mut HfBf16EagerEngine, token: u32, capture_logprobs: bool)
+    -> Result<(u32, Option<f32>), DecodeError> {
+    let (selected, logits) = engine.advance_greedy(token, capture_logprobs)?;
+    let selected = checked_greedy_token(selected)?;
+    let score = logits.as_deref().map(|rows| full_vocabulary_logprob(rows, selected)).transpose()?;
+    Ok((selected, score))
 }
 
 /// Returns false only when the proposed bytes do not fit. All three
