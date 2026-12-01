@@ -1,6 +1,5 @@
-//! Heap-backed top-k for widths beyond the stack sampler. Every legal row
-//! competes in original token coordinates. Both buffers are admitted up front
-//! and reused across steps, including after a cancelled selection.
+//! Top-k conditioned draws in original token coordinates. Narrow ranks fit
+//! on the stack; wider heaps reuse admitted rank storage across decode steps.
 
 use std::collections::BinaryHeap;
 
@@ -19,17 +18,42 @@ impl PartialEq for Entry {
 }
 impl Eq for Entry {}
 
+// Initially the processed logit, then its softmax numerator. The original
+// ID stays attached as both top-k paths consume these rows in rank order.
+#[derive(Clone, Copy, Default)]
+struct DrawRow { token_id: usize, value: f64 }
+
+impl From<RankedToken> for DrawRow {
+    fn from(token: RankedToken) -> Self {
+        Self { token_id: token.token_id, value: f64::from(token.logit) }
+    }
+}
+
+impl TopK {
+    pub(crate) fn select_top_p_with_control<C: DecodeStepControl + ?Sized>(&self, top_p: f64,
+        uniform: f64, control: &mut C, step: usize) -> Result<usize, SamplerError> {
+        let mut polls = SamplingCheckpoints::new(control, step);
+        polls.checkpoint()?;
+        let mut stack = [DrawRow::default(); MAX_TOP_K];
+        let rows = &mut stack[..self.as_slice().len()];
+        for (row, token) in rows.iter_mut().zip(self.as_slice().iter().rev()) {
+            *row = DrawRow::from(*token);
+        }
+        draw_from_top(rows, top_p, uniform, &mut polls)
+    }
+}
+
 pub(crate) struct WideTopK {
     width: usize,
     // The worst retained token is at the root.
     heap: BinaryHeap<Entry>,
     // Popping the heap fills this buffer from worst to best.
-    ranked: Vec<RankedToken>,
+    ranked: Vec<DrawRow>,
 }
 
 impl WideTopK {
     pub(crate) fn workspace_bytes(width: usize) -> Option<u64> {
-        u64::try_from(width).ok()?.checked_mul((size_of::<Entry>() + size_of::<RankedToken>()) as u64)
+        u64::try_from(width).ok()?.checked_mul((size_of::<Entry>() + size_of::<DrawRow>()) as u64)
     }
 
     pub(crate) fn new(width: usize) -> Result<Self, SamplerError> {
@@ -60,47 +84,87 @@ impl WideTopK {
         polls.checkpoint()?;
         while let Some(entry) = self.heap.pop() {
             polls.visit()?;
-            self.ranked.push(entry.0);
+            self.ranked.push(DrawRow::from(entry.0));
         }
-        let best = self.ranked.last().ok_or(SamplerError::EmptyLogits)?;
-        let weight = |token: &RankedToken| (f64::from(token.logit) - f64::from(best.logit)).exp();
-        // Top-k conditions first. Both sums traverse rank order, as they do
-        // for the stack heap, including original-ID tie breaks and p=1.
-        let mut normalizer = 0.0;
-        for token in self.ranked.iter().rev() {
-            polls.visit()?;
-            normalizer += weight(token);
-        }
-        let mut retained = self.ranked.len();
-        let mut mass = 1.0;
-        if top_p < 1.0 {
-            mass = 0.0;
-            retained = 0;
-            for token in self.ranked.iter().rev() {
-                polls.visit()?;
-                mass += weight(token) / normalizer;
-                retained += 1;
-                if mass >= top_p { break; }
-            }
-        }
-        let mut cumulative = 0.0;
-        let mut selected = self.ranked[self.ranked.len() - retained].token_id;
-        for token in self.ranked.iter().rev().take(retained) {
-            polls.visit()?;
-            cumulative += (weight(token) / normalizer) / mass;
-            if uniform < cumulative {
-                selected = token.token_id;
-                break;
-            }
-        }
-        polls.checkpoint()?;
-        Ok(selected)
+        draw_from_top(&mut self.ranked, top_p, uniform, &mut polls)
     }
+}
+
+// The physical rows run worst to best. Keep every floating-point sum in best
+// to worst order. p=1 samples the normalized weights directly, while a
+// truncated nucleus renormalizes by its exact crossing mass.
+fn draw_from_top<C: DecodeStepControl + ?Sized>(rows: &mut [DrawRow], top_p: f64,
+    uniform: f64, polls: &mut SamplingCheckpoints<'_, C>) -> Result<usize, SamplerError> {
+    let maximum = rows.last().ok_or(SamplerError::EmptyLogits)?.value;
+    if !(top_p > 0.0 && top_p <= 1.0) { return Err(SamplerError::InvalidTopP); }
+    validate_uniform(uniform)?;
+    let mut normalizer = 0.0;
+    for row in rows.iter_mut().rev() {
+        polls.visit()?;
+        row.value = (row.value - maximum).exp();
+        normalizer += row.value;
+    }
+    let mut retained = rows.len();
+    let mut mass = 1.0;
+    if top_p < 1.0 {
+        mass = 0.0;
+        retained = 0;
+        for row in rows.iter().rev() {
+            polls.visit()?;
+            mass += row.value / normalizer;
+            retained += 1;
+            if mass >= top_p { break; }
+        }
+    }
+    let mut cumulative = 0.0;
+    let mut selected = rows[rows.len() - retained].token_id;
+    for row in rows.iter().rev().take(retained) {
+        polls.visit()?;
+        cumulative += (row.value / normalizer) / mass;
+        if uniform < cumulative {
+            selected = row.token_id;
+            break;
+        }
+    }
+    polls.checkpoint()?;
+    Ok(selected)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ranked_draw_matches_reference_at_conditional_cdf_boundaries() {
+        struct Continue;
+        impl DecodeStepControl for Continue {
+            fn checkpoint(&mut self, _: usize) -> Option<DecodeCancellationKind> { None }
+        }
+        let logits = [-1000.0, -0.0, 0.0, 3.0, -5.0, 3.0, 2.0, -1000.0, -1.0];
+        let top = TopK::select(&logits, logits.len()).unwrap();
+        let ranked: Vec<_> = top.as_slice().iter().map(|entry| entry.logit()).collect();
+        for p in [0.000001, 0.5, 0.95, 1.0] {
+            let reference = Nucleus::exact_top_p(&ranked, p).unwrap();
+            let mut probes = vec![0.0, f64::from_bits(1.0_f64.to_bits() - 1)];
+            let mut cdf = 0.0;
+            for entry in reference.as_slice() {
+                cdf += if p == 1.0 { entry.probability() } else { entry.probability() / reference.cutoff_mass() };
+                if cdf > 0.0 && cdf < 1.0 {
+                    probes.push(f64::from_bits(cdf.to_bits() - 1));
+                    probes.push(cdf);
+                }
+            }
+            for u in probes {
+                let expected = if p == 1.0 { top.select_uniform(u).unwrap() } else {
+                    top.as_slice()[reference.select_uniform(u).unwrap()].token_id()
+                };
+                assert_eq!(top.select_top_p_with_control(p, u, &mut Continue, 0), Ok(expected));
+                let mut wide = WideTopK::new(logits.len()).unwrap();
+                for (id, &logit) in logits.iter().enumerate() { wide.offer(id as u32, logit); }
+                assert_eq!(wide.select(p, u, &mut Continue, 0), Ok(expected));
+            }
+        }
+    }
 
     #[test]
     fn cancellation_during_ranking_does_not_contaminate_the_next_step() {

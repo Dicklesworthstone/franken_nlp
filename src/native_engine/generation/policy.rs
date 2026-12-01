@@ -1,7 +1,10 @@
 //! Ordered processor stack and the existing pinned top-k/nucleus sampler.
 use super::*;
-use crate::native_engine::sampler::{DrawAddress, MAX_TOP_K, Nucleus, NucleusToken, TopK, WideTopK,
+use crate::native_engine::sampler::{DrawAddress, MAX_TOP_K, NucleusToken, TopK, WideTopK,
     SamplerError, SamplingCheckpoints, addressed_uniform, sample_nucleus_rows};
+
+#[cfg(test)]
+use crate::native_engine::sampler::Nucleus;
 
 pub(super) fn validate(p: &GenerationOptions, limits: GenerationLimits) -> Result<(), GenerationError> {
     if p.max_new_tokens == 0 || p.max_new_tokens > limits.max_new_tokens || p.min_new_tokens > p.max_new_tokens
@@ -57,7 +60,7 @@ pub(super) fn generation_workspace_bytes(p: &GenerationOptions) -> Result<u64, G
         per_row += size_of::<NucleusToken>();
     }
     // The fixed allowance covers the bounded top-k heap, ranked copy and
-    // at most MAX_TOP_K restricted nucleus entries on the stack-heap path.
+    // at most MAX_TOP_K conditional draw rows on the stack.
     (NANBEIGE_VOCAB_SIZE as u64).checked_mul(per_row as u64)
         .and_then(|bytes| bytes.checked_add(WideTopK::workspace_bytes(wide_top_k(p))?))
         .and_then(|bytes| bytes.checked_add(4096)).ok_or(GenerationError::Limit("sampler accounting"))
@@ -226,7 +229,7 @@ impl Workspace {
                 if top_k.is_some() {
                     let ranked = self.bounded_top.ranked_copy();
                     if ranked.as_slice().is_empty() { return Err(GenerationError::NoLegalToken); }
-                    let id = select_from_top(&ranked, p, uniform, control, step)?;
+                    let id = ranked.select_top_p_with_control(p, uniform, control, step).map_err(sampler_error)?;
                     return u32::try_from(id).map_err(|_| GenerationError::InvalidLogits);
                 }
                 if self.nucleus_rows.is_empty() { return Err(GenerationError::NoLegalToken); }
@@ -249,18 +252,6 @@ fn processor_scales(p: &GenerationOptions) -> (f64, f64) {
         GenerationSampling::Seeded { temperature_milli, .. } => f64::from(*temperature_milli) / 1000.0 };
     (repetition, temperature)
 }
-fn select_from_top<C: DecodeStepControl + ?Sized>(top: &TopK, p: f64, u: f64,
-    control: &mut C, step: usize) -> Result<usize, GenerationError> {
-    checkpoint(control, step)?;
-    if p == 1.0 { return top.select_uniform(u).map_err(sampler_error); }
-    let entries = top.as_slice();
-    let mut restricted = [0.0_f32; MAX_TOP_K];
-    for (index, token) in entries.iter().enumerate() { restricted[index] = token.logit(); }
-    let index = Nucleus::exact_top_p_with_control(&restricted[..entries.len()], p, control, step)
-        .and_then(|n| n.select_uniform_with_control(u, control, step)).map_err(sampler_error)?;
-    Ok(entries[index].token_id())
-}
-
 pub(super) fn sampler_error(error: SamplerError) -> GenerationError {
     match error {
         SamplerError::Allocation => GenerationError::Allocation,
@@ -277,7 +268,13 @@ impl DecodeStepControl for Continue {
 #[cfg(test)]
 fn select_uniform(logits: &[f32], top_k: Option<usize>, p: f64, u: f64) -> Result<usize, GenerationError> {
     match top_k {
-        Some(k) => select_from_top(&TopK::select(logits, k).map_err(sampler_error)?, p, u, &mut Continue, 0),
+        Some(k) => {
+            let top = TopK::select(logits, k).map_err(sampler_error)?;
+            if p == 1.0 { return top.select_uniform(u).map_err(sampler_error); }
+            let restricted: Vec<_> = top.as_slice().iter().map(|token| token.logit()).collect();
+            let index = Nucleus::exact_top_p(&restricted, p).and_then(|n| n.select_uniform(u)).map_err(sampler_error)?;
+            Ok(top.as_slice()[index].token_id())
+        }
         None => Nucleus::exact_top_p(logits, p).and_then(|n| n.select_uniform(u)).map_err(sampler_error),
     }
 }
