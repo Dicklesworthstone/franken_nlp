@@ -280,7 +280,7 @@ impl From<FnlpqReadError> for PullError {
 /// file is an error, never a cache miss that authorizes replacement/download.
 /// The held descriptor is used for both the whole-file hash and checked reader.
 /// Paths and contents must remain stable in the caller-controlled workspace;
-/// observed Unix pathname replacement rejects, but this is not a hostile-root
+/// observed Unix and Windows pathname replacement rejects, but this is not a hostile-root
 /// transaction or an immutability capability.
 ///
 /// The embedding host owns memory admission. The CLI reserves
@@ -712,9 +712,8 @@ fn has_one_file_link(metadata: &Metadata) -> bool {
     }
 }
 
-// These checks detect observed pathname replacement on Unix. Other targets
-// retain the regular-file/length checks and the caller-controlled stable-path
-// premise; metadata comparisons are never claimed as a hostile-root protocol.
+// Unix path metadata includes the device and inode. Windows path metadata may
+// omit identifiers; check_staging_path compares open handles on that target.
 #[cfg(unix)]
 fn same_file_identity(left: &Metadata, right: &Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -742,6 +741,25 @@ fn check_staging_path(file: &File, path: &Path, expected_len: u64) -> Result<(),
     }
     if held.len() != expected_len || named.len() != expected_len {
         return Err(PullError::StagingChanged("staging length changed unexpectedly"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        // Obtain the pathname's identity through a second handle. Opening the
+        // reparse point itself prevents a link from borrowing its target's ID.
+        let named = OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path).and_then(|file| file.metadata()).map_err(|error| PullError::Publish {
+                operation: "inspect named file identity", detail: error.to_string(),
+            })?;
+        let identity = |meta: &Metadata| meta.volume_serial_number().zip(meta.file_index());
+        let held_id = identity(&held).ok_or(PullError::StagingChanged("held file identity unavailable"))?;
+        if !named.is_file() || named.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || named.len() != expected_len || Some(held_id) != identity(&named)
+        {
+            return Err(PullError::StagingChanged("held and named regular files disagree"));
+        }
     }
     Ok(())
 }

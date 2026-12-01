@@ -392,7 +392,7 @@ fn final_cache_verification_preserves_typed_cancellation_before_io_and_during_re
 
 #[cfg(unix)]
 #[test]
-fn final_cache_refuses_symlinks_and_observed_path_replacement() {
+fn final_cache_refuses_symlinks() {
     use std::os::unix::fs::symlink;
     let fixture = Fixture::new("cache-path-identity");
     let request = fixture.request("symlink");
@@ -406,6 +406,14 @@ fn final_cache_refuses_symlinks_and_observed_path_replacement() {
     assert!(matches!(verify_local_release_cache(
         &request.manifest, &request.expected_release_manifest_sha256, &dangling, |_| None,
     ), Err(PullError::ExistingArtifact { .. })));
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn final_cache_refuses_same_byte_path_replacement() {
+    let fixture = Fixture::new("cache-path-replacement");
+    let request = fixture.request("cache");
+    let source = fixture.root.join(LOGICAL_NAME);
     let retained = fixture.root.join("retained-original.fnlpq");
     let mut checkpoints = 0;
     let error = verify_local_release_cache(
@@ -810,6 +818,29 @@ fn final_verification_and_publish_cancellation_leave_complete_unpublished_stagin
         assert!(!request.output.exists());
         assert_eq!(fs::read(&request.staging_output).unwrap(), fixture.artifact);
     }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn same_size_stage_replacement_at_publish_leaves_final_unoccupied() {
+    let fixture = Fixture::new("replaced-at-publish");
+    let request = fixture.request("reconstruct");
+    let retained = fixture.root.join("original-stage");
+    let mut swapped = false;
+    let error = reconstruct_local_release_with_options(
+        &request, &LocalReconstructOptions::default(), |progress| {
+            if progress.phase == LocalReconstructPhase::Publish && !swapped {
+                fs::rename(&request.staging_output, &retained).unwrap();
+                fs::write(&request.staging_output, &fixture.artifact).unwrap();
+                swapped = true;
+            }
+            None
+        },
+    ).expect_err("only the authenticated stage may be linked");
+    assert!(swapped);
+    assert!(matches!(error, PullError::StagingChanged(_)));
+    assert!(!request.output.exists());
+    assert_eq!(fs::read(retained).unwrap(), fixture.artifact);
 }
 
 #[test]

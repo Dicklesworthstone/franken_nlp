@@ -1073,33 +1073,13 @@ fn publish_part(
     Ok(())
 }
 
-// Windows path metadata can omit file IDs. Read both IDs through open
-// handles so a same-size replacement cannot stand in for the verified file.
 fn check_part_path(
     part: usize, held: &File, path: &Path, expected_len: u64,
 ) -> Result<(), NetworkPullError> {
     super::check_staging_path(held, path, expected_len)
         .map_err(|error| NetworkPullError::Staging {
             part, operation: "check-part-path", detail: error.to_string(),
-        })?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        let named = File::open(path).map_err(|error| staging_error(part, "open-for-identity", error))?;
-        let identify = |file: &File| {
-            let metadata = file.metadata().map_err(|error| staging_error(part, "inspect-file-id", error))?;
-            metadata.volume_serial_number().zip(metadata.file_index())
-                .ok_or(NetworkPullError::Staging {
-                    part, operation: "inspect-file-id", detail: "file identity unavailable".to_owned(),
-                })
-        };
-        if identify(held)? != identify(&named)? {
-            return Err(NetworkPullError::Staging {
-                part, operation: "check-part-path", detail: "part pathname changed".to_owned(),
-            });
-        }
-    }
-    Ok(())
+        })
 }
 
 fn staging_error(part: usize, operation: &'static str, error: std::io::Error) -> NetworkPullError {
