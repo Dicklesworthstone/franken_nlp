@@ -366,6 +366,8 @@ struct RobotPlanCommand {
 enum SchemaSubcommand {
     /// Independently validate an existing JSON result and its verbatim source fields.
     Validate(super::schema_validate::Validate),
+    /// Validate an NDJSON corpus against one compiled schema and optional per-record sources.
+    ValidateBatch(super::schema_validate::ValidateBatch),
     /// Compile + resource-check a schema; `-` reads schema JSON from stdin.
     Check {
         #[arg(value_name = "SCHEMA")]
@@ -2704,10 +2706,11 @@ fn run_release_command(command: ReleaseSubcommand) -> ExitCode {
 
 fn run_schema_command_with_reader(
     command: SchemaSubcommand,
-    schema_input: &mut impl Read,
+    schema_input: &mut impl BufRead,
 ) -> ExitCode {
     let (mode, path, document) = match command {
         SchemaSubcommand::Validate(options) => return options.run(schema_input, &mut io::stdout().lock(), &mut io::stderr().lock()),
+        SchemaSubcommand::ValidateBatch(options) => return options.run(schema_input, &mut io::stdout().lock(), &mut io::stderr().lock()),
         SchemaSubcommand::Check { schema, source } => ("check", schema, source),
         SchemaSubcommand::Sample { schema, source } => ("sample", schema, source),
     };

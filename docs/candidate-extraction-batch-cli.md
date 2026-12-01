@@ -125,6 +125,37 @@ failed document makes the process exit nonzero even if the stream was drained
 and emitted `run_complete`. Partial writes/failed flushes poison transport;
 no retry or extra terminal frame is appended to an unknown output prefix.
 
+## Validate a corpus of existing results
+
+Run independent checks against one compiled schema with no model weights. Each
+record carries the original JSON instance in its `text` string. This preserves
+number lexemes and lets the validator catch duplicate keys in the instance.
+Verbatim schemas also require the exact source in `task_args.source` on each
+record. For example, with a root verbatim-string schema:
+
+```sh
+fnlp schema validate-batch quote-schema.json --evidence < checks.ndjson
+```
+
+```jsonl
+{"id":"a","text":"\"Paris\"","task_args":{"source":"Paris and Paris again."}}
+{"id":"b","text":"\"Paris\"","task_args":{"source":"London."}}
+```
+
+The first check returns `valid: true` with both original byte and scalar spans.
+The second returns `valid: false` with reason `verbatim_value_absent`.
+A mismatch against the structural schema returns reason `schema_constraint`.
+Omit `--evidence` to check membership without retaining or emitting spans.
+
+The ordered batch protocol emits a `doc` for each completed verdict and a
+`doc_error` for malformed or over-limit inputs. Both positive and negative
+verdicts count toward `summary.succeeded`. Check `result.valid` for each
+document. Explicit flushes allow caller-ID reuse and retain the invocation's
+remaining byte, request and checkpoint budgets. A complete run ends with
+`run_complete`; a terminal refusal emits `run_error` when the sink is usable.
+After EOF, exit code 4 means one or more records could not be checked, 10 means
+all records were checked and at least one was invalid, and 0 means all were valid.
+
 ## Validation scope
 
 Added regression sources exercise task routing, conflicting flags, exact schema

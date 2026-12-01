@@ -17,6 +17,9 @@ use crate::{
     }},
 };
 
+mod batch;
+pub(super) use batch::ValidateBatch;
+
 #[derive(clap::Args)]
 pub(super) struct Validate {
     /// Schema in the supported bounded JSON-Schema subset.
@@ -65,6 +68,28 @@ struct Report {
 
 fn validate_instance(schema: &crate::grammar::CompiledSchema, instance: &str, source: Option<&str>,
     evidence: bool) -> Result<Report, Failure> {
+    validate_with_checkpoints(schema, instance, source, evidence, || Ok::<(), Infallible>(()))
+        .map_err(|error| match error {
+            InstanceError::Validation(failure) => failure,
+            InstanceError::Stopped(never) => match never {},
+        })
+}
+
+enum InstanceError<E> { Validation(Failure), Stopped(E) }
+
+impl<E> From<Failure> for InstanceError<E> {
+    fn from(failure: Failure) -> Self { Self::Validation(failure) }
+}
+
+fn read_schema(path: &Path, input: &mut impl Read) -> Result<crate::grammar::CompiledSchema, Failure> {
+    let limits = CompileLimits::default();
+    let text = read(path, input, limits.max_schema_bytes)?;
+    compile_json_schema(&text, limits)
+        .map_err(|_| Failure(ErrorCode::SchemaOrRecipeCompile, "schema_compile_failed"))
+}
+
+fn validate_with_checkpoints<E>(schema: &crate::grammar::CompiledSchema, instance: &str, source: Option<&str>,
+    evidence: bool, checkpoint: impl FnMut() -> Result<(), E>) -> Result<Report, InstanceError<E>> {
     let value = validation::json::parse_json_with_node_limit(instance, JsonLimits::default(), 65_536)
         .map_err(|error| match error.kind() {
             JsonParseErrorKind::Resource => Failure(ErrorCode::AdmissionOrResourceLimit, "instance_limit"),
@@ -78,15 +103,15 @@ fn validate_instance(schema: &crate::grammar::CompiledSchema, instance: &str, so
         let mode = if evidence { EvidenceMode::RecoverBounded { max_pointer_bytes: MAX_REPORT_BYTES } }
             else { EvidenceMode::CheckOnly };
         verify_source_fields_with_checkpoints(schema.root(), &value, source, GroundingBudget::default(),
-            mode, || Ok::<(), Infallible>(()))
+            mode, checkpoint)
             .map_err(|err| match err {
-                GroundingScanError::Checkpoint(never) => match never {},
+                GroundingScanError::Checkpoint(cause) => InstanceError::Stopped(cause),
                 GroundingScanError::Verification(FieldGroundingError::Absent) =>
-                    Failure(ErrorCode::StructuredTaskNoResult, "verbatim_value_absent"),
+                    Failure(ErrorCode::StructuredTaskNoResult, "verbatim_value_absent").into(),
                 GroundingScanError::Verification(FieldGroundingError::Shape) =>
-                    Failure(ErrorCode::Generic, "validator_shape_disagreement"),
+                    Failure(ErrorCode::Generic, "validator_shape_disagreement").into(),
                 GroundingScanError::Verification(_) =>
-                    Failure(ErrorCode::AdmissionOrResourceLimit, "source_verification_limit"),
+                    Failure(ErrorCode::AdmissionOrResourceLimit, "source_verification_limit").into(),
             })?
     } else { Vec::new() };
     let report = Report { schema_version: 1, valid: true, verbatim_schema_checked: grounded,
@@ -105,10 +130,7 @@ impl Validate {
             .into_iter().flatten().filter(|path| *path == Path::new("-")).count();
         if stdin_paths > 1 { return Err(Failure(ErrorCode::Usage, "inputs_share_stdin")); }
 
-        let limits = CompileLimits::default();
-        let text = read(&self.schema, input, limits.max_schema_bytes)?;
-        let schema = compile_json_schema(&text, limits)
-            .map_err(|_| Failure(ErrorCode::SchemaOrRecipeCompile, "schema_compile_failed"))?;
+        let schema = read_schema(&self.schema, input)?;
         if schema.requires_verbatim_source() && self.source.is_none() {
             return Err(Failure(ErrorCode::Usage, "verbatim_source_required"));
         }
