@@ -297,5 +297,36 @@ mod platform {
 }
 pub(super) use platform::{Destination, open_document, open_key, same_file};
 
+/// Compare a regular input with the live process stdin handle before either
+/// one can become both the key source and the document. Paths do not identify
+/// redirected input and may also have aliases.
+#[cfg(unix)]
+pub(crate) fn stdin_aliases(file: &File) -> Result<bool, LocalIoError> {
+    use std::os::{fd::AsFd, unix::fs::MetadataExt};
+    let fd = std::io::stdin().as_fd().try_clone_to_owned().map_err(|_| LocalIoError::Io)?;
+    let input = File::from(fd).metadata().map_err(|_| LocalIoError::Io)?;
+    let other = file.metadata().map_err(|_| LocalIoError::Io)?;
+    Ok(input.dev() == other.dev() && input.ino() == other.ino())
+}
+
+#[cfg(windows)]
+pub(crate) fn stdin_aliases(file: &File) -> Result<bool, LocalIoError> {
+    use std::{io::IsTerminal, os::windows::{fs::MetadataExt, io::AsHandle}};
+    let input = std::io::stdin();
+    if input.is_terminal() { return Ok(false); }
+    let handle = input.as_handle().try_clone_to_owned().map_err(|_| LocalIoError::Io)?;
+    let identify = |f: &File| {
+        let meta = f.metadata().map_err(|_| LocalIoError::Io)?;
+        meta.volume_serial_number().zip(meta.file_index()).ok_or(LocalIoError::UnsupportedProfile)
+    };
+    Ok(identify(&File::from(handle))? == identify(file)?)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn stdin_aliases(_: &File) -> Result<bool, LocalIoError> {
+    Err(LocalIoError::UnsupportedProfile)
+}
+
+
 #[cfg(all(feature = "metadata-store", target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) use platform::jobs::JobFiles;

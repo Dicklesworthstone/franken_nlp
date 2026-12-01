@@ -63,8 +63,9 @@ fnlp redact --rules-only --action pseudonymize \
   --json < document.txt
 ```
 
-Key stdin and document stdin cannot be combined. A file used as the key cannot
-also be opened as the document under an inode alias. Keys are not trimmed,
+Key stdin and document stdin cannot be combined. The command checks the open key and document handles, including redirected stdin,
+and refuses an alias before reading either input. A redirected key input must
+support file identity inspection on Windows. Keys are not trimmed,
 logged, stored in maps, or used as random seeds. `--expected-key-commitment`
 accepts a saved lowercase HMAC commitment and refuses the wrong key before
 reading document input. An inherited-descriptor CLI option is not implemented.

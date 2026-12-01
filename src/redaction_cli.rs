@@ -259,6 +259,17 @@ fn read_document(input: &mut impl Read, cap: usize) -> Result<String, Failure> {
 fn execute(options: &RedactCommand, input: &mut impl Read) -> Result<RedactionResult, Failure> {
     options.validate()?; // Before any key/document read or side effect.
     let mut key_file = options.key_file.as_ref().map(|p| local_io::open_key(p)).transpose()?;
+    let mut document = if options.document.as_os_str() == "-" { None } else {
+        Some(local_io::open_document(&options.document)
+            .map_err(|_| Failure::new(ErrorCode::InputDecodeOrParse, "regular_document_open_failed"))?)
+    };
+    let aliases = match (&key_file, &document) {
+        (Some(key), Some(doc)) => local_io::same_file(key, doc)?,
+        (Some(key), None) => crate::local_io::stdin_aliases(key)?,
+        (None, Some(doc)) if options.key_stdin => crate::local_io::stdin_aliases(doc)?,
+        _ => false,
+    };
+    if aliases { return Err(Failure::new(ErrorCode::Usage, "key_file_is_also_document")); }
     let key = if options.key_stdin || key_file.is_some() {
         let id = options.key_id.as_deref().unwrap_or("");
         let key = match key_file.as_mut() {
@@ -268,17 +279,9 @@ fn execute(options: &RedactCommand, input: &mut impl Read) -> Result<RedactionRe
         if let Some(expected) = &options.expected_key_commitment { key.require_commitment(expected)?; }
         Some(key)
     } else { None };
-    let source = if options.document.as_os_str() == "-" {
-        read_document(input, options.max_input_bytes)?
-    } else {
-        let mut file = local_io::open_document(&options.document)
-            .map_err(|_| Failure::new(ErrorCode::InputDecodeOrParse, "regular_document_open_failed"))?;
-        if let Some(key_file) = &key_file {
-            if local_io::same_file(key_file, &file)? {
-                return Err(Failure::new(ErrorCode::Usage, "key_file_is_also_document"));
-            }
-        }
-        read_document(&mut file, options.max_input_bytes)?
+    let source = match document.as_mut() {
+        Some(file) => read_document(file, options.max_input_bytes)?,
+        None => read_document(input, options.max_input_bytes)?,
     };
     let request = options.request();
     let namespace = options.namespace.as_deref().unwrap_or("");

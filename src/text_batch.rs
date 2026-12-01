@@ -279,13 +279,8 @@ impl BatchCommand {
         let key_file = match (&self.key_file, &self.key_id, &self.namespace) {
             (Some(path), Some(_), Some(_)) if self.task == TextBatchTask::PseudonymizeRules && path.as_os_str() != "-" => {
                 let file = crate::local_io::open_key(path).map_err(|_| ErrorCode::AdmissionOrResourceLimit)?;
-                #[cfg(unix)]
-                {
-                    use std::os::fd::AsFd;
-                    let fd = std::io::stdin().as_fd().try_clone_to_owned().map_err(|_| ErrorCode::InputDecodeOrParse)?;
-                    if crate::local_io::same_file(&file, &std::fs::File::from(fd)).map_err(|_| ErrorCode::InputDecodeOrParse)? {
-                        return Err(ErrorCode::Usage);
-                    }
+                if crate::local_io::stdin_aliases(&file).map_err(|_| ErrorCode::InputDecodeOrParse)? {
+                    return Err(ErrorCode::Usage);
                 }
                 Some(file)
             }
