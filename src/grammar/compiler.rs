@@ -81,6 +81,8 @@ pub enum SchemaNode {
     String {
         /// Engine limit on the decoded UTF-8 representation.
         max_bytes: usize,
+        /// JSON Schema minLength, in Unicode scalar values.
+        min_chars: usize,
         /// JSON Schema maxLength, in Unicode scalar values.
         max_chars: Option<usize>,
         allowed: Option<Vec<ScalarValue>>,
@@ -367,6 +369,7 @@ const SUPPORTED_KEYWORDS: &[&str] = &[
     "items",
     "minItems",
     "maxItems",
+    "minLength",
     "maxLength",
     "minimum",
     "maximum",
@@ -571,9 +574,12 @@ fn compile_typed_node(object: &BTreeMap<String, JsonValue>, pointer: &str, limit
             reject_irrelevant(
                 object,
                 pointer,
-                &["type", "enum", "const", "maxLength", "x-fnlp-source"],
+                &["type", "enum", "const", "minLength", "maxLength", "x-fnlp-source"],
             )?;
             let max_bytes = limits.max_string_bytes;
+            let min_chars = object.get("minLength")
+                .map(|value| bounded_count(value, &pointer_key(pointer, "minLength"), "minLength"))
+                .transpose()?.unwrap_or(0);
             let max_chars = object.get("maxLength")
                 .map(|value| bounded_count(value, &pointer_key(pointer, "maxLength"), "maxLength"))
                 .transpose()?;
@@ -593,9 +599,15 @@ fn compile_typed_node(object: &BTreeMap<String, JsonValue>, pointer: &str, limit
                     });
                 }
             };
+            if min_chars > max_bytes || max_chars.is_some_and(|limit| min_chars > limit) {
+                if null_allowed { return Ok(SchemaNode::Null { allowed: None }); }
+                return Err(SchemaError::InvalidSchema { pointer: pointer_key(pointer, "minLength"),
+                    reason: "minLength exceeds the effective string limit".to_owned() });
+            }
             let mut allowed = allowed;
             if null_allowed && let Some(values) = &mut allowed {
                 values.retain(|value| matches!(value, ScalarValue::String(s) if s.len() <= max_bytes
+                    && (min_chars == 0 || s.chars().count() >= min_chars)
                     && max_chars.is_none_or(|cap| s.chars().count() <= cap)));
                 if values.is_empty() { return Ok(SchemaNode::Null { allowed: None }); }
             }
@@ -616,6 +628,10 @@ fn compile_typed_node(object: &BTreeMap<String, JsonValue>, pointer: &str, limit
                             ),
                         });
                     }
+                    if min_chars != 0 && value.chars().count() < min_chars {
+                        return Err(SchemaError::InvalidSchema { pointer: pointer_key(pointer, "minLength"),
+                            reason: "string enum/const falls below minLength in Unicode scalars".to_owned() });
+                    }
                     if max_chars.is_some_and(|limit| value.chars().count() > limit) {
                         return Err(SchemaError::InvalidSchema {
                             pointer: pointer_key(pointer, "maxLength"),
@@ -626,6 +642,7 @@ fn compile_typed_node(object: &BTreeMap<String, JsonValue>, pointer: &str, limit
             }
             Ok(SchemaNode::String {
                 max_bytes,
+                min_chars,
                 max_chars,
                 allowed,
                 source,
@@ -1063,7 +1080,8 @@ fn estimate_node_inner(
                 return Ok(minimum.unwrap_or(0));
             }
             match node {
-                SchemaNode::String { .. } => Ok(2),
+                SchemaNode::String { min_chars, .. } => (*min_chars as u64).checked_add(2)
+                    .ok_or_else(|| resource_overflow(pointer, "minimum string output")),
                 SchemaNode::Boolean { .. } | SchemaNode::Null { .. } => Ok(4),
                 SchemaNode::Number { .. } | SchemaNode::BoundedInteger { .. } => {
                     add_checked(&mut raw.number_lexers, 1, pointer, "number lexer estimate")?;
@@ -1272,7 +1290,7 @@ fn validate_node(node: &SchemaNode, value: &JsonValue, pointer: &str) -> Result<
             }
         }
         SchemaNode::String {
-            max_bytes, max_chars, allowed, ..
+            max_bytes, min_chars, max_chars, allowed, ..
         } => {
             let string = value
                 .as_string()
@@ -1285,6 +1303,10 @@ fn validate_node(node: &SchemaNode, value: &JsonValue, pointer: &str) -> Result<
                         string.len()
                     ),
                 });
+            }
+            if *min_chars != 0 && string.chars().count() < *min_chars {
+                return Err(SchemaError::Validation { pointer: pointer.to_owned(),
+                    reason: "string falls below minLength in Unicode scalars".to_owned() });
             }
             if max_chars.is_some_and(|limit| string.chars().count() > limit) {
                 return Err(SchemaError::Validation {
@@ -1417,7 +1439,7 @@ fn sample_node(node: &SchemaNode, pointer: &str, extra: &mut usize) -> Result<St
             output.push(']');
             Ok(output)
         }
-        SchemaNode::String { .. } => Ok("\"\"".to_owned()),
+        SchemaNode::String { min_chars, .. } => Ok(format!("\"{}\"", "a".repeat(*min_chars))),
         SchemaNode::Number { .. } | SchemaNode::BoundedInteger { .. } => Ok(node.shortest_integer().to_string()),
         SchemaNode::Boolean { .. } if *extra > 0 => {
             *extra -= 1;

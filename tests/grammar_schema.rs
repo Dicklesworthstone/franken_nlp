@@ -419,3 +419,33 @@ fn ambiguous_union_or_assertions_next_to_the_operator_still_fail_closed() {
         r##"{"$ref":"#/$defs/X","title":true,"$defs":{"X":{"type":"integer"}}}"##,
     ] { assert!(compile_json_schema(schema, CompileLimits::default()).is_err(), "{schema}"); }
 }
+
+#[test]
+fn minimum_length_counts_decoded_scalars_across_generation_and_both_validators() {
+    use franken_nlp::grammar::runtime::JsonProgram;
+    let schema = r#"{"type":"string","minLength":2,"maxLength":2}"#;
+    let limits = CompileLimits { max_string_bytes: 5, ..CompileLimits::default() };
+    let compiled = compile_json_schema(schema, limits).unwrap();
+    let program = JsonProgram::compile(schema, limits).unwrap();
+    assert_eq!(compiled.sample_json().unwrap(), r#""aa""#);
+    assert_eq!(program.sample_json().unwrap(), r#""aa""#);
+    for (json, legal) in [(r#""""#, false), (r#""🐈""#, false), (r#""🐈x""#, true),
+        (r#""🐈é""#, false), (r#""é""#, true), (r#""\na""#, true), (r#""abc""#, false)] {
+        assert_eq!(compiled.validate_json(json).is_ok(), legal);
+        assert_eq!(program.validate_json(json).is_ok(), legal);
+        let mut state = program.initial_state();
+        assert_eq!(state.consume_bytes(json.as_bytes()) && state.is_accepting(), legal);
+    }
+    let narrow = CompileLimits { max_output_bytes: 4, ..limits };
+    let program = JsonProgram::compile(schema, narrow).unwrap();
+    for prefix in [b"\"\xc3".as_slice(), b"\"\\", b"\"a\""] {
+        assert!(!program.initial_state().consume_bytes(prefix));
+    }
+    let logical = JsonProgram::compile(schema, CompileLimits { max_string_bytes: 4, ..limits }).unwrap();
+    assert!(!logical.initial_state().consume_bytes(b"\"\xf0"));
+    assert!(JsonProgram::compile(schema, CompileLimits { max_output_bytes: 3, ..limits }).is_err());
+    assert!(compile_json_schema(r#"{"type":"string","minLength":2,"const":"é"}"#, limits).is_err());
+    assert!(compile_json_schema(r#"{"type":"string","minLength":-1}"#, limits).is_err());
+    let only_null = JsonProgram::compile(r#"{"type":["string","null"],"minLength":3,"maxLength":2}"#, limits).unwrap();
+    assert_eq!(only_null.sample_json().unwrap(), "null");
+}

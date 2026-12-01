@@ -40,7 +40,7 @@ enum Kind {
     Nullable(usize),
     Object(Vec<Property>),
     Array { child: usize, minimum: usize, maximum: usize },
-    String { max_bytes: usize, max_chars: usize, verbatim: bool },
+    String { max_bytes: usize, min_chars: usize, max_chars: usize, verbatim: bool },
     Number { integer: bool },
     BoundedInteger { minimum: i128, maximum: i128 },
     Literals(Vec<Vec<u8>>),
@@ -170,7 +170,8 @@ impl JsonProgram {
                 SchemaNode::ArrayWithMinimum { items, min_items, max_items } => {
                     hash.update([6]); number(hash, *min_items); number(hash, *max_items); declaration(hash, items);
                 }
-                SchemaNode::String { max_bytes, allowed, source, .. } => {
+                SchemaNode::String { max_bytes, min_chars, allowed, source, .. } => {
+                    if *min_chars > 0 { hash.update([9]); number(hash, *min_chars); }
                     hash.update([2, u8::from(allowed.is_some()), u8::from(*source == SourceAnnotation::Verbatim)]);
                     number(hash, *max_bytes);
                 }
@@ -206,7 +207,7 @@ impl JsonProgram {
                     else { hash.update([5]); number(&mut hash, *minimum); }
                     number(&mut hash, *child); number(&mut hash, *maximum);
                 }
-                Kind::String { max_bytes, max_chars, verbatim } => {
+                Kind::String { max_bytes, max_chars, verbatim, .. } => {
                     hash.update([2, u8::from(*verbatim)]); number(&mut hash, *max_bytes); number(&mut hash, *max_chars);
                 }
                 Kind::BoundedInteger { minimum, maximum } => {
@@ -273,7 +274,11 @@ impl JsonProgram {
                 }
                 bytes.push(b']');
             }
-            Kind::String { .. } => bytes.extend_from_slice(b"\"\""),
+            Kind::String { min_chars, .. } => {
+                bytes.push(b'"');
+                bytes.extend(std::iter::repeat_n(b'a', *min_chars));
+                bytes.push(b'"');
+            }
             Kind::BoundedInteger { minimum, maximum } =>
                 bytes.extend_from_slice(0_i128.clamp(*minimum, *maximum).to_string().as_bytes()),
             Kind::Number { .. } => bytes.push(b'0'),
@@ -378,7 +383,7 @@ fn build(schema: &SchemaNode, nodes: &mut Vec<Node>,
                 None => Kind::Literals(vec![b"[]".to_vec()]),
             }
         }
-        SchemaNode::String { max_bytes, max_chars, allowed, source: annotation } => {
+        SchemaNode::String { max_bytes, min_chars, max_chars, allowed, source: annotation } => {
             let verbatim = *annotation == SourceAnnotation::Verbatim;
             let max_chars = max_chars.unwrap_or(usize::MAX);
             if let Some(values) = allowed {
@@ -392,7 +397,12 @@ fn build(schema: &SchemaNode, nodes: &mut Vec<Node>,
                     if filtered.is_empty() { return Ok(None); }
                     literals(&filtered)
                 } else { literals(values) }
-            } else { Kind::String { max_bytes: *max_bytes, max_chars, verbatim } }
+            } else {
+                if verbatim && *min_chars > 0 && !declaration_only {
+                    return Err(invalid("positive minLength on an open verbatim string requires a bound source prefix"));
+                }
+                Kind::String { max_bytes: *max_bytes, min_chars: *min_chars, max_chars, verbatim }
+            }
         }
         SchemaNode::BoundedInteger { minimum, maximum, allowed } => match allowed {
             Some(values) => literals(values),
@@ -418,7 +428,7 @@ fn build(schema: &SchemaNode, nodes: &mut Vec<Node>,
         Kind::Array { child, minimum, .. } => nodes[*child].minimum.checked_mul(*minimum)
             .and_then(|n| n.checked_add(minimum.saturating_sub(1)))
             .and_then(|n| n.checked_add(2)).ok_or_else(|| resource("minimum array output overflow"))?,
-        Kind::String { .. } => 2,
+        Kind::String { min_chars, .. } => min_chars.checked_add(2).ok_or_else(|| resource("minimum string output overflow"))?,
         Kind::BoundedInteger { minimum, maximum } => 0_i128.clamp(*minimum, *maximum).to_string().len(),
         Kind::Number { .. } => 1,
         Kind::Literals(values) => values.iter().map(Vec::len).min().ok_or_else(|| invalid("empty scalar language"))?,
@@ -528,12 +538,18 @@ impl<'a> JsonState<'a> {
             }
             Frame::Literal { node, choices, position } => self.literals(*node)[choices.clone()].iter()
                 .map(|literal| literal.len() - position).min()?,
-            Frame::String { mode, source, .. } => 1 + match mode {
-                StringMode::Plain => 0,
-                StringMode::Escape => match source { Some(cursor) => source::escape_tail(cursor)?, None => 1 },
-                StringMode::Unicode { position, .. } => 4 - position,
-                StringMode::Utf8 { remaining, .. } => usize::from(*remaining),
-            },
+            Frame::String { node, chars, mode, source, .. } => {
+                let Kind::String { min_chars, .. } = self.program.nodes[*node].kind else { unreachable!("string frame") };
+                let pending = usize::from(!matches!(mode, StringMode::Plain));
+                let remaining = min_chars.saturating_sub(chars.checked_add(pending)?);
+                let tail = match mode {
+                    StringMode::Plain => 0,
+                    StringMode::Escape => match source { Some(cursor) => source::escape_tail(cursor)?, None => 1 },
+                    StringMode::Unicode { position, .. } => 4 - position,
+                    StringMode::Utf8 { remaining, .. } => usize::from(*remaining),
+                };
+                remaining.checked_add(tail)?.checked_add(1)?
+            }
             Frame::Number { tail, .. } => *tail,
         })
     }
@@ -629,11 +645,11 @@ impl<'a> JsonState<'a> {
                 }
                 Frame::String { node, mut bytes, mut chars, mode, mut source } => {
                     if source.as_mut().is_some_and(|cursor| !source::advance(cursor, mode, byte)) { return false; }
-                    let Kind::String { max_bytes, max_chars, .. } = self.program.nodes[node].kind else { unreachable!("string frame") };
+                    let Kind::String { max_bytes, min_chars, max_chars, .. } = self.program.nodes[node].kind else { unreachable!("string frame") };
                     let room = bytes < max_bytes && chars < max_chars;
                     let next_mode = match mode {
                         StringMode::Plain => match byte {
-                            b'"' => return true,
+                            b'"' => return chars >= min_chars,
                             b'\\' if room => StringMode::Escape,
                             0x20..=0x7f if room => { bytes += 1; chars += 1; StringMode::Plain }
                             0xc2..=0xf4 if room => {
@@ -644,7 +660,11 @@ impl<'a> JsonState<'a> {
                                     0xf0 => (4, 0x90, 0xbf), 0xf4 => (4, 0x80, 0x8f),
                                     _ => (4, 0x80, 0xbf),
                                 };
-                                if max_bytes - bytes < usize::from(width) { return false; }
+                                let available = max_bytes - bytes;
+                                if available < usize::from(width)
+                                    || available - usize::from(width) < min_chars.saturating_sub(chars + 1) {
+                                    return false;
+                                }
                                 StringMode::Utf8 { remaining: width - 1, width, low, high }
                             }
                             _ => return false,

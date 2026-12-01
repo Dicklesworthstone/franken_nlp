@@ -15,8 +15,13 @@ file, capped at 64 KiB. It is not a remote schema URL or a second stdin reader.
 Example schema:
 
 ```json
-{"type":"object","properties":{"company":{"type":"string","maxLength":128}},"required":["company"],"additionalProperties":false}
+{"type":"object","properties":{"company":{"type":"string","minLength":1,"maxLength":128}},"required":["company"],"additionalProperties":false}
 ```
+
+String fields can set `minLength` and `maxLength` in Unicode scalar values.
+The example requires a nonempty company name. A single emoji counts as one
+scalar, and a letter followed by a combining accent counts as two. The UTF-8
+byte and complete-output ceilings still apply.
 
 The supported language is the existing bounded JSON grammar subset, not all of
 JSON Schema. Duplicate keys, unsupported keywords and remote `$ref` constructs
