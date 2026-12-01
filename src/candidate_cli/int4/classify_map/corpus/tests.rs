@@ -232,6 +232,30 @@ fn fixed_defaults_preserve_exact_labels_and_inject_only_the_host_budget() {
 }
 
 #[test]
+fn inline_corpus_labels_share_the_file_defaults_budget_and_host_limits() {
+    let (inline, args) = arguments(&["--labels", "primary,other", "--max-labels", "2"]);
+    let limits = inline.validate(&args).unwrap();
+    let actual = inline.load_defaults(None, limits).unwrap().unwrap();
+    let (file, args) = arguments(&["--max-labels", "2"]);
+    let limits = file.validate(&args).unwrap();
+    let expected = file.load_defaults(Some(r#"{"labels":[{"id":"primary"},{"id":"other"}]}"#), limits)
+        .unwrap().unwrap();
+    assert!(actual.labels == expected.labels);
+    assert_eq!(actual.mode, ClassificationMode::Exclusive);
+    assert_eq!(actual.policy, expected.policy);
+    assert_eq!(actual.budget, expected.budget);
+
+    let (multi, args) = arguments(&["--labels", "refund", "--multi", "--max-labels", "1"]);
+    let limits = multi.validate(&args).unwrap();
+    assert_eq!(multi.load_defaults(None, limits).unwrap().unwrap().mode, ClassificationMode::MultiLabel);
+    let (over, args) = arguments(&["--labels", "a,b,c", "--max-labels", "2"]);
+    assert_eq!(over.load_defaults(None, over.validate(&args).unwrap()).err(), Some(CandidateError::Input));
+    let conflict = parsed(&["--source-dir", "src", "--source-manifest", "manifest",
+        "--labels", "a,b", "--defaults", "file"]);
+    assert!(matches!(conflict, Err(error) if error.kind() == clap::error::ErrorKind::ArgumentConflict));
+}
+
+#[test]
 fn defaults_reject_duplicate_keys_unknown_authority_and_incomplete_labels() {
     let (options, args) = arguments(&[]);
     let limits = options.validate(&args).unwrap();

@@ -38,7 +38,19 @@ pub(in crate::candidate_cli) fn parse(matches: &clap::ArgMatches) -> Result<Opti
     Ok(Some(InlineLabels { labels, mode, bytes }))
 }
 
+/// The corpus already defines its transport. Inline IDs supply only its shared task settings.
+pub(in crate::candidate_cli) fn corpus_help(command: clap::Command) -> clap::Command {
+    command.mut_arg("labels", |arg| arg.conflicts_with("defaults")
+        .help("Shared classification label IDs, comma-separated or repeated. A record's task_args replaces all shared settings"))
+}
+
 impl InlineLabels {
+    pub(in crate::candidate_cli) fn batch_args(&self, budget: TaskBudget) -> crate::batch::classify::ClassificationBatchArgs {
+        crate::batch::classify::ClassificationBatchArgs {
+            labels: self.labels.clone(), mode: self.mode, policy: ClassificationPolicy::default(), budget,
+        }
+    }
+
     pub(in crate::candidate_cli) fn request(self, document: String, budget: TaskBudget, cap: usize)
         -> Result<ClassificationRequest, CandidateError> {
         if document.is_empty() || cap == 0 || cap > MAX_INPUT_BYTES

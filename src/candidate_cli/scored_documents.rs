@@ -73,7 +73,7 @@ pub(super) struct Admitted {
 
 pub(super) fn definitions() -> Vec<clap::Command> {
     [
-        (classify_map::definition(), "classify-corpus",
+        (scored::inline_labels::corpus_help(classify_map::definition()), "classify-corpus",
             "Classify complete NDJSON documents with one resident INT8 model"),
         (sentiment_map::definition(), "sentiment-corpus",
             "Score complete NDJSON documents with one resident INT8 model"),
@@ -114,11 +114,12 @@ impl DocumentCorpusCommand {
 
     pub(super) fn parse_defaults(&self, json: Option<&str>, task: TaskBudget)
         -> Result<scored_batch::Defaults, CandidateError> {
-        let kind = match &self.task {
-            Task::Classify(_) => scored_batch::ScoreTask::Classify,
-            Task::Sentiment(_) => scored_batch::ScoreTask::Sentiment,
+        let (kind, inline) = match &self.task {
+            Task::Classify(command) => (scored_batch::ScoreTask::Classify, command.labels.as_ref()),
+            Task::Sentiment(_) => (scored_batch::ScoreTask::Sentiment, None),
         };
-        scored_batch::parse_defaults(kind, self.scoring(), json, task)
+        let host = self.scoring();
+        scored_batch::parse_corpus_defaults(kind, host.classification_limits(), host.max_input_bytes, json, inline, task)
     }
 
     pub(super) fn validate(&self) -> Result<Admitted, CandidateError> {

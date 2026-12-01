@@ -21,6 +21,18 @@ These commands require `asupersync-runtime`, an explicit local current-candidate
 INT8 `.fnlpq` and a process memory ceiling. They do not download or activate a
 model, authenticate a publisher or confer numerical/task-quality certification.
 
+## Shared labels for a stream of complete documents
+
+Both native `classify-corpus` commands accept the same `--labels` and `--multi` options. Each NDJSON line supplies a document ID and its complete text. For example, the following command scores urgency and refund intent independently for each ticket.
+
+```sh
+printf '%s\n' '{"id":"ticket-1","text":"Please refund this charge today."}' |
+  fnlp candidate classify-corpus --model ./model.fnlpq --memory-mib 65536 \
+    --labels urgent,refund --multi -
+```
+
+For grouped INT4, use `fnlp candidate source-int4 classify-corpus` with the same labels and an admitted source or pinned snapshot. Omit `--multi` to choose among two or more competing labels. Use `--defaults FILE` for descriptions, label IDs containing commas, or a custom decision policy. Each record can supply complete `task_args` to replace all shared settings within the host limits.
+
 ## Classification
 
 ```sh

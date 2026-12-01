@@ -102,6 +102,24 @@ fn corpus_defaults_keep_exact_label_bytes_and_reject_content_or_authority() {
 }
 
 #[test]
+fn inline_labels_supply_complete_classification_defaults() {
+    let inline = command("classify-corpus", &["--labels", "billing,é", "--labels", "e\u{301}", "--multi"]);
+    let task = inline.validate().unwrap().task;
+    let scored_batch::Defaults::Classify(Some(settings)) = inline.parse_defaults(None, task).unwrap()
+        else { panic!("inline labels must supply defaults"); };
+    assert_eq!(settings.labels.iter().map(|label| label.id.as_str()).collect::<Vec<_>>(),
+        ["billing", "é", "e\u{301}"]);
+    assert!(settings.labels.iter().all(|label| label.description.is_empty()));
+    assert_eq!(settings.mode, crate::tasks::classify::ClassificationMode::MultiLabel);
+    assert_eq!(settings.policy, crate::tasks::classify::ClassificationPolicy::default());
+    assert_eq!(settings.budget, task);
+
+    let conflict = super::super::definition().try_get_matches_from(["candidate", "classify-corpus",
+        "--model", "fixture.fnlpq", "--memory-mib", "65536", "--labels", "a,b", "--defaults", "file"]);
+    assert_eq!(conflict.unwrap_err().kind(), clap::error::ErrorKind::ArgumentConflict);
+}
+
+#[test]
 fn sentiment_defaults_cover_four_axes_without_claiming_calibration() {
     let command = command("sentiment-corpus", &[]);
     let task = command.validate().unwrap().task;

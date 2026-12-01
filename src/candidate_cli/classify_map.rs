@@ -31,7 +31,7 @@ pub(super) struct MappingArgs {
 }
 
 pub(crate) struct ClassifyMapCommand {
-    labels: Option<scored::inline_labels::InlineLabels>,
+    pub(super) labels: Option<scored::inline_labels::InlineLabels>,
     pub(super) scoring: scored::ScoredArgs,
     pub(super) mapping: MappingArgs,
     pub(super) encoding: input_encoding::DocumentInputEncodingArgs,

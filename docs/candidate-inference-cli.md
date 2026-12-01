@@ -54,7 +54,7 @@ untrusted exclusion set. The source bytes remain data; no tool is executed.
 Greedy decoding is the default. To use the pinned Nanbeige sampling recipe, supply a replay seed:
 
 ```sh
-fnlp candidate generate --model ./model.fnlpq --memory-mib 8192 \\
+fnlp candidate generate --model ./model.fnlpq --memory-mib 8192 \
   --sample --preset nanbeige --seed 42 prompt.txt
 ```
 

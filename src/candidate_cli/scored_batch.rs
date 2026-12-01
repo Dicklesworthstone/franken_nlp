@@ -234,6 +234,15 @@ pub(super) fn parse_defaults(kind: ScoreTask, host: &ScoredArgs, json: Option<&s
 /// typed task limits and the caller-owned budget cross this boundary.
 pub(super) fn parse_defaults_with_limits(kind: ScoreTask, classification: ClassificationLimits,
     max_input_bytes: usize, json: Option<&str>, budget: TaskBudget) -> Result<Defaults, CandidateError> {
+    parse_corpus_defaults(kind, classification, max_input_bytes, json, None, budget)
+}
+
+pub(super) fn parse_corpus_defaults(kind: ScoreTask, classification: ClassificationLimits,
+    max_input_bytes: usize, json: Option<&str>, inline: Option<&super::scored::inline_labels::InlineLabels>,
+    budget: TaskBudget) -> Result<Defaults, CandidateError> {
+    if inline.is_some() && (kind != ScoreTask::Classify || json.is_some()) {
+        return Err(CandidateError::Arguments);
+    }
     let value = json.map(|text| {
         if text.len() > DEFAULTS_BYTES { return Err(CandidateError::Input); }
         canonjson::parse_str_with_limits(text, canonjson::ParseLimits {
@@ -244,8 +253,14 @@ pub(super) fn parse_defaults_with_limits(kind: ScoreTask, classification: Classi
     Ok(match kind {
         ScoreTask::Judge => return judge::defaults(value, max_input_bytes, budget),
         ScoreTask::Classify => {
-            let Some(value) = value else { return Ok(Defaults::Classify(None)); };
-            let input: ClassificationDefaults = serde_json::from_value(value).map_err(|_| CandidateError::Input)?;
+            let input = if let Some(labels) = inline {
+                labels.batch_args(budget)
+            } else if let Some(value) = value {
+                let settings: ClassificationDefaults = serde_json::from_value(value).map_err(|_| CandidateError::Input)?;
+                ClassificationBatchArgs { labels: settings.labels, mode: settings.mode, policy: settings.policy, budget }
+            } else {
+                return Ok(Defaults::Classify(None));
+            };
             let l = classification;
             if input.labels.is_empty() || input.labels.len() > l.max_labels
                 || (input.mode == ClassificationMode::Exclusive && input.labels.len() < 2)
@@ -263,8 +278,7 @@ pub(super) fn parse_defaults_with_limits(kind: ScoreTask, classification: Classi
                 }
             }
             drop(ids);
-            Defaults::Classify(Some(ClassificationBatchArgs { labels: input.labels,
-                mode: input.mode, policy: input.policy, budget }))
+            Defaults::Classify(Some(input))
         }
         ScoreTask::Sentiment => {
             let input = match value { Some(value) => serde_json::from_value::<SentimentDefaults>(value)

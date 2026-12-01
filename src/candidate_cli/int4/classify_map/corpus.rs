@@ -40,6 +40,7 @@ struct StreamArgs {
 pub(in crate::candidate_cli::int4) struct CorpusArgs {
     document: MapArgs,
     stream: StreamArgs,
+    labels: Option<crate::candidate_cli::scored::inline_labels::InlineLabels>,
 }
 impl std::fmt::Debug for CorpusArgs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -48,7 +49,8 @@ impl std::fmt::Debug for CorpusArgs {
 }
 
 pub(in crate::candidate_cli::int4) fn definition() -> clap::Command {
-    StreamArgs::augment_args(super::population_definition(super::definition()).name("classify-corpus")
+    use crate::candidate_cli::scored::inline_labels;
+    let command = StreamArgs::augment_args(super::population_definition(super::definition()).name("classify-corpus")
         .about("Classify ordered complete documents with one resident INT4 model")
         .long_about("Stream bounded ordered {id,text,task_args?} NDJSON and exact {\"flush\":true} controls through one resident grouped-INT4 model with bounded native allocations. Every document uses the complete-document classification map: lossless source partitioning, all-chunk preflight, exact full-vocabulary label/EOS scores, and a separate scalar-weighted exclusive or independent multi-label aggregate. --defaults supplies labels, mode and policy without a document, budget or model identity; a non-null task_args replaces the complete ClassificationBatchArgs under the fixed host ceiling. --max-labels is a hard ceiling for all defaults and per-record settings, reducing admitted multi-label KV and planning memory. No partial document result escapes when a chunk fails. Earlier complete documents remain valid after a later failure. Require run_complete AND exit 0 for whole-run success. All five work flags bound the ENTIRE RUN, including failed admitted attempts, and never renew per document, chunk cohort or flush. IDs reset only after a drained flush. Documents execute sequentially. Chunks are serial by default; --cohort-chunks shares native decoder layers across independent chunks within each document. The declared chunks times actual label heads must be at most 64; invalid geometry refuses without clamping or serial fallback. Every cohort window is preflighted before that document's first forward. Source conversion and independently pinned snapshots share this route. A requested snapshot is saved after model/default admission and may remain if a later input record fails. No retained job, automatic download, backend fallback, sampling, thinking, tools, --prefill-rows or --cohort-heads. Candidate distributions and the chunk aggregate are uncalibrated and do not establish full-context equivalence or semantic accuracy. Blocking IO observes cancellation cooperatively.")
         .mut_arg("cohort_chunks", |arg| arg.help("Share native layers across at most N chunks within each document; N times actual label heads must be <=64"))
@@ -60,7 +62,8 @@ pub(in crate::candidate_cli::int4) fn definition() -> clap::Command {
         .mut_arg("max_projected_logits", |arg| arg.help("Whole-stream full-vocabulary scoring ceiling"))
         .mut_arg("max_attention_pairs", |arg| arg.help("Whole-stream attention-pair ceiling"))
         .mut_arg("max_dot_products", |arg| arg.help("Whole-stream native dot-product ceiling"))
-        .mut_arg("max_multiply_accumulates", |arg| arg.help("Whole-stream multiply-accumulate ceiling")))
+        .mut_arg("max_multiply_accumulates", |arg| arg.help("Whole-stream multiply-accumulate ceiling")));
+    inline_labels::corpus_help(inline_labels::definition(command))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -75,7 +78,8 @@ pub(in crate::candidate_cli::int4) struct CorpusLimits {
 
 impl CorpusArgs {
     pub(in crate::candidate_cli::int4) fn from_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
-        Ok(Self { document: MapArgs::from_matches(matches)?, stream: StreamArgs::from_arg_matches(matches)? })
+        Ok(Self { document: MapArgs::from_matches(matches)?, stream: StreamArgs::from_arg_matches(matches)?,
+            labels: crate::candidate_cli::scored::inline_labels::parse(matches)? })
     }
 
     pub(in crate::candidate_cli::int4) fn validate(&self, args: &Int4Args) -> Result<CorpusLimits, CandidateError> {
@@ -121,8 +125,8 @@ impl CorpusArgs {
     fn load_defaults(&self, text: Option<&str>, limits: CorpusLimits)
         -> Result<Option<ClassificationBatchArgs>, CandidateError> {
         let budget = self.document.budget(limits.common, limits.document.planning.max_labels)?;
-        match shared::parse_defaults_with_limits(ScoreTask::Classify, limits.document.planning,
-            limits.transport.max_document_bytes, text, budget)? {
+        match shared::parse_corpus_defaults(ScoreTask::Classify, limits.document.planning,
+            limits.transport.max_document_bytes, text, self.labels.as_ref(), budget)? {
             Defaults::Classify(defaults) => {
                 if let Some(settings) = &defaults {
                     self.document.admit_labels(settings.labels.len(), settings.mode)?;
