@@ -1,7 +1,7 @@
 //! Ordered processor stack and the existing pinned top-k/nucleus sampler.
 use super::*;
 use crate::native_engine::sampler::{DrawAddress, MAX_TOP_K, NucleusToken, TopK, WideTopK,
-    SamplerError, SamplingCheckpoints, addressed_uniform, sample_nucleus_rows};
+    SAMPLING_CHECKPOINT_STRIDE, SamplerError, SamplingCheckpoints, addressed_uniform, sample_nucleus_rows};
 
 #[cfg(test)]
 use crate::native_engine::sampler::Nucleus;
@@ -92,15 +92,43 @@ impl Workspace {
     }
     pub fn select_with_control<C: DecodeStepControl + ?Sized>(&mut self, raw: &[f32],
         p: &GenerationOptions, key: StableRequestKey, sample_index: u64, step: usize,
-        control: &mut C) -> Result<u32, GenerationError> {
+        control: &mut C) -> Result<(u32, Option<f32>), GenerationError> {
         if raw.len() != NANBEIGE_VOCAB_SIZE { return Err(GenerationError::InvalidLogits); }
-        self.select_processed(raw, p, key, sample_index, step, |_| true, control)
+        // At a neutral greedy step the raw maximum is already the full decision,
+        // including the first-ID tie policy for +0.0 and -0.0.
+        let (selected, maximum) = if matches!(p.sampling, GenerationSampling::Greedy)
+            && step >= p.min_new_tokens && p.banned_token_ids.is_empty()
+            && p.logit_bias_milli.is_empty() && !tracks_frequencies(p) {
+            let mut best = (0_u32, f32::NEG_INFINITY);
+            for (block, rows) in raw.chunks(SAMPLING_CHECKPOINT_STRIDE).enumerate() {
+                checkpoint(control, step)?;
+                for (offset, &logit) in rows.iter().enumerate() {
+                    if !logit.is_finite() { return Err(GenerationError::InvalidLogits); }
+                    if logit > best.1 {
+                        best = ((block * SAMPLING_CHECKPOINT_STRIDE + offset) as u32, logit);
+                    }
+                }
+            }
+            checkpoint(control, step)?;
+            best
+        } else if p.capture_logprobs {
+            let mut maximum = f32::NEG_INFINITY;
+            let selected = self.select_processed(raw, p, key, sample_index, step, |_| true,
+                |value| maximum = maximum.max(value), control)?;
+            (selected, maximum)
+        } else {
+            let selected = self.select_processed(raw, p, key, sample_index, step, |_| true, |_| {}, control)?;
+            return Ok((selected, None));
+        };
+        let score = p.capture_logprobs.then(|| raw_logprob(raw, selected, maximum, control, step)).transpose()?;
+        Ok((selected, score))
     }
     #[cfg(test)]
     fn select(&mut self, raw: &[f32], p: &GenerationOptions, key: StableRequestKey,
         sample_index: u64, step: u64) -> Result<u32, GenerationError> {
         self.select_with_control(raw, p, key, sample_index,
             usize::try_from(step).map_err(|_| GenerationError::Limit("decode step"))?, &mut Continue)
+            .map(|(token, _)| token)
     }
     /// Exact external legality intersects the existing ordered processor
     /// stack before temperature, top-k and nucleus selection. The native
@@ -112,7 +140,7 @@ impl Workspace {
         key: StableRequestKey, sample_index: u64, step: usize, legal: F, control: &mut C,
     ) -> Result<u32, GenerationError> {
         if raw.is_empty() || raw.len() > NANBEIGE_VOCAB_SIZE { return Err(GenerationError::InvalidLogits); }
-        self.select_processed(raw, p, key, sample_index, step, legal, control)
+        self.select_processed(raw, p, key, sample_index, step, legal, |_| {}, control)
     }
     #[cfg(test)]
     fn select_legal<F: Fn(u32) -> bool>(&mut self, raw: &[f32], p: &GenerationOptions,
@@ -123,7 +151,7 @@ impl Workspace {
     #[allow(clippy::too_many_arguments)]
     fn select_processed<F: Fn(u32) -> bool, C: DecodeStepControl + ?Sized>(
         &mut self, raw: &[f32], p: &GenerationOptions, key: StableRequestKey,
-        sample_index: u64, step: usize, legal: F, control: &mut C,
+        sample_index: u64, step: usize, legal: F, mut observe_raw: impl FnMut(f32), control: &mut C,
     ) -> Result<u32, GenerationError> {
         self.begin_legal_rows();
         let scales = processor_scales(p);
@@ -133,6 +161,7 @@ impl Workspace {
             checkpoints.visit().map_err(sampler_error)?;
             // Illegal or banned rows must not conceal a corrupt projection.
             if !raw_logit.is_finite() { return Err(GenerationError::InvalidLogits); }
+            observe_raw(raw_logit);
             let id = index as u32;
             if legal(id) { self.push_processed(id, raw_logit, p, step as u64, scales)?; }
         }
@@ -310,6 +339,32 @@ mod tests {
         let mut p = GenerationOptions::greedy(1, 100, 0); p.banned_token_ids = vec![1];
         let mut logits = vec![0.0; NANBEIGE_VOCAB_SIZE]; logits[1] = f32::NAN;
         assert!(Workspace::for_generation(&[0], &p).unwrap().select(&logits, &p, StableRequestKey::from_canonical_digest([0; 32]), 0, 0).is_err());
+    }
+    #[test]
+    fn dense_greedy_preserves_signed_zero_ties_and_scores_against_every_raw_row() {
+        let key = StableRequestKey::from_canonical_digest([3; 32]);
+        let mut p = GenerationOptions::greedy(4, 1024, 0);
+        p.capture_logprobs = true;
+        let mut logits = vec![-12.0; NANBEIGE_VOCAB_SIZE];
+        logits[SAMPLING_CHECKPOINT_STRIDE - 1] = -0.0;
+        logits[SAMPLING_CHECKPOINT_STRIDE] = 0.0;
+        let mut work = Workspace::for_generation(&[], &p).unwrap();
+        let (token, score) = work.select_with_control(&logits, &p, key, 0, 0, &mut Continue).unwrap();
+        assert_eq!(token as usize, SAMPLING_CHECKPOINT_STRIDE - 1);
+        assert_eq!(token, work.select_legal(&logits, &p, key, 0, 0, |_| true).unwrap());
+        let denominator: f64 = logits.iter().map(|&x| f64::from(x).exp()).sum();
+        assert_eq!(score.unwrap().to_bits(), (-denominator.ln() as f32).to_bits());
+
+        // The raw maximum is now banned. It must still own the normalization pivot.
+        logits[0] = 1000.0;
+        p.banned_token_ids = vec![0];
+        let (same_token, score) = work.select_with_control(&logits, &p, key, 0, 0, &mut Continue).unwrap();
+        assert_eq!(token, same_token);
+        assert_eq!(score.unwrap().to_bits(), (-1000.0_f32).to_bits());
+        p.banned_token_ids.clear();
+        *logits.last_mut().unwrap() = f32::INFINITY;
+        assert!(matches!(work.select_with_control(&logits, &p, key, 0, 0, &mut Continue),
+            Err(GenerationError::InvalidLogits)));
     }
     #[test]
     fn universal_external_legality_preserves_the_existing_processor_stack() {

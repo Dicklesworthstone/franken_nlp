@@ -64,11 +64,10 @@ impl<'a> Cursor<'a> {
         let p = &self.plan.options;
         let index = self.output.token_ids.len();
         checkpoint(control, index)?;
-        let selected = self.workspace.select_with_control(logits, p, self.plan.key,
+        let (selected, score) = self.workspace.select_with_control(logits, p, self.plan.key,
             self.plan.sample_index, index, control)?;
         if matches!(&p.sampling, GenerationSampling::Seeded { .. }) { self.output.native_work.sampled_steps += 1; }
         let eos = p.eos_token_ids.binary_search(&selected).is_ok();
-        let score = if p.capture_logprobs { Some(raw_logprob(logits, selected, control, index)?) } else { None };
         let mut marker_consumed = self.marker_consumed;
         let decoded = if eos { Ok(DecodedProposal::Piece(Vec::new())) } else {
             DecodedProposal::decode(decoder, &mut self.output.token_ids, selected, &mut marker_consumed)

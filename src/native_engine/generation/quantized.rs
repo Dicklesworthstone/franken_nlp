@@ -128,7 +128,6 @@ impl Int8GenerationPlan {
                 driver.append(token)?;
                 if needs_selection {
                     let logits = driver.logits()?;
-                    check_logits(&logits)?;
                     row.record_forward(true)?;
                     row.emit_next(&logits, decoder, sink, driver.control())?;
                 } else { row.record_forward(false)?; }

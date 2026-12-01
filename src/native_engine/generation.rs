@@ -318,7 +318,6 @@ impl GenerationPlan {
             }
             row.record_forward(needs_selection)?;
             if let Some(logits) = logits {
-                check_logits(&logits)?;
                 row.emit_next(&logits, decoder, sink, control)?;
             }
         }
@@ -332,20 +331,15 @@ fn check_logits(logits: &[f32]) -> Result<(), GenerationError> {
     if logits.len() != NANBEIGE_VOCAB_SIZE || logits.iter().any(|v| !v.is_finite()) { return Err(GenerationError::InvalidLogits); }
     Ok(())
 }
-fn raw_logprob<C: DecodeStepControl + ?Sized>(logits: &[f32], selected: u32,
+/// The selection pass has already checked every raw row and observed its maximum.
+fn raw_logprob<C: DecodeStepControl + ?Sized>(logits: &[f32], selected: u32, maximum: f32,
     control: &mut C, step: usize) -> Result<f32, GenerationError> {
     if logits.len() != NANBEIGE_VOCAB_SIZE || selected as usize >= logits.len() {
         return Err(GenerationError::InvalidLogits);
     }
     let mut checkpoints = super::sampler::SamplingCheckpoints::new(control, step);
     checkpoints.checkpoint().map_err(policy::sampler_error)?;
-    let mut maximum = f64::NEG_INFINITY;
-    for &value in logits {
-        checkpoints.visit().map_err(policy::sampler_error)?;
-        if !value.is_finite() { return Err(GenerationError::InvalidLogits); }
-        maximum = maximum.max(f64::from(value));
-    }
-    checkpoints.checkpoint().map_err(policy::sampler_error)?;
+    let maximum = f64::from(maximum);
     let mut sum = 0.0_f64;
     for &value in logits {
         checkpoints.visit().map_err(policy::sampler_error)?;

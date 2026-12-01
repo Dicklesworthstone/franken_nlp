@@ -150,7 +150,7 @@ fn drive<D: DecodeByteDecoder, S: DecodeEventSink, C: DecodeStepControl, F: Forw
             }
             cursor.record_forward(scheduled.project)?;
             if let Some(logits) = result.logits {
-                check_logits(&logits)?; cursor.emit_next(&logits, decoder, sink, control)?;
+                cursor.emit_next(&logits, decoder, sink, control)?;
             }
             if cursor.done { forward.close(scheduled.row)?; }
         }

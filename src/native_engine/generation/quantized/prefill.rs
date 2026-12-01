@@ -43,7 +43,6 @@ impl Int8GenerationPlan {
                 let last = index + 1 == self.plan.prompt.len();
                 if last {
                     let logits = driver.logits()?;
-                    check_logits(&logits)?;
                     row.record_forward(true)?;
                     row.emit_next(&logits, decoder, sink, driver.control())?;
                 } else { row.record_forward(false)?; }
@@ -54,7 +53,6 @@ impl Int8GenerationPlan {
                 if !needs_selection { return Err(GenerationError::Contract("prefill cursor reconciliation").into()); }
                 driver.append(token)?;
                 let logits = driver.logits()?;
-                check_logits(&logits)?;
                 row.record_forward(true)?;
                 row.emit_next(&logits, decoder, sink, driver.control())?;
             }

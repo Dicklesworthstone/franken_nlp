@@ -37,7 +37,6 @@ impl Int4GenerationPlan {
             for index in 0..self.plan.prompt.len() {
                 if index + 1 == self.plan.prompt.len() {
                     let logits = driver.logits()?;
-                    check_logits(&logits)?;
                     row.record_forward(true)?;
                     row.emit_next(&logits, decoder, sink, driver.control())?;
                 } else { row.record_forward(false)?; }
@@ -48,7 +47,6 @@ impl Int4GenerationPlan {
                 if !needs_selection { return Err(GenerationError::Contract("INT4 prefill cursor reconciliation").into()); }
                 driver.append(token)?;
                 let logits = driver.logits()?;
-                check_logits(&logits)?;
                 row.record_forward(true)?;
                 row.emit_next(&logits, decoder, sink, driver.control())?;
             }

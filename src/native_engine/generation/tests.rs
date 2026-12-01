@@ -393,14 +393,14 @@ fn controlled_raw_logprobs_keep_full_denominator_bits_and_terminal_cancel_causes
     let mut completed = SelectionControl::default();
     for selected in [0, NANBEIGE_VOCAB_SIZE / 2, NANBEIGE_VOCAB_SIZE - 1] {
         let expected = ((f64::from(logits[selected]) - maximum) - sum.ln()) as f32;
-        let actual = raw_logprob(&logits, selected as u32, &mut Continue, 0).unwrap();
+        let actual = raw_logprob(&logits, selected as u32, maximum as f32, &mut Continue, 0).unwrap();
         assert_eq!(actual.to_bits(), expected.to_bits());
     }
-    raw_logprob(&logits, 0, &mut completed, 0).unwrap();
+    raw_logprob(&logits, 0, maximum as f32, &mut completed, 0).unwrap();
     for cause in CANCELLATION_KINDS {
         for stop_at in [1, 2, completed.calls / 2, completed.calls] {
             let mut control = SelectionControl { stop_at: Some(stop_at), cause: Some(cause), ..Default::default() };
-            assert!(matches!(raw_logprob(&logits, 0, &mut control, 0),
+            assert!(matches!(raw_logprob(&logits, 0, maximum as f32, &mut control, 0),
                 Err(GenerationError::Cancelled(actual)) if actual == cause));
             assert_eq!(control.calls, stop_at);
         }
