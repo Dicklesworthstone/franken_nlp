@@ -9,10 +9,10 @@ use crate::{
 
 pub const TOKEN_SPLIT_PROFILE: &str = "utf8-partition-pinned-sp-bpe-no-bos-eos-v1";
 // Keep uninterruptible encoder calls small. The cumulative limits include retries.
-const MAX_PROBE_BYTES: usize = 4096;
+pub(super) const MAX_PROBE_BYTES: usize = 4096;
 const MAX_PROBES: usize = 65_536;
 
-fn admit(source: &str, options: SplitOptions, max_chunk_tokens: usize, budget: TextBudget) -> Result<(), TextError> {
+pub(super) fn admit(source: &str, options: SplitOptions, max_chunk_tokens: usize, budget: TextBudget) -> Result<(), TextError> {
     budget.admit(source)?;
     if !(4..=super::MAX_BYTES).contains(&options.max_chunk_bytes) || max_chunk_tokens == 0 {
         return Err(TextError::InvalidOptions);
@@ -36,22 +36,39 @@ pub(crate) fn split_by_tokens_cached<'s>(
     source: &'s str, options: SplitOptions, max_chunk_tokens: usize, budget: TextBudget,
     tokenizer: &EmbeddedTokenizer, mut cancelled: impl FnMut() -> Option<DecodeCancellationKind>,
 ) -> Result<SplitText<'s>, TextError> {
+    partition(source, options, max_chunk_tokens, budget, Encoding::Pinned, |text| {
+        tokenizer.tokenizer().encode_ids_with_options(text, EncodeOptions { add_bos: false, add_eos: false })
+            .map(|ids| ids.len()).map_err(|_| TextError::Tokenization)
+    }, &mut cancelled)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Encoding { Pinned, ByteFallback, SafeBpe }
+
+pub(super) fn partition<'s>(
+    source: &'s str, options: SplitOptions, max_chunk_tokens: usize, budget: TextBudget,
+    encoding: Encoding, mut count: impl FnMut(&str) -> Result<usize, TextError>,
+    mut cancelled: impl FnMut() -> Option<DecodeCancellationKind>,
+) -> Result<SplitText<'s>, TextError> {
     admit(source, options, max_chunk_tokens, budget)?;
     // A tiny token limit must not repeatedly tokenize a 4 KiB suffix to emit
     // a single token. This bounds probe geometry; actual counts decide fit.
     let max_candidate = options.max_chunk_bytes.min(MAX_PROBE_BYTES);
-    let mut probe_cap = max_chunk_tokens.saturating_mul(8).clamp(4, max_candidate);
+    let mut probe_cap = if encoding == Encoding::ByteFallback {
+        max_chunk_tokens.min(options.max_chunk_bytes)
+    } else {
+        max_chunk_tokens.saturating_mul(8).clamp(4, max_candidate)
+    };
     let mut probe_bytes = source.len().saturating_mul(32);
     let mut max_probes = MAX_PROBES;
     let mut whole_tokens = None;
-    if source.len() > probe_cap && source.len() <= max_candidate {
+    if encoding == Encoding::Pinned && source.len() > probe_cap && source.len() <= max_candidate {
         // The geometric starting width is a work heuristic, not a token bound.
         // A longer added token (or ordinary merged piece) may fit intact.
         if let Some(cause) = cancelled() { return Err(TextError::Cancelled(cause)); }
         probe_bytes -= source.len();
         max_probes -= 1;
-        let count = tokenizer.tokenizer().encode_ids_with_options(source, EncodeOptions { add_bos: false, add_eos: false })
-            .map_err(|_| TextError::Tokenization)?.len();
+        let count = count(source)?;
         if let Some(cause) = cancelled() { return Err(TextError::Cancelled(cause)); }
         if count <= max_chunk_tokens {
             probe_cap = source.len();
@@ -64,11 +81,11 @@ pub(crate) fn split_by_tokens_cached<'s>(
         max_chunks: budget.max_items.max(1), max_tokenizer_calls: max_probes,
     };
     let mut cause = None;
+    let mut count_failure = None;
     let plan = ChunkPlan::build_with_checkpoints_and_byte_cap(source, limits, probe_cap, |text| {
         if text.len() == source.len() && let Some(count) = whole_tokens { return Ok(count); }
         probe_bytes = probe_bytes.checked_sub(text.len()).ok_or(MapReduceError::TokenizerBudget)?;
-        tokenizer.tokenizer().encode_ids_with_options(text, EncodeOptions { add_bos: false, add_eos: false })
-            .map(|ids| ids.len()).map_err(|_| MapReduceError::Tokenizer)
+        count(text).map_err(|error| { count_failure = Some(error); MapReduceError::Tokenizer })
     }, || {
         cause = cancelled();
         if cause.is_some() { Err(MapReduceError::Cancelled) } else { Ok(()) }
@@ -80,7 +97,8 @@ pub(crate) fn split_by_tokens_cached<'s>(
         MapReduceError::TokenBudget => TextError::TokenBudget,
         MapReduceError::TokenizerBudget => TextError::TokenizerWorkBudget,
         MapReduceError::AllocationRefused => TextError::AllocationRefused,
-        MapReduceError::Tokenizer | MapReduceError::InvalidTokenCount | MapReduceError::InvalidSpan => TextError::Tokenization,
+        MapReduceError::Tokenizer => count_failure.unwrap_or(TextError::Tokenization),
+        MapReduceError::InvalidTokenCount | MapReduceError::InvalidSpan => TextError::Tokenization,
     })?;
     let mut chunks = Vec::new();
     chunks.try_reserve_exact(plan.chunks().len()).map_err(|_| TextError::AllocationRefused)?;
@@ -92,7 +110,9 @@ pub(crate) fn split_by_tokens_cached<'s>(
         chunks.push(chunk);
     }
     let original_scalars = chunks.last().map_or(0, |chunk| chunk.span.scalar_end);
-    let result = SplitText { schema_version: 1, profile: TOKEN_SPLIT_PROFILE,
+    let profile = match encoding { Encoding::Pinned => TOKEN_SPLIT_PROFILE,
+        Encoding::ByteFallback => super::BYTE_SPLIT_PROFILE, Encoding::SafeBpe => super::SAFE_SPLIT_PROFILE };
+    let result = SplitText { schema_version: 1, profile,
         options: ReportSplitOptions { max_chunk_bytes: options.max_chunk_bytes, max_chunk_tokens: Some(max_chunk_tokens) },
         original_bytes: source.len(), original_scalars, chunks };
     budget.result(&result)?;

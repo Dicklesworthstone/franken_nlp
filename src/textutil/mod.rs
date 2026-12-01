@@ -4,6 +4,9 @@ use std::{error::Error, fmt, io::Read};
 use serde::{Deserialize, Serialize};
 use crate::validation::grounded_fields::VerifiedSourceSpan;
 
+mod native_split;
+pub use native_split::{safe_split_policy, split_by_native_tokens, BYTE_SPLIT_PROFILE, SAFE_SPLIT_PROFILE};
+pub(crate) use native_split::split_by_native_tokens_cached;
 mod token_split;
 pub use token_split::{split_by_tokens, TOKEN_SPLIT_PROFILE};
 pub(crate) use token_split::split_by_tokens_cached;

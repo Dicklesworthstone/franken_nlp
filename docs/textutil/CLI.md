@@ -76,12 +76,32 @@ no overlap duplicated, and no character or separator is synthesized. The byte
 ceiling must be at least 4 to admit every Unicode scalar. Chunk-count or output
 exhaustion returns no result rather than truncating the document.
 
-With `--max-chunk-tokens`, each chunk includes a `tokens` count equal to
+With `--max-chunk-tokens` and the default encoding, each chunk includes a `tokens` count equal to
 running `fnlp tokens --no-bos` on that chunk alone. The pinned tokenizer
 recognizes added tokens and inserts neither BOS nor EOS. Prompt scaffolding and
 output tokens use separate budgets. The planner probes at most 4096 bytes at
 a time and may leave room under either limit. If an indivisible scalar or
 CRLF exceeds the token limit, the whole document fails.
+
+For chunks going into a native task, select the task's input encoding.
+
+```sh
+fnlp split --input-encoding byte-fallback --max-chunk-tokens 256 --json document.txt
+fnlp split --input-encoding safe-bpe-v1 --max-chunk-tokens 256 --json document.txt
+```
+
+Byte fallback counts one token per original UTF-8 byte. Safe BPE encodes each
+candidate independently with the pinned native encoder and rejects template
+control IDs. Literal marker text remains document data. Both modes preserve
+CRLF pairs and original byte and scalar offsets. Reserve context separately for
+the rest of the prompt and generated output.
+
+Safe BPE probes up to 4,096 bytes at a time. Across the entire document,
+including candidates that exceed the token cap, the planner allows 65,536
+probes and at most 32 times the original byte length in input bytes and output
+tokens processed. `--max-tokenizer-pair-checks` (default 4,194,304) and
+`--max-tokenizer-pair-bytes` (default 67,108,864) bound all pair work for the
+document. Exhausting a limit rejects the result before any chunks are emitted.
 
 ## Narrow normalization and coordinate maps
 

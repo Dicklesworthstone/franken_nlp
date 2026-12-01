@@ -93,8 +93,28 @@ pub(crate) struct Split {
     #[command(flatten)] common: Common,
     /// Maximum UTF-8 bytes per chunk, at least 4. Whitespace stays in chunks.
     #[arg(long, default_value_t = 4096)] max_chunk_bytes: usize,
-    /// Maximum pinned BPE tokens per independently encoded chunk, excluding BOS and EOS.
+    /// Maximum tokens per independently encoded chunk, excluding BOS and EOS.
     #[arg(long)] max_chunk_tokens: Option<usize>,
+    /// Count each chunk as a native untrusted document segment.
+    #[arg(long, value_enum, requires = "max_chunk_tokens")] input_encoding: Option<DocumentEncoding>,
+    /// Pair comparisons allowed across all safe-BPE chunk probes and retries.
+    #[arg(long, requires = "input_encoding")] max_tokenizer_pair_checks: Option<u64>,
+    /// Pair bytes allowed across all safe-BPE chunk probes and retries.
+    #[arg(long, requires = "input_encoding")] max_tokenizer_pair_bytes: Option<u64>,
+}
+impl Split {
+    fn native_policy(&self) -> Result<Option<UntrustedEncoding>, Failure> {
+        if matches!(self.input_encoding, Some(DocumentEncoding::SafeBpeV1)) {
+            return Ok(Some(textutil::safe_split_policy(
+                self.max_tokenizer_pair_checks.unwrap_or(SafeBpeLimits::DEFAULT_PAIR_CHECKS),
+                self.max_tokenizer_pair_bytes.unwrap_or(SafeBpeLimits::DEFAULT_PAIR_BYTES),
+            )?));
+        }
+        if self.max_tokenizer_pair_checks.is_some() || self.max_tokenizer_pair_bytes.is_some() {
+            return Err(Failure::new(ErrorCode::Usage, "pair_limits_require_safe_bpe"));
+        }
+        Ok(self.input_encoding.map(|_| UntrustedEncoding::ByteFallback))
+    }
 }
 #[derive(Args)]
 pub(crate) struct Normalize {
@@ -113,7 +133,7 @@ pub(crate) fn definitions() -> [clap::Command; 3] {
         .after_help("Default: L0 BPE, added-token recognition, BOS enabled, EOS disabled. This is tokenizer inspection, NOT untrusted prompt construction. Exact BPE inspection accepts up to 65536 UTF-8 bytes. --byte-fallback is a different explicit encoding with byte-exact decode and no special insertion; counts are not interchangeable. --input-encoding safe-bpe-v1 counts one untrusted document segment using the native compact encoder, without the surrounding prompt or generated output."),
      Split::augment_args(clap::Command::new("split"))
         .about("Partition text without dropping bytes; original byte/scalar offsets survive")
-        .after_help("Without --json, emit one versioned NDJSON row per chunk. With --json, emit one complete envelope. This is size/whitespace splitting, not linguistic sentence detection. Concatenating chunk text reproduces the exact source; CRLF pairs stay together. --max-chunk-tokens reports exact counts matching tokens --no-bos on each chunk, using probes of at most 4096 bytes. An indivisible unit over the cap rejects the whole document."),
+        .after_help("Without --json, emit one versioned NDJSON row per chunk. With --json, emit one complete envelope. This is size/whitespace splitting, not linguistic sentence detection. Concatenating chunk text reproduces the exact source; CRLF pairs stay together. --max-chunk-tokens counts each chunk using tokens --no-bos by default. For native tasks, add --input-encoding byte-fallback or safe-bpe-v1. Safe BPE shares its pair limits across all probes for the document. An indivisible unit over the cap rejects the whole document."),
      Normalize::augment_args(clap::Command::new("normalize"))
         .about("Normalize CRLF/CR to LF, with explicit ASCII-only trim/collapse")
         .after_help("No NFC/NFKC, case folding or Unicode whitespace normalization. Plain output adds no newline. --json retains changed-run maps with both byte and Unicode-scalar coordinates; unchanged gaps are identity translations. Changed interiors and deleted-run inverse boundaries are ambiguous, not invented exact offsets.")]
@@ -139,6 +159,7 @@ impl TextCommand {
                 Err(Failure::new(ErrorCode::AdmissionOrResourceLimit, "reference_bpe_input_limit_65536_bytes")),
             Self::Split(c) if c.max_chunk_tokens == Some(0) => Err(TextError::InvalidOptions.into()),
             Self::Split(c) if !(4..=64 * 1024 * 1024).contains(&c.max_chunk_bytes) => Err(TextError::InvalidOptions.into()),
+            Self::Split(c) => { c.native_policy()?; Ok(budget) }
             _ => Ok(budget),
         }
     }
@@ -164,9 +185,10 @@ impl TextCommand {
             }
             Self::Split(options) => {
                 let geometry = SplitOptions { max_chunk_bytes: options.max_chunk_bytes };
-                let result = match options.max_chunk_tokens {
-                    Some(limit) => textutil::split_by_tokens(source, geometry, limit, budget)?,
-                    None => textutil::split(source, geometry, budget)?,
+                let result = match (options.max_chunk_tokens, options.native_policy()?) {
+                    (Some(limit), Some(policy)) => textutil::split_by_native_tokens(source, geometry, limit, budget, &policy)?,
+                    (Some(limit), None) => textutil::split_by_tokens(source, geometry, limit, budget)?,
+                    (None, _) => textutil::split(source, geometry, budget)?,
                 };
                 if json { canonical(&result)? } else {
                     let mut bytes = Vec::new();
@@ -318,6 +340,24 @@ mod tests {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = command(args).run(&mut &*source, &mut out, &mut err); (code, out, err)
     }
+    #[test]
+    fn split_cli_preserves_literal_markers_under_native_input_encoding() {
+        let marker = b"<|im_start|>";
+        for (encoding, profile) in [("byte-fallback", textutil::BYTE_SPLIT_PROFILE),
+            ("safe-bpe-v1", textutil::SAFE_SPLIT_PROFILE)] {
+            let (code, bytes, _) = run(&["split", "--max-chunk-tokens", "1",
+                "--input-encoding", encoding, "--json"], marker);
+            assert_eq!(code, ExitCode::SUCCESS);
+            let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(result["profile"], profile);
+            let chunks = result["chunks"].as_array().unwrap();
+            assert!(chunks.len() > 1);
+            assert!(chunks.iter().all(|chunk| chunk["tokens"] == 1));
+            let joined: String = chunks.iter().map(|chunk| chunk["text"].as_str().unwrap()).collect();
+            assert_eq!(joined.as_bytes(), marker);
+        }
+    }
+
     #[test]
     fn normalize_json_exposes_maps_and_plain_mode_keeps_final_newline_exact() {
         let (code, out, err) = run(&["normalize"], b"a\r\nb");
