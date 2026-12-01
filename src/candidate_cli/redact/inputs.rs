@@ -55,6 +55,40 @@ fn reject_stdin_alias(file: &File) -> Result<(), CandidateError> {
     Ok(())
 }
 
+#[cfg(all(feature = "metadata-store", feature = "asupersync-runtime", target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")))]
+impl Inputs {
+    /// Bind both protected-job handles before decoding limits or reading a key.
+    pub(in crate::candidate_cli) fn job_files(key_path: &Path, limits_path: &Path,
+        key_stdin: bool, population_stdin: bool) -> Result<(File, File), CandidateError> {
+        let key = local_io::open_key(key_path).map_err(|_| CandidateError::Input)?;
+        let limits = Inputs::protected(limits_path)?;
+        if key_stdin || population_stdin { reject_stdin_alias(&key)?; }
+        if key_stdin { reject_stdin_alias(&limits)?; }
+        Self::reject_job_key_alias(&key, &limits)?;
+        Ok((key, limits))
+    }
+
+    fn reject_job_key_alias(key: &File, input: &File) -> Result<(), CandidateError> {
+        if local_io::same_file(key, input).map_err(|_| CandidateError::Input)? {
+            return Err(CandidateError::Arguments);
+        }
+        Ok(())
+    }
+
+    pub(in crate::candidate_cli) fn check_job_key(&self, key: &File) -> Result<(), CandidateError> {
+        for file in self.document.iter().chain(self.options.iter()) {
+            Self::reject_job_key_alias(key, file)?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::candidate_cli) fn into_job_reader<R: Read + Send + 'static>(self,
+        stdin: R, capacity: usize, use_retained_input: bool) -> Box<dyn BufRead + Send> {
+        if use_retained_input { Box::new(std::io::empty()) } else { self.into_reader(stdin, capacity) }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -71,6 +105,22 @@ mod tests {
                 Err(CandidateError::Arguments)));
             assert!(matches!(Inputs::open(&document, Some(&alias), true, Inputs::protected),
                 Err(CandidateError::Arguments)));
+            #[cfg(all(feature = "metadata-store", feature = "asupersync-runtime", target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")))]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+                let job = root.join("job-key");
+                fs::write(&job, [3; 32]).unwrap();
+                fs::set_permissions(&job, fs::Permissions::from_mode(0o600)).unwrap();
+                assert!(matches!(Inputs::job_files(&job, &job, false, false), Err(CandidateError::Arguments)));
+                assert!(matches!(Inputs::job_files(&job, &alias, true, false), Err(CandidateError::Arguments)));
+                let (job_key, _) = Inputs::job_files(&job, &document, true, false).unwrap();
+                for (source, options) in [(&job, None), (&document, Some(job.as_path()))] {
+                    let inputs = Inputs::open(source, options, true, Inputs::protected).unwrap();
+                    assert!(matches!(inputs.check_job_key(&job_key), Err(CandidateError::Arguments)));
+                }
+            }
             let mut inputs = Inputs::open(&document, None, true, Inputs::protected).unwrap();
             // Replacing the checked pathname must never redirect a later read.
             fs::rename(&alias, &document).unwrap();

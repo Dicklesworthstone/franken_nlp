@@ -17,12 +17,6 @@ fn host_limits(command: &RedactCommand, common: &CandidateArgs, limits: Limits,
         journal_reserve_bytes: command.retention.journal_bytes()?,
         serialization_reserve_bytes: command.retention.serialization_bytes()? })
 }
-fn read_config(session: &Session, path: &std::path::Path, cap: usize) -> Result<String, CandidateError> {
-    session.remaining()?;
-    let mut file = crate::local_io::open_document(path).map_err(|_| CandidateError::Input)?;
-    let text = read_input(&mut file, cap)?;
-    session.remaining()?; Ok(text)
-}
 
 // Quote the actual retained owner after bounded JobLimits parsing but before
 // protected keys, options, original/retained population IO or model loading.
@@ -78,8 +72,17 @@ pub(super) fn execute<R: Read + Send + 'static, W: Write + Send + 'static>(
     let prefill = command.prefill.limits()?;
     let session = Session::new_with_prefill(&common, limits, prefill)?;
     let path = retention.job_limits.as_ref().ok_or(CandidateError::Arguments)?;
-    let lifetime = job_cli::parse_limits(&read_config(&session, path, job_cli::LIMIT_BYTES)?)
+    let use_retained_input = retention.input_retention.use_retained_input;
+    let population_stdin = command.input.as_os_str() == "-" && !use_retained_input;
+    let (mut key_file, mut limits_file) = Inputs::job_files(
+        retention.job_key_file.as_deref().ok_or(CandidateError::Arguments)?, path,
+        command.key_stdin, population_stdin)?;
+    let limits_text = checked_session_stage(|| read_input(&mut limits_file, job_cli::LIMIT_BYTES),
+        || session.remaining().map(|_| ()))?;
+    let lifetime = job_cli::parse_limits(&limits_text)
         .map_err(|_| CandidateError::Input)?;
+    drop(limits_text);
+    drop(limits_file);
     retention.check_limits(&command, envelope, lifetime)?;
     let host = host_limits(&command, &common, limits, envelope, &session)?;
     let input_memory = retention.input_retention.input_memory().map_err(|_| CandidateError::Arguments)?;
@@ -87,12 +90,16 @@ pub(super) fn execute<R: Read + Send + 'static, W: Write + Send + 'static>(
     if minimum > limits.memory_bytes { return Err(CandidateError::Memory); }
     // Independent protected job secret. Never substitute it for the user's
     // pseudonym key or create either key implicitly on start/resume.
-    let key = JobSecret::read(retention.job_key_file.as_ref().ok_or(CandidateError::Arguments)?)
-        .map_err(|_| CandidateError::Input)?;
+    let mut inputs = Inputs::open(&command.input, command.ner_options.as_deref(),
+        command.key_stdin, Inputs::protected)?;
+    inputs.check_job_key(&key_file)?;
+    let key = JobSecret::read_protected(&mut key_file).map_err(|_| CandidateError::Input)?;
+    drop(key_file);
     let request = command.request();
     let secret = key_scope(&command, &mut input, &request)?;
     session.remaining()?;
-    let options = command.ner_options.as_ref().map(|p| read_config(&session, p, source::OPTIONS_BYTES)).transpose()?;
+    let options = checked_session_stage(|| inputs.read_options(source::OPTIONS_BYTES),
+        || session.remaining().map(|_| ()))?;
     let ner = command::ner_options(options.as_deref())?;
     drop(detectors::detect("", &request.rules, request.rule_budget).map_err(|_| CandidateError::Planning)?);
     let facts = session.facts(&common)?;
@@ -102,8 +109,7 @@ pub(super) fn execute<R: Read + Send + 'static, W: Write + Send + 'static>(
     let identity = source_identity(&facts, &planner, BuiltInTask::Ner)?;
     let prepared = prepare(&command, limits, envelope, &planner, identity, ner, request)?;
     session.remaining()?;
-    let reader = job_cli::population_reader(mode, retention.input_retention, &command.input, input, IO_BUFFER_BYTES)
-        .map_err(|_| CandidateError::Input)?;
+    let reader = inputs.into_job_reader(input, IO_BUFFER_BYTES, use_retained_input);
     let cancellation = CancellationToken::default();
     let model = session.load(&common, limits, &facts, cancellation.clone())?;
     // Refresh remaining time after preparation/loading; do not renew it.

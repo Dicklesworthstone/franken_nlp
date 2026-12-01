@@ -32,8 +32,13 @@ impl JobSecret {
     /// Read exactly 32 bytes using the existing private-parent/no-symlink key
     /// reader. Missing, wrong-sized and insecure key files fail closed.
     pub fn read(path: &std::path::Path) -> Result<Self, JobError> {
-        use std::io::Read;
         let mut file = crate::local_io::open_key(path).map_err(|_| JobError::UnsafeStorage)?;
+        Self::read_protected(&mut file)
+    }
+
+    /// Consume the same owner-only handle previously checked for input aliases.
+    pub(crate) fn read_protected(file: &mut std::fs::File) -> Result<Self, JobError> {
+        use std::io::Read;
         let mut bytes = [0_u8; 32];
         file.read_exact(&mut bytes).map_err(|_| JobError::Io)?;
         let mut extra = [0_u8; 1];

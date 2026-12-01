@@ -29,19 +29,33 @@ pub(super) fn execute<R: Read + Send + 'static>(mode: RunMode, args: Int4Args,
     // Declared before private allocations; survives their drop and final report flush.
     let _preparation = lease.reserve(MemoryClass::JobBuffers, admitted.common.preparation_bytes)
         .map_err(|_| CandidateError::Memory)?.commit().map_err(|_| CandidateError::Memory)?;
-    let lifetime = job_cli::parse_limits(&read_config(&job.storage.limits_file, job_cli::LIMIT_BYTES, &remaining)?)?;
+    remaining()?;
+    let key_stdin = job.document.redaction.flags.key_stdin;
+    let use_retained_input = job.storage.input_retention.use_retained_input;
+    let population_stdin = args.input.as_os_str() == "-" && !use_retained_input;
+    let (mut key_file, mut limits_file) = shared::inputs::Inputs::job_files(&job.storage.key_file,
+        &job.storage.limits_file, key_stdin, population_stdin)?;
+    let limits_text = read_input(&mut limits_file, job_cli::LIMIT_BYTES)?;
+    remaining()?;
+    let lifetime = job_cli::parse_limits(&limits_text)?;
+    drop(limits_text);
+    drop(limits_file);
     let limits = job.lifetime_limits(&args, admitted, lifetime)?;
     let common = limits.common;
     check_host_quote(host_limits(&args, limits, remaining()?), lifetime, limits.buffer_bytes, input_memory)?;
     // Protected job-authentication key is separate from the caller's binary
     // pseudonym key. Neither is generated, reused as sampling entropy or printed.
-    let key = JobSecret::read(&job.storage.key_file).map_err(job_failure)?;
+    let mut inputs = shared::inputs::Inputs::open(&args.input, job.document.redaction.source.options_path(),
+        key_stdin, shared::inputs::Inputs::protected)?;
+    inputs.check_job_key(&key_file)?;
+    let key = JobSecret::read_protected(&mut key_file).map_err(job_failure)?;
+    drop(key_file);
     remaining()?;
     let request = job.document.request(&args, limits.document);
     let secret = key_scope(&job, &mut input, &request)?;
     remaining()?;
-    let options = job.document.redaction.source.options_path()
-        .map(|path| read_config(path, crate::candidate_cli::source::OPTIONS_BYTES, &remaining)).transpose()?;
+    let options = inputs.read_options(crate::candidate_cli::source::OPTIONS_BYTES)?;
+    remaining()?;
     let ner = shared::ner_options(options.as_deref())?;
     drop(options);
     drop(detectors::detect("", &request.rules, request.rule_budget).map_err(|_| CandidateError::Planning)?);
@@ -76,7 +90,7 @@ pub(super) fn execute<R: Read + Send + 'static>(mode: RunMode, args: Int4Args,
     remaining()?;
     // No caller stdio lock crosses the physical boundary. All decoded original
     // text is also checked against config.max_source_bytes by the durable adapter.
-    let reader = job_cli::population_reader(mode, job.storage.input_retention, &args.input, input, IO_BUFFER_BYTES)?;
+    let reader = inputs.into_job_reader(input, IO_BUFFER_BYTES, use_retained_input);
     let host = host_limits(&args, limits, remaining()?);
     let job_id = job.storage.job_id;
     let materialize = job.storage.materialize;
@@ -143,14 +157,6 @@ fn key_scope(job: &JobArgs, input: &mut impl Read, request: &RedactionRequest)
     request.actions.check_key(context.as_ref()).map_err(|_| CandidateError::Arguments)?;
     drop(context);
     Ok(secret)
-}
-fn read_config(path: &std::path::Path, cap: usize,
-    remaining: &impl Fn() -> Result<Duration, CandidateError>) -> Result<String, Failure> {
-    remaining()?;
-    let mut file = crate::local_io::open_document(path).map_err(|_| CandidateError::Input)?;
-    let text = read_input(&mut file, cap)?;
-    remaining()?;
-    Ok(text)
 }
 fn host_limits(args: &Int4Args, limits: JobExecutionLimits, remaining: Duration) -> JobHostLimits {
     JobHostLimits {

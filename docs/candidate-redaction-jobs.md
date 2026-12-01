@@ -190,6 +190,8 @@ fnlp candidate redact original.ndjson --ndjson --store-results \
   --job-key-file ./job.key --job-limits ./job-limits.json < ./pii.key
 ```
 
+INT8 and INT4 redaction jobs compare the opened corpus, NER options and limits files with the job key and any redirected pseudonym key before consuming them as plaintext. Both secrets must have independent file identities. A retained-input resume takes its population from the authenticated job store, leaving stdin available for the pseudonym key.
+
 `pii.key` supplies raw 32..4096-byte caller-owned high-entropy pseudonym material;
 `job.key` is the separate protected 32-byte job-authentication secret. Neither
 has an argv key-bytes option. The original corpus must be a file when stdin is
