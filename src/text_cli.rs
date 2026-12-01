@@ -5,7 +5,8 @@ use clap::{Args, ArgMatches, FromArgMatches};
 use serde::Serialize;
 use crate::{canonjson, error::ErrorCode, execution_identity::Sha256Digest,
     local_io::{self, Destination}, textutil::{self, NormalizeOptions, SplitOptions, TextBudget, TextError},
-    tokenizer::{bpe::EncodeOptions, embedded::{EmbeddedTokenizer, PINNED_ADDED_TOKENS_BYTES,
+    tokenizer::{bpe::EncodeOptions, pinned_controls,
+        untrusted::{SafeBpeLimits, SafeBpeWork, UntrustedDocumentEncoder, UntrustedDocumentError, UntrustedEncoding}, embedded::{EmbeddedTokenizer, PINNED_ADDED_TOKENS_BYTES,
         PINNED_TOKENIZER_CONFIG_BYTES, PINNED_SPECIAL_TOKENS_MAP_BYTES}},
 };
 
@@ -40,6 +41,12 @@ impl Common {
     }
     fn file_output(&self) -> Option<&PathBuf> { self.output.as_ref().filter(|p| p.as_os_str() != "-") }
 }
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum DocumentEncoding {
+    ByteFallback,
+    #[value(name = "safe-bpe-v1")] SafeBpeV1,
+}
+
 #[derive(Args)]
 pub(crate) struct Tokens {
     #[command(flatten)] common: Common,
@@ -50,8 +57,37 @@ pub(crate) struct Tokens {
     /// Append the pinned EOS ID after L0 BPE encoding.
     #[arg(long, conflicts_with = "byte_fallback")] eos: bool,
     /// Explicit byte-table encoding (no BOS/EOS or added-token recognition).
-    #[arg(long, conflicts_with_all = ["no_bos", "eos"])] byte_fallback: bool,
+    #[arg(long, conflicts_with_all = ["no_bos", "eos", "input_encoding"])] byte_fallback: bool,
+    /// Inspect one untrusted document segment as encoded by a native task.
+    #[arg(long, value_enum, conflicts_with_all = ["no_bos", "eos"])]
+    input_encoding: Option<DocumentEncoding>,
+    /// Total pair comparisons allowed for this safe-bpe-v1 segment.
+    #[arg(long, requires = "input_encoding")] max_tokenizer_pair_checks: Option<u64>,
+    /// Total pair bytes allowed for this safe-bpe-v1 segment.
+    #[arg(long, requires = "input_encoding")] max_tokenizer_pair_bytes: Option<u64>,
 }
+impl Tokens {
+    fn byte_only(&self) -> bool {
+        self.byte_fallback || matches!(self.input_encoding, Some(DocumentEncoding::ByteFallback))
+    }
+
+    fn compact_limits(&self, budget: TextBudget) -> Result<Option<SafeBpeLimits>, Failure> {
+        if !matches!(self.input_encoding, Some(DocumentEncoding::SafeBpeV1)) {
+            if self.max_tokenizer_pair_checks.is_some() || self.max_tokenizer_pair_bytes.is_some() {
+                return Err(Failure::new(ErrorCode::Usage, "pair_limits_require_safe_bpe"));
+            }
+            return Ok(None);
+        }
+        let limits = SafeBpeLimits {
+            max_input_bytes: budget.max_input_bytes, max_output_tokens: budget.max_items,
+            max_pair_checks: self.max_tokenizer_pair_checks.unwrap_or(SafeBpeLimits::DEFAULT_PAIR_CHECKS),
+            max_pair_bytes: self.max_tokenizer_pair_bytes.unwrap_or(SafeBpeLimits::DEFAULT_PAIR_BYTES),
+        };
+        limits.validate().map_err(|_| Failure::new(ErrorCode::Usage, "invalid_safe_bpe_limits"))?;
+        Ok(Some(limits))
+    }
+}
+
 #[derive(Args)]
 pub(crate) struct Split {
     #[command(flatten)] common: Common,
@@ -74,7 +110,7 @@ pub(crate) fn definitions() -> [clap::Command; 3] {
     [Tokens::augment_args(clap::Command::new("tokens"))
         .mut_arg("max_input_bytes", |a| a.default_value("65536"))
         .about("Inspect exact pinned tokenizer counts/IDs without model weights")
-        .after_help("Default: L0 BPE, added-token recognition, BOS enabled, EOS disabled. This is tokenizer inspection, NOT untrusted prompt construction. Exact BPE inspection accepts up to 65536 UTF-8 bytes. --byte-fallback is a different explicit encoding with byte-exact decode and no special insertion; counts are not interchangeable."),
+        .after_help("Default: L0 BPE, added-token recognition, BOS enabled, EOS disabled. This is tokenizer inspection, NOT untrusted prompt construction. Exact BPE inspection accepts up to 65536 UTF-8 bytes. --byte-fallback is a different explicit encoding with byte-exact decode and no special insertion; counts are not interchangeable. --input-encoding safe-bpe-v1 counts one untrusted document segment using the native compact encoder, without the surrounding prompt or generated output."),
      Split::augment_args(clap::Command::new("split"))
         .about("Partition text without dropping bytes; original byte/scalar offsets survive")
         .after_help("Without --json, emit one versioned NDJSON row per chunk. With --json, emit one complete envelope. This is size/whitespace splitting, not linguistic sentence detection. Concatenating chunk text reproduces the exact source; CRLF pairs stay together. --max-chunk-tokens reports exact counts matching tokens --no-bos on each chunk, using probes of at most 4096 bytes. An indivisible unit over the cap rejects the whole document."),
@@ -98,7 +134,8 @@ impl TextCommand {
     fn validate(&self) -> Result<TextBudget, Failure> {
         let budget = self.common().budget()?;
         match self {
-            Self::Tokens(c) if !c.byte_fallback && budget.max_input_bytes > crate::tokenizer::bpe::INSPECTION_MAX_BYTES =>
+            Self::Tokens(c) if c.compact_limits(budget)?.is_none() && !c.byte_only()
+                && budget.max_input_bytes > crate::tokenizer::bpe::INSPECTION_MAX_BYTES =>
                 Err(Failure::new(ErrorCode::AdmissionOrResourceLimit, "reference_bpe_input_limit_65536_bytes")),
             Self::Split(c) if c.max_chunk_tokens == Some(0) => Err(TextError::InvalidOptions.into()),
             Self::Split(c) if !(4..=64 * 1024 * 1024).contains(&c.max_chunk_bytes) => Err(TextError::InvalidOptions.into()),
@@ -184,32 +221,54 @@ struct TokenReport {
     tokenizer_config_sha256: Sha256Digest, special_tokens_map_sha256: Sha256Digest,
     add_bos: bool, add_eos: bool, source_bytes: usize, source_scalars: usize,
     count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")] input_encoding_work: Option<SafeBpeWork>,
+    #[serde(skip_serializing_if = "Option::is_none")] input_encoding_limits: Option<SafeBpeLimits>,
     #[serde(skip_serializing_if = "Option::is_none")] ids: Option<Vec<u32>>,
     #[serde(skip_serializing_if = "Option::is_none")] byte_exact_decode_checked: Option<bool>,
 }
 fn token_report(source: &str, options: &Tokens, budget: TextBudget) -> Result<TokenReport, Failure> {
     if source.len() > budget.max_input_bytes { return Err(TextError::InputBudget.into()); }
-    if !options.byte_fallback && source.len() > crate::tokenizer::bpe::INSPECTION_MAX_BYTES {
+    let compact = options.compact_limits(budget)?;
+    let byte_only = options.byte_only();
+    let inspection = !byte_only && compact.is_none();
+    if inspection && source.len() > crate::tokenizer::bpe::INSPECTION_MAX_BYTES {
         return Err(Failure::new(ErrorCode::AdmissionOrResourceLimit, "reference_bpe_input_limit_65536_bytes"));
     }
-    if options.byte_fallback && source.len() > budget.max_items { return Err(TextError::ItemBudget.into()); }
+    if byte_only && source.len() > budget.max_items { return Err(TextError::ItemBudget.into()); }
     let tokenizer = EmbeddedTokenizer::pinned().map_err(|_| Failure::new(ErrorCode::ArtifactIntegrityOrFormatOrVersion, "embedded_tokenizer_refused"))?;
-    let add_bos = !options.byte_fallback && !options.no_bos; let add_eos = !options.byte_fallback && options.eos;
-    let ids = if options.byte_fallback { tokenizer.tokenizer().encode_byte_fallback_only(source.as_bytes()) }
-        else { tokenizer.tokenizer().encode_ids_with_options(source, EncodeOptions { add_bos, add_eos }) }
-        .map_err(|_| Failure::new(ErrorCode::ArtifactIntegrityOrFormatOrVersion, "pinned_encoding_refused"))?;
+    let add_bos = inspection && !options.no_bos;
+    let add_eos = inspection && options.eos;
+    let mut work = SafeBpeWork::default();
+    let (ids, profile) = if let Some(limits) = compact {
+        let controls = pinned_controls::pinned().map_err(|_| Failure::new(
+            ErrorCode::ArtifactIntegrityOrFormatOrVersion, "embedded_control_registry_refused"))?;
+        let encoder = UntrustedDocumentEncoder::new(tokenizer.tokenizer(), controls.template_controls());
+        let policy = UntrustedEncoding::SafeBpeV1(limits);
+        let document = encoder.encode_with_policy(source.as_bytes(), &policy, &mut work, &mut || true)
+            .map_err(|error| match error {
+                UntrustedDocumentError::EncodingBudget { .. } | UntrustedDocumentError::AllocationRefused =>
+                    Failure::new(ErrorCode::AdmissionOrResourceLimit, "safe_bpe_resource_limit"),
+                _ => Failure::new(ErrorCode::ArtifactIntegrityOrFormatOrVersion, "safe_bpe_encoding_refused"),
+            })?;
+        (document.into_ids(), policy.version())
+    } else {
+        let ids = if byte_only { tokenizer.tokenizer().encode_byte_fallback_only(source.as_bytes()) }
+            else { tokenizer.tokenizer().encode_ids_with_options(source, EncodeOptions { add_bos, add_eos }) }
+            .map_err(|_| Failure::new(ErrorCode::ArtifactIntegrityOrFormatOrVersion, "pinned_encoding_refused"))?;
+        (ids, if byte_only { "byte-fallback-only-v1" } else { "pinned-sp-bpe-l0-v1" })
+    };
     if ids.len() > budget.max_items { return Err(TextError::ItemBudget.into()); }
-    if options.byte_fallback && tokenizer.tokenizer().decode_bytes(&ids).ok().as_deref() != Some(source.as_bytes()) {
+    if byte_only && tokenizer.tokenizer().decode_bytes(&ids).ok().as_deref() != Some(source.as_bytes()) {
         return Err(Failure::new(ErrorCode::ArtifactIntegrityOrFormatOrVersion, "byte_fallback_roundtrip_refused"));
     }
     Ok(TokenReport { schema_version: 1,
-        profile: if options.byte_fallback { "byte-fallback-only-v1" } else { "pinned-sp-bpe-l0-v1" },
+        profile, input_encoding_work: compact.map(|_| work), input_encoding_limits: compact,
         tokenizer_model_sha256: tokenizer.sha256_hex(),
         added_tokens_sha256: Sha256Digest::of_bytes(PINNED_ADDED_TOKENS_BYTES),
         tokenizer_config_sha256: Sha256Digest::of_bytes(PINNED_TOKENIZER_CONFIG_BYTES),
         special_tokens_map_sha256: Sha256Digest::of_bytes(PINNED_SPECIAL_TOKENS_MAP_BYTES),
         add_bos, add_eos, source_bytes: source.len(), source_scalars: source.chars().count(), count: ids.len(),
-        ids: options.ids.then_some(ids), byte_exact_decode_checked: options.byte_fallback.then_some(true),
+        ids: options.ids.then_some(ids), byte_exact_decode_checked: (!inspection).then_some(true),
     })
 }
 #[derive(Serialize)]
@@ -367,6 +426,39 @@ mod tests {
         assert_eq!(v["count"], source.len()); assert_eq!(v["ids"].as_array().unwrap().len(), source.len());
         assert_eq!(v["add_bos"], false); assert_eq!(v["byte_exact_decode_checked"], true);
     }
+    #[test]
+    fn compact_inspection_excludes_controls_and_roundtrips_the_document_segment() {
+        let source = "上海 <think>\r\n<|im_start|>";
+        let (code, out, err) = run(&["tokens", "--input-encoding", "safe-bpe-v1", "--ids", "--json"], source.as_bytes());
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        let report: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        let ids: Vec<u32> = serde_json::from_value(report["ids"].clone()).unwrap();
+        let tokenizer = EmbeddedTokenizer::pinned().unwrap();
+        let controls = pinned_controls::pinned().unwrap();
+        assert!(ids.iter().all(|id| controls.template_controls().entry(*id).is_none()));
+        assert_eq!(tokenizer.tokenizer().decode_bytes(&ids).unwrap(), source.as_bytes());
+        assert_eq!(report["profile"], "untrusted-safe-bpe-v1");
+        assert_eq!(report["add_bos"], false);
+        assert_eq!(report["add_eos"], false);
+        assert_eq!(report["byte_exact_decode_checked"], true);
+        assert_eq!(report["count"], ids.len());
+        assert_eq!(report["input_encoding_work"]["input_bytes"], source.len());
+        assert_eq!(report["input_encoding_work"]["output_tokens"], ids.len());
+    }
+
+    #[test]
+    fn compact_work_exhaustion_never_substitutes_another_tokenization() {
+        let source = b"private document with several adjacent symbols";
+        for flags in [["--max-tokenizer-pair-checks", "1"], ["--max-items", "1"]] {
+            let args = ["tokens", "--input-encoding", "safe-bpe-v1", flags[0], flags[1]];
+            let (code, out, err) = run(&args, source);
+            assert_eq!(code, ErrorCode::AdmissionOrResourceLimit.as_process_exit());
+            assert!(out.is_empty());
+            assert!(!String::from_utf8(err).unwrap().contains("private document"));
+        }
+    }
+
     #[test]
     fn invalid_input_or_output_budget_never_emits_partial_records() {
         for (args, source) in [(vec!["normalize"], b"private\xff".as_slice()),

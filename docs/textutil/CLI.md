@@ -37,6 +37,25 @@ checked before output. This mode can accept a larger explicit input budget,
 subject to the token-count budget. It conflicts with `--no-bos` and `--eos`.
 No decode-to-text or lossy decode CLI mode is implied.
 
+### Count tokens before native inference
+
+Use the same input policy as the native task to size a document segment without
+opening weights.
+
+```sh
+fnlp tokens --input-encoding safe-bpe-v1 --json document.txt
+```
+
+The count covers the exact document bytes. A complete prompt also needs room
+for its template, instructions and any other input segments. Add `--ids` for the
+token sequence. Compact mode excludes pinned template controls, omits BOS and
+EOS, and verifies the decoded bytes. The JSON report includes the selected
+ceilings and actual tokenizer work. `--max-items` caps output tokens.
+`--max-tokenizer-pair-checks` and `--max-tokenizer-pair-bytes` use the
+candidate CLI defaults. Exhaustion returns an error before any output.
+For native byte-mode sizing, `--input-encoding byte-fallback` uses the existing
+`--byte-fallback` output. Ordinary L0 inspection is still the default.
+
 ## Lossless splitting
 
 ```sh

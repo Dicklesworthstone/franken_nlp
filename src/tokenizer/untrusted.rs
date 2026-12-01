@@ -64,6 +64,8 @@ pub struct SafeBpeRequirements {
 }
 
 impl SafeBpeLimits {
+    pub const DEFAULT_PAIR_CHECKS: u64 = 4 * 1024 * 1024;
+    pub const DEFAULT_PAIR_BYTES: u64 = 64 * 1024 * 1024;
     pub const MAX_INPUT_BYTES: usize = 1 << 20;
     pub const MAX_OUTPUT_TOKENS: usize = 1 << 20;
     pub const MAX_PAIR_CHECKS: u64 = 1 << 26;
@@ -244,6 +246,9 @@ pub struct UntrustedDocument {
 }
 
 impl UntrustedDocument {
+    /// Consume the verified segment when only its token sequence is needed.
+    pub(crate) fn into_ids(self) -> Vec<u32> { self.ids }
+
     /// Exact source bytes retained for composition and receipt identity.
     #[must_use]
     pub fn bytes(&self) -> &[u8] {

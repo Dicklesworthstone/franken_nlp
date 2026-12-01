@@ -44,8 +44,8 @@ impl InputEncodingArgs {
         }
         let policy = UntrustedEncoding::SafeBpeV1(SafeBpeLimits {
             max_input_bytes, max_output_tokens,
-            max_pair_checks: self.max_pair_checks.unwrap_or(4 * 1024 * 1024),
-            max_pair_bytes: self.max_pair_bytes.unwrap_or(64 * MIB),
+            max_pair_checks: self.max_pair_checks.unwrap_or(SafeBpeLimits::DEFAULT_PAIR_CHECKS),
+            max_pair_bytes: self.max_pair_bytes.unwrap_or(SafeBpeLimits::DEFAULT_PAIR_BYTES),
         });
         policy.validate().map_err(|_| CandidateError::Arguments)?;
         Ok(policy)
