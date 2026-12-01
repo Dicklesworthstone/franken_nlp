@@ -27,6 +27,7 @@ mod input_encoding;
 mod compute;
 mod text_batch;
 mod source;
+mod recipes;
 mod batch;
 mod scored;
 mod sampled_sentiment;

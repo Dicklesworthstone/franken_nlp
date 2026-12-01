@@ -64,9 +64,19 @@ pub(in crate::candidate_cli) fn execute(command: ScoredCommand, common: Candidat
     // Session precedes every input, planner and output allocation. Its modeled
     // preparation charge survives all returned failures and final delivery.
     let session = Session::new_with_prefill(&common, limits, prefill)?;
+    let budget = command.args.budget(limits);
+    let recipe = command.recipe.as_deref().map(|path|
+        session.read_recipe(path, "classify", common.max_input_bytes, budget)).transpose()?;
     let text = session.read(&command.args.input, input, common.max_input_bytes)?;
-    let request = command::request(command.kind, &text, command.args.budget(limits), common.max_input_bytes)?;
+    let request = match recipe {
+        Some(recipe) => {
+            if text.is_empty() { return Err(CandidateError::Input); }
+            recipe.classification_request(&text).map(Request::Classify).map_err(|_| CandidateError::Input)
+        }
+        None => command::request(command.kind, &text, budget, common.max_input_bytes),
+    };
     session.remaining()?;
+    let request = request?;
     let facts = session.facts(&common)?;
     let prepared = prepare(&request, &facts, &command.args, &encoding, &mut session.control())?;
     session.remaining()?;

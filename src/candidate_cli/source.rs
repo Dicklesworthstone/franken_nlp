@@ -142,6 +142,7 @@ pub(super) struct SourceArgs {
 pub(crate) struct SourceCommand {
     pub(super) kind: Kind,
     pub(super) args: SourceArgs,
+    pub(super) recipe: Option<PathBuf>,
     pub(super) encoding: input_encoding::InputEncodingArgs,
 }
 
@@ -154,13 +155,14 @@ pub(super) fn definitions() -> Vec<clap::Command> {
         (Kind::Answer, "Answer a question using only explicit evidence passages")]
         .into_iter().map(|(kind, about)| compute::definition(input_encoding::definition(
             SourceArgs::augment_args(clap::Command::new(kind.name()).about(about))))
+            .arg(recipes::argument().conflicts_with("options"))
             .after_long_help(SOURCE_ENCODING_HELP)).collect()
 }
 impl SourceCommand {
     pub(super) fn from_matches(kind: Kind, matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
         let mut args = SourceArgs::from_arg_matches(matches)?;
         args.compute = compute::Args::from_matches(matches)?;
-        Ok(Self { kind, args,
+        Ok(Self { kind, args, recipe: matches.get_one::<PathBuf>("recipe").cloned(),
             encoding: input_encoding::InputEncodingArgs::from_matches(matches)? })
     }
     pub(super) fn validate(&self) -> Result<(CandidateArgs, Limits), CandidateError> {
@@ -228,21 +230,40 @@ pub(super) fn request(kind: Kind, text: String, option_json: Option<&str>,
         Kind::Answer => {
             let options = options::<AnswerOptions>(option_json)?;
             options.schema_source().map_err(|_| CandidateError::Planning)?;
-            let value = canonjson::parse_str_with_limits(&text, canonjson::ParseLimits {
-                max_depth: 4, max_string_bytes: max_input_bytes,
-            }).map_err(|_| CandidateError::Input)?;
-            let input: AnswerInput = serde_json::from_value(value).map_err(|_| CandidateError::Input)?;
-            if input.question.trim().is_empty() || input.passages.is_empty() || input.passages.len() > MAX_PASSAGES {
-                return Err(CandidateError::Input);
-            }
-            let mut ids = std::collections::BTreeSet::new();
-            if input.passages.iter().any(|p| p.id.is_empty() || !ids.insert(p.id.as_str())) {
-                return Err(CandidateError::Input);
-            }
-            drop(ids);
+            let input = parse_answer(&text, max_input_bytes)?;
             SourceTaskRequest::Answer { question: input.question, passages: input.passages, options, budget }
         }
     })
+}
+
+fn parse_answer(text: &str, max_input_bytes: usize) -> Result<AnswerInput, CandidateError> {
+    if text.len() > max_input_bytes { return Err(CandidateError::Input); }
+    let value = canonjson::parse_str_with_limits(text, canonjson::ParseLimits {
+        max_depth: 4, max_string_bytes: max_input_bytes,
+    }).map_err(|_| CandidateError::Input)?;
+    if !value.is_object() || value["passages"].as_array().is_none_or(|rows|
+        rows.is_empty() || rows.len() > MAX_PASSAGES || rows.iter().any(|p| !p.is_object())) {
+        return Err(CandidateError::Input);
+    }
+    let input: AnswerInput = serde_json::from_value(value).map_err(|_| CandidateError::Input)?;
+    let mut ids = std::collections::BTreeSet::new();
+    if input.question.trim().is_empty() || input.passages.iter().any(|p| p.id.is_empty() || !ids.insert(p.id.as_str())) {
+        return Err(CandidateError::Input);
+    }
+    Ok(input)
+}
+
+pub(super) fn recipe_request(recipe: &crate::tasks::recipe::CompiledBuiltinRecipe,
+    text: &str, max_input_bytes: usize) -> Result<SourceTaskRequest, CandidateError> {
+    use crate::tasks::{BuiltInTask, recipe::SourceRecipeInput};
+    let answer;
+    let input = if recipe.task() == BuiltInTask::Answer {
+        answer = parse_answer(text, max_input_bytes)?;
+        SourceRecipeInput::Answer { question: &answer.question, passages: &answer.passages }
+    } else {
+        SourceRecipeInput::Document(text)
+    };
+    recipe.source_request(input).map_err(|_| CandidateError::Input)
 }
 
 #[cfg(test)] pub(super) mod tests;

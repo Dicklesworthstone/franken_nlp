@@ -62,6 +62,16 @@ impl Session {
             else { read_input(&mut File::open(path).map_err(|_| CandidateError::Input)?, cap) }
         }, || self.remaining().map(|_| ()))
     }
+    pub(super) fn read_recipe(&self, path: &std::path::Path, task_name: &str,
+        max_input_bytes: usize, budget: crate::tasks::ir::TaskBudget)
+        -> Result<crate::tasks::recipe::CompiledBuiltinRecipe, CandidateError> {
+        checked_session_stage(|| {
+            if path.as_os_str().is_empty() || path.as_os_str() == "-" { return Err(CandidateError::Arguments); }
+            let mut file = crate::local_io::open_document(path).map_err(|_| CandidateError::Input)?;
+            let source = read_input(&mut file, crate::tasks::recipe::BuiltinRecipeLimits::CLI_DEFINITION_BYTES)?;
+            crate::candidate_cli::recipes::compile(&source, task_name, max_input_bytes, budget)
+        }, || self.remaining().map(|_| ()))
+    }
     pub(super) fn facts(&self, args: &CandidateArgs) -> Result<ArtifactIdentity, CandidateError> {
         checked_session_stage(|| self.facts_with_error_detail(args).map_err(session_stage_error),
             || self.remaining().map(|_| ()))
@@ -233,11 +243,18 @@ pub(in crate::candidate_cli) fn execute(command: SourceCommand, args: CandidateA
     compute::check_source_memory(&args, limits, command.args.host.max_result_bytes, prefill)?;
     let encoding = args.input_encoding_policy(limits)?;
     let session = Session::new_with_prefill(&args, limits, prefill)?;
-    let text = session.read(&command.args.input, input, args.max_input_bytes)?;
-    let options = command.args.options.as_ref()
-        .map(|path| session.read(path, input, command::OPTIONS_BYTES)).transpose()?;
     let budget = command.args.host.task_budget(limits);
-    let request = command::request(command.kind, text, options.as_deref(), budget, args.max_input_bytes)?;
+    let recipe = command.recipe.as_deref().map(|path|
+        session.read_recipe(path, command.kind.name(), args.max_input_bytes, budget)).transpose()?;
+    let text = session.read(&command.args.input, input, args.max_input_bytes)?;
+    let request = checked_session_stage(|| match recipe {
+        Some(recipe) => command::recipe_request(&recipe, &text, args.max_input_bytes),
+        None => {
+            let options = command.args.options.as_ref()
+                .map(|path| session.read(path, input, command::OPTIONS_BYTES)).transpose()?;
+            command::request(command.kind, text, options.as_deref(), budget, args.max_input_bytes)
+        }
+    }, || session.remaining().map(|_| ()))?;
     session.remaining()?;
     let facts = session.facts(&args)?;
     let (planner, vocabulary) = planner()?;

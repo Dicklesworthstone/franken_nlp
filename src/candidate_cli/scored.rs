@@ -180,6 +180,7 @@ impl ScoredArgs {
 
 pub(crate) struct ScoredCommand {
     pub(super) kind: Kind,
+    pub(super) recipe: Option<PathBuf>,
     pub(super) args: ScoredArgs,
     pub(super) prefill: prefill::ScoringPrefillArgs,
     pub(super) encoding: input_encoding::InputEncodingArgs,
@@ -188,13 +189,16 @@ pub(crate) struct ScoredCommand {
 pub(super) fn definitions() -> Vec<clap::Command> {
     [("classify", "Score every label exactly; exclusive or independent multi-label decisions"),
         ("sentiment", "Score independent affect dimensions; uncalibrated, not psychological measurements")]
-        .into_iter().map(|(name, about)| compute::definition(input_encoding::definition(prefill::ScoringPrefillArgs::augment_args(
-            ScoredArgs::augment_args(clap::Command::new(name).about(about)))))
-            .after_long_help("--input-encoding safe-bpe-v1 explicitly compacts exact untrusted document and label bytes without template-control tokens. One tokenizer allowance covers the complete request, including every label metadata segment; it is not renewed per head. Pair checks and examined bytes have separate finite caps. One transient encoder workspace is admitted before input/model IO. The exact policy binds prompt identity and appears on compact results. The default remains byte-fallback. Compact input changes prompt tokens and makes no model-output, quality or speed equivalence claim.")).collect()
+        .into_iter().map(|(name, about)| {
+            let command = ScoredArgs::augment_args(clap::Command::new(name).about(about));
+            let command = if name == "classify" { command.arg(recipes::argument()) } else { command };
+            compute::definition(input_encoding::definition(prefill::ScoringPrefillArgs::augment_args(command)))
+            .after_long_help("--input-encoding safe-bpe-v1 explicitly compacts exact untrusted document and label bytes without template-control tokens. One tokenizer allowance covers the complete request, including every label metadata segment; it is not renewed per head. Pair checks and examined bytes have separate finite caps. One transient encoder workspace is admitted before input/model IO. The exact policy binds prompt identity and appears on compact results. The default remains byte-fallback. Compact input changes prompt tokens and makes no model-output, quality or speed equivalence claim.") }).collect()
 }
 impl ScoredCommand {
     pub(super) fn from_matches(kind: Kind, matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
-        Ok(Self { kind, args: ScoredArgs::from_arg_matches(matches)?,
+        let recipe = if kind == Kind::Classify { matches.get_one::<PathBuf>("recipe").cloned() } else { None };
+        Ok(Self { kind, recipe, args: ScoredArgs::from_arg_matches(matches)?,
             prefill: prefill::ScoringPrefillArgs::from_arg_matches(matches)?,
             encoding: input_encoding::InputEncodingArgs::from_matches(matches)?,
             compute: compute::Args::from_matches(matches)? })
