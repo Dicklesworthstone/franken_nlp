@@ -125,7 +125,8 @@ impl ExtractionBatchPlanner {
             || !controls.entry(eos).is_some_and(|e| e.special) {
             return Err(BatchCode::Admission.into());
         }
-        let tokenizer = EmbeddedTokenizer::pinned().map_err(|_| BatchCode::Planning)?;
+        let encoder = SourceDocumentEncoder::pinned(controls).map_err(|_| BatchCode::Planning)?;
+        let tokenizer: &EmbeddedTokenizer = encoder.pinned_tokenizer();
         if tokenizer.eos_token_id() != Some(eos) {
             return Err(BatchCode::Admission.into());
         }
@@ -156,7 +157,6 @@ impl ExtractionBatchPlanner {
             .map_err(|_| BatchCode::Serialization)?);
         identity.tokenizer_digest = PINNED_TOKENIZER_DIGESTS.model;
         identity.validate().map_err(|_| BatchCode::Admission)?;
-        let encoder = SourceDocumentEncoder::pinned(controls).map_err(|_| BatchCode::Planning)?;
         Ok(Self { encoder: std::sync::Arc::new(encoder), controls: controls.clone(),
             fragments: std::sync::Arc::new(fragments), identity, ceiling,
             compiler_limits, source_limits, defaults, eos })

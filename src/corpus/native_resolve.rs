@@ -113,7 +113,8 @@ impl ResolutionPlanner {
     pub fn pinned(controls: &TemplateControlIds, eos: u32) -> Result<Self, NativeResolveError> {
         if controls.ids().iter().any(|&id| id as usize >= NANBEIGE_VOCAB_SIZE)
             || !controls.entry(eos).is_some_and(|e| e.special) { return Err(NativeResolveError::Contract); }
-        let tokenizer = EmbeddedTokenizer::pinned().map_err(|_| NativeResolveError::Contract)?;
+        let encoder = SourceDocumentEncoder::pinned(controls).map_err(|_| NativeResolveError::Contract)?;
+        let tokenizer: &EmbeddedTokenizer = encoder.pinned_tokenizer();
         if tokenizer.eos_token_id() != Some(eos) { return Err(NativeResolveError::Contract); }
         for marker in [IM_START, IM_END, THINK_START, THINK_END] {
             let ids = tokenizer.tokenizer().encode_ids_with_options(marker, EncodeOptions { add_bos: false, add_eos: false })
@@ -138,7 +139,6 @@ impl ResolutionPlanner {
         let census: Vec<_> = controls.entries().iter().map(|e| (e.id, e.special, e.surface.as_str())).collect();
         let assets = PINNED_TOKENIZER_DIGESTS.identity_assets();
         let template_digest = digest(&(RESOLVE_PROMPT_VERSION, &fragments, &candidates, census, eos, assets))?;
-        let encoder = SourceDocumentEncoder::pinned(controls).map_err(|_| NativeResolveError::Contract)?;
         Ok(Self { encoder, fragments: Arc::new(fragments), candidates: Arc::new(candidates),
             scorer: Arc::new(scorer), eos, template_digest,
             byte_template_digest: template_digest, document_encoding: UntrustedEncoding::ByteFallback,
