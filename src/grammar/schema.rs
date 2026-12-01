@@ -280,6 +280,23 @@ impl ExactDecimal {
         self.sign == 0
     }
 
+    /// Round a schema endpoint toward the interior of an inclusive integer
+    /// interval. The i128 saturation sentinels lie outside the output domain
+    /// (i64::MIN..=u64::MAX), so clipping them later is exact.
+    pub(crate) fn integer_endpoint(&self, lower: bool) -> i128 {
+        let magnitude = if self.exponent >= 0 {
+            self.coefficient.saturating_mul(10_u128.saturating_pow(self.exponent as u32))
+        } else {
+            let divisor = 10_u128.checked_pow(self.exponent.unsigned_abs());
+            let whole = divisor.map_or(0, |d| self.coefficient / d);
+            // Normalized nonzero coefficients have no trailing zero, so a
+            // negative exponent always discards a nonempty fractional part.
+            whole + u128::from((self.sign > 0) == lower)
+        };
+        let magnitude = i128::try_from(magnitude).unwrap_or(i128::MAX);
+        if self.sign < 0 { -magnitude } else { magnitude }
+    }
+
     /// Convert only exact integral values in the signed/unsigned i64 domain.
     pub fn integer_value(&self) -> Option<IntegerValue> {
         if self.is_zero() {

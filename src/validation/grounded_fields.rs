@@ -167,7 +167,7 @@ impl Verification<'_> {
                 }
             }
             (SchemaNode::String { .. }, JsonValue::String(_))
-            | (SchemaNode::Number { .. }, JsonValue::Number(_))
+            | (SchemaNode::Number { .. } | SchemaNode::BoundedInteger { .. }, JsonValue::Number(_))
             | (SchemaNode::Boolean { .. }, JsonValue::Boolean(_))
             | (SchemaNode::Null { .. }, JsonValue::Null) => {}
             _ => return Err(FieldGroundingError::Shape.into()),

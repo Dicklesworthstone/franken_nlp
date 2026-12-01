@@ -358,7 +358,7 @@ fn verify_gold(schema: &SchemaNode, value: &JsonValue, source: &str,
             for value in values { verify_gold(items, value, source, verification, depth + 1)?; }
         }
         (SchemaNode::String { .. }, JsonValue::String(_))
-        | (SchemaNode::Number { .. }, JsonValue::Number(_))
+        | (SchemaNode::Number { .. } | SchemaNode::BoundedInteger { .. }, JsonValue::Number(_))
         | (SchemaNode::Boolean { .. }, JsonValue::Boolean(_))
         | (SchemaNode::Null { .. }, JsonValue::Null) => {}
         _ => return Err(AssayError::Observation),

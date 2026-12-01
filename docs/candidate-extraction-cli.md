@@ -40,6 +40,19 @@ items, the decoder also checks whether the original source permits a valid
 item. Repeated items count separately. Omitting `minItems` allows an empty
 array, as does setting it to zero.
 
+## Extract integers within an inclusive range
+
+Use `minimum` and `maximum` on an integer field to constrain counts, ratings,
+or years. Either endpoint may be omitted. For example, a five-point rating uses
+`{"type":"integer","minimum":1,"maximum":5}`. The decoder checks each digit
+against the range and the remaining output budget. The independent validator
+checks the complete value using exact integer arithmetic.
+
+Decimal endpoints select the integers between them. The interval from `2.1`
+through `4.9` permits `3` and `4`. The compiler intersects the range with
+the signed/unsigned 64-bit output domain and any declared `enum` or `const`.
+An empty intersection fails schema compilation.
+
 ## Verify an extracted JSON value offline
 
 Use the original schema, the extracted JSON value and the exact source document

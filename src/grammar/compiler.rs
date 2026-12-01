@@ -86,6 +86,12 @@ pub enum SchemaNode {
         integer: bool,
         allowed: Option<Vec<ScalarValue>>,
     },
+    /// Inclusive interval within the signed/unsigned 64-bit output domain.
+    BoundedInteger {
+        minimum: i128,
+        maximum: i128,
+        allowed: Option<Vec<ScalarValue>>,
+    },
     Boolean {
         allowed: Option<Vec<ScalarValue>>,
     },
@@ -99,12 +105,19 @@ impl SchemaNode {
         match self { Self::ArrayWithMinimum { min_items, .. } => *min_items, _ => 0 }
     }
 
+    fn shortest_integer(&self) -> i128 {
+        match self {
+            Self::BoundedInteger { minimum, maximum, .. } => 0_i128.clamp(*minimum, *maximum),
+            _ => 0,
+        }
+    }
+
     const fn kind_name(&self) -> &'static str {
         match self {
             Self::Object { .. } => "object",
             Self::Array { .. } | Self::ArrayWithMinimum { .. } => "array",
             Self::String { .. } => "string",
-            Self::Number { integer: true, .. } => "integer",
+            Self::Number { integer: true, .. } | Self::BoundedInteger { .. } => "integer",
             Self::Number { integer: false, .. } => "number",
             Self::Boolean { .. } => "boolean",
             Self::Null { .. } => "null",
@@ -115,6 +128,7 @@ impl SchemaNode {
         match self {
             Self::String { allowed, .. }
             | Self::Number { allowed, .. }
+            | Self::BoundedInteger { allowed, .. }
             | Self::Boolean { allowed }
             | Self::Null { allowed } => allowed.as_deref(),
             Self::Object { .. } | Self::Array { .. } | Self::ArrayWithMinimum { .. } => None,
@@ -128,7 +142,7 @@ impl SchemaNode {
             }
             Self::Array { items, .. } | Self::ArrayWithMinimum { items, .. } => items.requires_verbatim_source(),
             Self::String { source, .. } => *source == SourceAnnotation::Verbatim,
-            Self::Number { .. } | Self::Boolean { .. } | Self::Null { .. } => false,
+            Self::Number { .. } | Self::BoundedInteger { .. } | Self::Boolean { .. } | Self::Null { .. } => false,
         }
     }
 }
@@ -222,6 +236,7 @@ struct EnumTrie {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct CanonicalNumberLexer {
     integer_only: bool,
+    integer_bounds: Option<(i128, i128)>,
     maximum_significant_digits: usize,
     minimum_adjusted_exponent: i32,
     maximum_adjusted_exponent: i32,
@@ -332,6 +347,8 @@ const SUPPORTED_KEYWORDS: &[&str] = &[
     "minItems",
     "maxItems",
     "maxLength",
+    "minimum",
+    "maximum",
     "x-fnlp-source",
 ];
 
@@ -361,6 +378,15 @@ fn compile_node(
             reason: "every v1 schema node requires a scalar type keyword".to_owned(),
         })?;
     let schema_type = parse_schema_type(type_value, &pointer_key(pointer, "type"))?;
+    if schema_type != SchemaType::Integer {
+        for key in ["minimum", "maximum"] {
+            if object.contains_key(key) {
+                return Err(SchemaError::UnsupportedKeyword {
+                    pointer: pointer_key(pointer, key), keyword: key.to_owned(),
+                });
+            }
+        }
+    }
     let allowed = parse_scalar_constraint(object, schema_type, pointer)?;
 
     match schema_type {
@@ -514,7 +540,34 @@ fn compile_node(
             })
         }
         SchemaType::Number | SchemaType::Integer => {
-            reject_irrelevant(object, pointer, &["type", "enum", "const"])?;
+            reject_irrelevant(object, pointer, &["type", "enum", "const", "minimum", "maximum"])?;
+            if object.contains_key("minimum") || object.contains_key("maximum") {
+                let endpoint = |name: &str, lower: bool, default: i128| {
+                    object.get(name).map_or(Ok(default), |value| {
+                        value.as_number().map(|n| n.integer_endpoint(lower)).ok_or_else(||
+                            SchemaError::InvalidSchema { pointer: pointer_key(pointer, name),
+                                reason: format!("{name} must be a bounded JSON number") })
+                    })
+                };
+                let minimum = endpoint("minimum", true, i64::MIN as i128)?.max(i64::MIN as i128);
+                let maximum = endpoint("maximum", false, u64::MAX as i128)?.min(u64::MAX as i128);
+                if minimum > maximum {
+                    return Err(SchemaError::InvalidSchema { pointer: pointer.to_owned(),
+                        reason: "no representable integer satisfies the declared bounds".to_owned() });
+                }
+                if minimum != i64::MIN as i128 || maximum != u64::MAX as i128 {
+                    let mut allowed = allowed;
+                    if let Some(values) = &mut allowed {
+                        values.retain(|value| matches!(value, ScalarValue::Number(n) if n.integer_value()
+                            .is_some_and(|i| (minimum..=maximum).contains(&i.canonical_spelling()))));
+                        if values.is_empty() {
+                            return Err(SchemaError::InvalidSchema { pointer: pointer.to_owned(),
+                                reason: "no enum/const value satisfies the integer bounds".to_owned() });
+                        }
+                    }
+                    return Ok(SchemaNode::BoundedInteger { minimum, maximum, allowed });
+                }
+            }
             Ok(SchemaNode::Number {
                 integer: schema_type == SchemaType::Integer,
                 allowed,
@@ -856,6 +909,7 @@ fn estimate_node_inner(
         SchemaNode::String { allowed, .. }
         | SchemaNode::Boolean { allowed }
         | SchemaNode::Null { allowed }
+        | SchemaNode::BoundedInteger { allowed, .. }
         | SchemaNode::Number { allowed, .. } => {
             if let Some(values) = allowed {
                 let mut trie_nodes = 1_u64;
@@ -892,7 +946,7 @@ fn estimate_node_inner(
             match node {
                 SchemaNode::String { .. } => Ok(2),
                 SchemaNode::Boolean { .. } | SchemaNode::Null { .. } => Ok(4),
-                SchemaNode::Number { .. } => {
+                SchemaNode::Number { .. } | SchemaNode::BoundedInteger { .. } => {
                     add_checked(&mut raw.number_lexers, 1, pointer, "number lexer estimate")?;
                     add_checked(&mut raw.states, 3, pointer, "number lexer state estimate")?;
                     add_checked(
@@ -901,7 +955,10 @@ fn estimate_node_inner(
                         pointer,
                         "number lexer transition estimate",
                     )?;
-                    Ok(1)
+                    Ok(match node {
+                        SchemaNode::BoundedInteger { .. } => node.shortest_integer().to_string().len() as u64,
+                        _ => 1,
+                    })
                 }
                 SchemaNode::Object { .. } | SchemaNode::Array { .. } | SchemaNode::ArrayWithMinimum { .. } => {
                     Err(SchemaError::InvalidSchema {
@@ -987,12 +1044,16 @@ fn build_node(
                 label: "item".to_owned(),
             });
         }
-        SchemaNode::Number { integer, allowed } => {
+        SchemaNode::Number { allowed, .. } | SchemaNode::BoundedInteger { allowed, .. } => {
             if let Some(values) = allowed {
                 automaton.enum_tries.push(enum_trie(values));
             } else {
                 automaton.number_lexers.push(CanonicalNumberLexer {
-                    integer_only: *integer,
+                    integer_only: !matches!(node, SchemaNode::Number { integer: false, .. }),
+                    integer_bounds: match node {
+                        SchemaNode::BoundedInteger { minimum, maximum, .. } => Some((*minimum, *maximum)),
+                        _ => None,
+                    },
                     maximum_significant_digits: super::schema::MAX_SIGNIFICANT_DECIMAL_DIGITS,
                     minimum_adjusted_exponent: super::schema::MIN_ADJUSTED_DECIMAL_EXPONENT,
                     maximum_adjusted_exponent: super::schema::MAX_ADJUSTED_DECIMAL_EXPONENT,
@@ -1111,6 +1172,14 @@ fn validate_node(node: &SchemaNode, value: &JsonValue, pointer: &str) -> Result<
                 pointer,
             )?;
         }
+        SchemaNode::BoundedInteger { minimum, maximum, allowed } => {
+            let number = value.as_number().ok_or_else(|| expected_type(pointer, "integer", value.kind_name()))?;
+            if !number.integer_value().is_some_and(|n| (*minimum..=*maximum).contains(&n.canonical_spelling())) {
+                return Err(SchemaError::Validation { pointer: pointer.to_owned(),
+                    reason: "integer outside declared bounds".to_owned() });
+            }
+            validate_allowed(allowed.as_deref(), ScalarValue::Number(number.clone()), pointer)?;
+        }
         SchemaNode::Number { integer, allowed } => {
             let number = value
                 .as_number()
@@ -1219,7 +1288,7 @@ fn sample_node(node: &SchemaNode, pointer: &str, extra: &mut usize) -> Result<St
             Ok(output)
         }
         SchemaNode::String { .. } => Ok("\"\"".to_owned()),
-        SchemaNode::Number { .. } => Ok("0".to_owned()),
+        SchemaNode::Number { .. } | SchemaNode::BoundedInteger { .. } => Ok(node.shortest_integer().to_string()),
         SchemaNode::Boolean { .. } if *extra > 0 => {
             *extra -= 1;
             Ok("false".to_owned())

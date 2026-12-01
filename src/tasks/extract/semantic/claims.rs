@@ -84,7 +84,7 @@ fn compile_rules<'a>(schema: &SchemaNode, rules: &'a [ClaimRule], limits: Semant
 }
 fn kind(node: &SchemaNode) -> Option<ClaimValueKind> {
     match node { SchemaNode::String { .. } => Some(ClaimValueKind::String),
-        SchemaNode::Number { integer: true, .. } => Some(ClaimValueKind::Integer),
+        SchemaNode::Number { integer: true, .. } | SchemaNode::BoundedInteger { .. } => Some(ClaimValueKind::Integer),
         SchemaNode::Number { integer: false, .. } => Some(ClaimValueKind::Number),
         SchemaNode::Boolean { .. } => Some(ClaimValueKind::Boolean), _ => None }
 }
