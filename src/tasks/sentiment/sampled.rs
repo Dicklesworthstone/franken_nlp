@@ -29,8 +29,7 @@ use crate::{
     tasks::{BuiltInTask, ir::{DecodeStrategy, DependencyScope, FinitePostcondition, GrammarReference,
         PlanContext, PromptSegment, PromptSegmentKind, TaskBudget, TaskIR, TaskPlan}},
     template::{Conversation, Message, MessageRole, RenderOptions, TemplateBuilder, ToolFormat},
-    tokenizer::{bpe::EncodeOptions, embedded::{EmbeddedTokenizer, PINNED_TOKENIZER_MODEL_BYTES,
-        PINNED_ADDED_TOKENS_BYTES, PINNED_TOKENIZER_CONFIG_BYTES, PINNED_SPECIAL_TOKENS_MAP_BYTES},
+    tokenizer::{bpe::EncodeOptions, embedded::{EmbeddedTokenizer, PINNED_TOKENIZER_DIGESTS},
         pinned_controls, specials::TemplateControlIds,
         untrusted::{SafeBpeLimits, SafeBpeWork, UntrustedDocument, UntrustedDocumentEncoder,
             UntrustedDocumentError, UntrustedEncoding}},
@@ -776,8 +775,7 @@ impl Compiler {
         JsonProgram::compile(&schema, compile).map_err(|_| SampledSentimentError::Schema)?;
         let template_digest = digest(&(SAMPLED_SENTIMENT_PROMPT_VERSION, PROMPT_DATA,
             options.max_justification_chars,
-            [PINNED_TOKENIZER_MODEL_BYTES, PINNED_ADDED_TOKENS_BYTES, PINNED_TOKENIZER_CONFIG_BYTES,
-                PINNED_SPECIAL_TOKENS_MAP_BYTES].map(Sha256Digest::of_bytes), controls.ids()))?;
+            PINNED_TOKENIZER_DIGESTS.identity_assets(), controls.ids()))?;
         Ok(Self { tokenizer, controls: controls.clone(), global, axes, template_digest,
             byte_template_digest: template_digest, input_encoding: UntrustedEncoding::ByteFallback,
             schema, schema_digest,
@@ -996,7 +994,7 @@ fn unbound_identity(compiler: &Compiler) -> ExecutionIdentity {
     let absent = Sha256Digest::of_bytes(b"null");
     ExecutionIdentity { schema_version: 1, source_revision: "unbound".to_owned(), logical_model_digest: absent,
         artifact_format: "unbound".to_owned(), quant_recipe: "unbound".to_owned(), packing_set_digest: absent,
-        tokenizer_digest: Sha256Digest::of_bytes(PINNED_TOKENIZER_MODEL_BYTES), template_digest: compiler.template_digest,
+        tokenizer_digest: PINNED_TOKENIZER_DIGESTS.model, template_digest: compiler.template_digest,
         task_spec: "sentiment-v1".to_owned(), taskir_digest: absent, prompt_digest: absent,
         grammar_compiler_version: JSON_RUNTIME_VERSION.to_owned(), schema_digest: compiler.schema_digest,
         numerics_profile: NumericsProfile::StrictQuantized { version: 2 }, kv_dtype: "bf16".to_owned(),

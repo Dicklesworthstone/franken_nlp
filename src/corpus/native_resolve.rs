@@ -19,8 +19,7 @@ use crate::{
     template::{Conversation, Message, MessageRole, RenderOptions, TemplateBuilder, ToolFormat,
         IM_START, IM_END, THINK_START, THINK_END},
     tokenizer::{bpe::EncodeOptions, specials::TemplateControlIds,
-        untrusted::{SafeBpeWork, SafeBpeWorkLimits, UntrustedEncoding}, embedded::{EmbeddedTokenizer,
-        PINNED_TOKENIZER_MODEL_BYTES, PINNED_ADDED_TOKENS_BYTES, PINNED_TOKENIZER_CONFIG_BYTES, PINNED_SPECIAL_TOKENS_MAP_BYTES}},
+        untrusted::{SafeBpeWork, SafeBpeWorkLimits, UntrustedEncoding}, embedded::{EmbeddedTokenizer, PINNED_TOKENIZER_DIGESTS}},
 };
 use super::resolve::{self, AnchoredMention, BidirectionalScores, PairLogProbabilities,
     ResolutionPair, ResolutionPlan, ResolutionResult, ResolveError, RESOLVE_VERSION};
@@ -137,8 +136,7 @@ impl ResolutionPlanner {
             max_candidates: 3, max_total_tokens: 6, max_nodes: 7, max_depth: 2,
             max_candidate_id_bytes: 16, max_projected_logits: HEAD_ROWS })?;
         let census: Vec<_> = controls.entries().iter().map(|e| (e.id, e.special, e.surface.as_str())).collect();
-        let assets = [PINNED_TOKENIZER_MODEL_BYTES, PINNED_ADDED_TOKENS_BYTES,
-            PINNED_TOKENIZER_CONFIG_BYTES, PINNED_SPECIAL_TOKENS_MAP_BYTES].map(Sha256Digest::of_bytes);
+        let assets = PINNED_TOKENIZER_DIGESTS.identity_assets();
         let template_digest = digest(&(RESOLVE_PROMPT_VERSION, &fragments, &candidates, census, eos, assets))?;
         let encoder = SourceDocumentEncoder::pinned(controls).map_err(|_| NativeResolveError::Contract)?;
         Ok(Self { encoder, fragments: Arc::new(fragments), candidates: Arc::new(candidates),
@@ -200,7 +198,7 @@ impl ResolutionPlanner {
         }
     }
     pub fn template_digest(&self) -> Sha256Digest { self.template_digest }
-    pub fn tokenizer_digest(&self) -> Sha256Digest { Sha256Digest::of_bytes(PINNED_TOKENIZER_MODEL_BYTES) }
+    pub fn tokenizer_digest(&self) -> Sha256Digest { PINNED_TOKENIZER_DIGESTS.model }
 
     /// Compile the entire finite pair set before inference. The returned value
     /// retains no cloned model, and no pair can raise the caller's ceilings.

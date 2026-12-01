@@ -16,8 +16,7 @@ use crate::{
     template::{Conversation, Message, MessageRole, RenderOptions, TemplateBuilder, ToolFormat,
         IM_START, IM_END, THINK_START, THINK_END},
     tokenizer::{bpe::EncodeOptions, specials::TemplateControlIds, untrusted::UntrustedEncoding,
-        embedded::{EmbeddedTokenizer, PINNED_TOKENIZER_MODEL_BYTES, PINNED_ADDED_TOKENS_BYTES,
-            PINNED_TOKENIZER_CONFIG_BYTES, PINNED_SPECIAL_TOKENS_MAP_BYTES}},
+        embedded::{EmbeddedTokenizer, PINNED_TOKENIZER_DIGESTS}},
 };
 use super::{
     BuiltInTask,
@@ -220,8 +219,7 @@ impl SourceTaskPlanner {
             .into_iter().map(|kind| render_fragments(kind, "FNLP_CODE_SCHEMA_SLOT"))
             .collect::<Result<Vec<_>, _>>()?;
         let census: Vec<_> = controls.entries().iter().map(|e| (e.id, e.special, e.surface.as_str())).collect();
-        let assets = [PINNED_TOKENIZER_MODEL_BYTES, PINNED_ADDED_TOKENS_BYTES,
-            PINNED_TOKENIZER_CONFIG_BYTES, PINNED_SPECIAL_TOKENS_MAP_BYTES].map(Sha256Digest::of_bytes);
+        let assets = PINNED_TOKENIZER_DIGESTS.identity_assets();
         let template_digest = Sha256Digest::of_bytes(&canonjson::canonical_bytes(
             &(SOURCE_PROMPT_VERSION, templates, census, eos, assets)
         ).map_err(|_| SourcePlanningError::Serialization)?);
@@ -313,7 +311,7 @@ impl SourceTaskPlanner {
     }
     pub fn document_encoding(&self) -> &UntrustedEncoding { self.encoder.document_encoding() }
     pub fn template_digest(&self) -> &Sha256Digest { &self.template_digest }
-    pub fn tokenizer_digest(&self) -> Sha256Digest { Sha256Digest::of_bytes(PINNED_TOKENIZER_MODEL_BYTES) }
+    pub fn tokenizer_digest(&self) -> Sha256Digest { PINNED_TOKENIZER_DIGESTS.model }
     pub fn source_encoder(&self) -> &SourceDocumentEncoder { &self.encoder }
 
     pub fn plan(&self, request: &SourceTaskRequest, context: &PlanContext<'_>, limits: SourcePlanningLimits)

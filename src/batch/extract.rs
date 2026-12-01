@@ -12,8 +12,7 @@ use crate::{
         ir::{DecodeStrategy, DependencyScope, FinitePostcondition, GrammarReference, PlanContext,
             PromptSegment, PromptSegmentKind, TaskBudget, TaskIR, TaskPlan}},
     template::{Conversation, Message, MessageRole, RenderOptions, TemplateBuilder, ToolFormat, IM_START, IM_END, THINK_START, THINK_END},
-    tokenizer::{bpe::EncodeOptions, embedded::{EmbeddedTokenizer, PINNED_TOKENIZER_MODEL_BYTES,
-        PINNED_ADDED_TOKENS_BYTES, PINNED_TOKENIZER_CONFIG_BYTES, PINNED_SPECIAL_TOKENS_MAP_BYTES}, specials::TemplateControlIds,
+    tokenizer::{bpe::EncodeOptions, embedded::{EmbeddedTokenizer, PINNED_TOKENIZER_DIGESTS}, specials::TemplateControlIds,
         untrusted::{SafeBpeWork, UntrustedEncoding}},
 };
 use super::*;
@@ -152,11 +151,10 @@ impl ExtractionBatchPlanner {
             .collect::<Result<Vec<_>, BatchFault>>()?;
         if fragments.iter().any(Vec::is_empty) { return Err(BatchCode::Planning.into()); }
         let census: Vec<_> = controls.entries().iter().map(|e| (e.id, e.special, e.surface.as_str())).collect();
-        let assets = [PINNED_TOKENIZER_MODEL_BYTES, PINNED_ADDED_TOKENS_BYTES, PINNED_TOKENIZER_CONFIG_BYTES,
-            PINNED_SPECIAL_TOKENS_MAP_BYTES].map(Sha256Digest::of_bytes);
+        let assets = PINNED_TOKENIZER_DIGESTS.identity_assets();
         identity.template_digest = Sha256Digest::of_bytes(&canonjson::canonical_bytes(&(EXTRACTION_BATCH_PROMPT, &fragments, census, eos, assets))
             .map_err(|_| BatchCode::Serialization)?);
-        identity.tokenizer_digest = Sha256Digest::of_bytes(PINNED_TOKENIZER_MODEL_BYTES);
+        identity.tokenizer_digest = PINNED_TOKENIZER_DIGESTS.model;
         identity.validate().map_err(|_| BatchCode::Admission)?;
         let encoder = SourceDocumentEncoder::pinned(controls).map_err(|_| BatchCode::Planning)?;
         Ok(Self { encoder: std::sync::Arc::new(encoder), controls: controls.clone(),

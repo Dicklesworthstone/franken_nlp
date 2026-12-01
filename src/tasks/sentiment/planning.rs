@@ -20,8 +20,7 @@ use crate::{
         IM_START, IM_END, THINK_START, THINK_END},
     tokenizer::{
         bpe::EncodeOptions,
-        embedded::{EmbeddedTokenizer, PINNED_TOKENIZER_MODEL_BYTES, PINNED_ADDED_TOKENS_BYTES,
-            PINNED_TOKENIZER_CONFIG_BYTES, PINNED_SPECIAL_TOKENS_MAP_BYTES},
+        embedded::{EmbeddedTokenizer, PINNED_TOKENIZER_DIGESTS},
         specials::TemplateControlIds,
         untrusted::{SafeBpeLimits, SafeBpeWork, UntrustedDocument, UntrustedDocumentEncoder, UntrustedDocumentError, UntrustedEncoding},
     },
@@ -187,8 +186,7 @@ impl SentimentPlanner {
             controls: controls.entries().iter().map(|entry| Control {
                 id: entry.id, special: entry.special, surface: &entry.surface,
             }).collect(),
-            tokenizer_assets: [PINNED_TOKENIZER_MODEL_BYTES, PINNED_ADDED_TOKENS_BYTES,
-                PINNED_TOKENIZER_CONFIG_BYTES, PINNED_SPECIAL_TOKENS_MAP_BYTES].map(Sha256Digest::of_bytes),
+            tokenizer_assets: PINNED_TOKENIZER_DIGESTS.identity_assets(),
         };
         let digest = Sha256Digest::of_bytes(&canonjson::canonical_bytes(&witness)
             .map_err(|_| SentimentPlanningError::Serialization)?);
@@ -217,7 +215,7 @@ impl SentimentPlanner {
     pub const fn template_digest(&self) -> &Sha256Digest { &self.template_digest }
 
     #[must_use]
-    pub fn tokenizer_digest(&self) -> Sha256Digest { Sha256Digest::of_bytes(PINNED_TOKENIZER_MODEL_BYTES) }
+    pub fn tokenizer_digest(&self) -> Sha256Digest { PINNED_TOKENIZER_DIGESTS.model }
 
     /// Exact source-byte capacity for the pinned, separately encoded document
     /// segment. Candidate EOS is scored after the longest continuation; it is

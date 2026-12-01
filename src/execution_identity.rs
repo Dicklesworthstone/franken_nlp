@@ -30,6 +30,9 @@ impl Sha256Digest {
         Self(Sha256::digest(bytes).into())
     }
 
+    /// Expose the digest for native artifact integrity comparisons.
+    pub(crate) const fn into_bytes(self) -> [u8; 32] { self.0 }
+
     /// Parse a lowercase hexadecimal SHA-256 digest.
     pub fn from_hex(value: &str) -> Result<Self, IdentityError> {
         if value.len() != 64 {

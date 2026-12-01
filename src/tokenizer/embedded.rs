@@ -10,7 +10,7 @@
 //! and modification notice remain in `docs/truth-pack/license/` and travel in
 //! each checked artifact's license bundle.
 
-use std::{collections::BTreeMap, error::Error, fmt};
+use std::{collections::BTreeMap, error::Error, fmt, sync::LazyLock};
 
 use sha2::{Digest, Sha256};
 
@@ -18,6 +18,8 @@ use crate::artifact::{
     format::SectionKind,
     reader::{FnlpqArtifact, FnlpqRangeReader, FnlpqReadError},
 };
+
+use crate::execution_identity::Sha256Digest;
 
 use super::{
     bpe::{AddedToken, BpeBuildError, SpBpeTokenizer},
@@ -39,6 +41,31 @@ pub const PINNED_TOKENIZER_CONFIG_BYTES: &[u8] =
 /// Exact special-token map bytes compiled with the tokenizer authority.
 pub const PINNED_SPECIAL_TOKENS_MAP_BYTES: &[u8] =
     include_bytes!("../../assets/nanbeige4.2-3b/special_tokens_map.json");
+
+/// Digests of the four immutable, compiled-in assets. Computing them once
+/// keeps model-sized hashing out of per-item planning and map chunk probes.
+pub(crate) struct PinnedTokenizerDigests {
+    pub(crate) model: Sha256Digest,
+    added_tokens: Sha256Digest,
+    config: Sha256Digest,
+    special_tokens_map: Sha256Digest,
+}
+
+pub(crate) static PINNED_TOKENIZER_DIGESTS: LazyLock<PinnedTokenizerDigests> = LazyLock::new(|| {
+    PinnedTokenizerDigests {
+        model: Sha256Digest::of_bytes(PINNED_TOKENIZER_MODEL_BYTES),
+        added_tokens: Sha256Digest::of_bytes(PINNED_ADDED_TOKENS_BYTES),
+        config: Sha256Digest::of_bytes(PINNED_TOKENIZER_CONFIG_BYTES),
+        special_tokens_map: Sha256Digest::of_bytes(PINNED_SPECIAL_TOKENS_MAP_BYTES),
+    }
+});
+
+impl PinnedTokenizerDigests {
+    /// Frozen field order used in canonical task/template identities.
+    pub(crate) fn identity_assets(&self) -> [Sha256Digest; 4] {
+        [self.model, self.added_tokens, self.config, self.special_tokens_map]
+    }
+}
 
 /// Failures while turning the binary's embedded `tokenizer.model` bytes into
 /// the exact SentencePiece BPE surface.
@@ -163,7 +190,7 @@ impl EmbeddedTokenizer {
         .map_err(EmbeddedTokenizerError::Bpe)?;
         Ok(Self {
             bytes: PINNED_TOKENIZER_MODEL_BYTES,
-            sha256: Sha256::digest(PINNED_TOKENIZER_MODEL_BYTES).into(),
+            sha256: PINNED_TOKENIZER_DIGESTS.model.into_bytes(),
             configured_bos_id: tokenizer.configured_bos_id(),
             configured_eos_id: tokenizer.configured_eos_id(),
             tokenizer,
@@ -218,7 +245,7 @@ impl EmbeddedTokenizer {
     /// SHA-256 of the exact tokenizer_config.json compiled into this binary.
     #[must_use]
     pub fn tokenizer_config_sha256(&self) -> [u8; 32] {
-        Sha256::digest(PINNED_TOKENIZER_CONFIG_BYTES).into()
+        PINNED_TOKENIZER_DIGESTS.config.into_bytes()
     }
 
     /// Lowercase hexadecimal SHA-256 of [`Self::bytes`].
@@ -421,4 +448,17 @@ fn digest_hex(digest: &[u8; 32]) -> String {
         let _ = write!(encoded, "{byte:02x}");
     }
     encoded
+}
+
+#[cfg(test)]
+mod digest_tests {
+    use super::*;
+
+    #[test]
+    fn pinned_digests_preserve_template_identity_order() {
+        let expected = [PINNED_TOKENIZER_MODEL_BYTES, PINNED_ADDED_TOKENS_BYTES,
+            PINNED_TOKENIZER_CONFIG_BYTES, PINNED_SPECIAL_TOKENS_MAP_BYTES].map(Sha256Digest::of_bytes);
+        assert_eq!(PINNED_TOKENIZER_DIGESTS.identity_assets(), expected);
+        assert_eq!(PINNED_TOKENIZER_DIGESTS.model, expected[0]);
+    }
 }

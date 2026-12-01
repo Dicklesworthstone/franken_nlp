@@ -16,8 +16,7 @@ use crate::{
         hf_bf16_eager::{HfBf16EagerEngine, HF_BF16_EAGER_PROFILE}, lmhead::NANBEIGE_VOCAB_SIZE,
         sampler::Seed256},
     template::{Conversation, Message, MessageRole, RenderOptions, TemplateBuilder, ToolFormat, IM_START, IM_END, THINK_START, THINK_END},
-    tokenizer::{bpe::EncodeOptions, embedded::{EmbeddedTokenizer, PINNED_TOKENIZER_MODEL_BYTES,
-        PINNED_ADDED_TOKENS_BYTES, PINNED_TOKENIZER_CONFIG_BYTES, PINNED_SPECIAL_TOKENS_MAP_BYTES}, specials::TemplateControlIds,
+    tokenizer::{bpe::EncodeOptions, embedded::{EmbeddedTokenizer, PINNED_TOKENIZER_DIGESTS}, specials::TemplateControlIds,
         untrusted::{SafeBpeWork, UntrustedDocumentEncoder, UntrustedEncoding}},
 };
 use super::{BuiltInTask,
@@ -156,10 +155,9 @@ impl ChatPlanner {
         let exemplar = render(&[Message::text(MessageRole::System, "FNLP_SYSTEM"), Message::text(MessageRole::User, "FNLP_USER"),
             Message::text(MessageRole::Assistant, "FNLP_ASSISTANT"), Message::text(MessageRole::User, "FNLP_LAST")])?;
         let census: Vec<_> = controls.entries().iter().map(|e| (e.id, e.special, e.surface.as_str())).collect();
-        let assets = [PINNED_TOKENIZER_MODEL_BYTES, PINNED_ADDED_TOKENS_BYTES,
-            PINNED_TOKENIZER_CONFIG_BYTES, PINNED_SPECIAL_TOKENS_MAP_BYTES].map(Sha256Digest::of_bytes);
+        let assets = PINNED_TOKENIZER_DIGESTS.identity_assets();
         identity.template_digest = hash(&(CHAT_PROMPT_VERSION, exemplar, census, assets, eos))?;
-        identity.tokenizer_digest = assets[0];
+        identity.tokenizer_digest = PINNED_TOKENIZER_DIGESTS.model;
         let byte_template_digest = identity.template_digest;
         Ok(Self { tokenizer, controls: controls.clone(), eos, identity, ceiling, limits,
             byte_template_digest, document_encoding: UntrustedEncoding::ByteFallback })

@@ -23,8 +23,7 @@ use crate::{
     },
     validation::grounded_fields::SourceFieldEvidence,
     tokenizer::{
-        embedded::{EmbeddedTokenizer, PINNED_TOKENIZER_MODEL_BYTES, PINNED_ADDED_TOKENS_BYTES,
-            PINNED_TOKENIZER_CONFIG_BYTES, PINNED_SPECIAL_TOKENS_MAP_BYTES},
+        embedded::{EmbeddedTokenizer, PINNED_TOKENIZER_DIGESTS},
         specials::TemplateControlIds,
         untrusted::UntrustedEncoding,
     },
@@ -291,7 +290,7 @@ impl ExtractPlan {
         identity.decision_policy_digest = self.policy_digest;
         identity.grammar_compiler_version = self.program.version().to_owned();
         identity.sampler_version = EXTRACT_SAMPLER_VERSION.to_owned();
-        identity.tokenizer_digest = Sha256Digest::of_bytes(PINNED_TOKENIZER_MODEL_BYTES);
+        identity.tokenizer_digest = PINNED_TOKENIZER_DIGESTS.model;
         identity.validate().map_err(|_| ExtractError::Contract("invalid execution identity"))?;
         Ok(identity)
     }
@@ -303,7 +302,7 @@ impl ExtractPlan {
         if identity.taskir_digest != self.taskir_digest || identity.prompt_digest != self.prompt_digest
             || identity.schema_digest != self.schema_digest || identity.decision_policy_digest != self.policy_digest
             || identity.grammar_compiler_version != self.program.version() || identity.sampler_version != EXTRACT_SAMPLER_VERSION
-            || identity.tokenizer_digest != Sha256Digest::of_bytes(PINNED_TOKENIZER_MODEL_BYTES)
+            || identity.tokenizer_digest != PINNED_TOKENIZER_DIGESTS.model
         {
             return Err(ExtractError::Contract("execution identity does not bind this extraction"));
         }
@@ -396,8 +395,7 @@ fn check_profile(identity: &ExecutionIdentity, task_identity: &str) -> Result<()
 fn policy_digest(options: &JsonDecodeOptions, limits: CompileLimits, controls: &BTreeSet<u32>) -> Result<Sha256Digest, ExtractError> {
     let witness = PolicyWitness {
         version: EXTRACT_SAMPLER_VERSION, options, template_control_ids: controls,
-        tokenizer_assets: [PINNED_TOKENIZER_MODEL_BYTES, PINNED_ADDED_TOKENS_BYTES,
-            PINNED_TOKENIZER_CONFIG_BYTES, PINNED_SPECIAL_TOKENS_MAP_BYTES].map(Sha256Digest::of_bytes),
+        tokenizer_assets: PINNED_TOKENIZER_DIGESTS.identity_assets(),
         compiler_caps: [limits.max_schema_bytes, limits.max_string_bytes, limits.max_array_items,
             limits.max_output_bytes, limits.max_states, limits.max_transitions, limits.max_mask_bytes].map(|n| n as u64),
     };

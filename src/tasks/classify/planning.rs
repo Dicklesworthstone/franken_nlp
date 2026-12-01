@@ -17,8 +17,7 @@ use crate::{
         IM_START, IM_END, THINK_START, THINK_END},
     tokenizer::{bpe::EncodeOptions, specials::TemplateControlIds,
         untrusted::{SafeBpeLimits, SafeBpeWork, UntrustedDocument, UntrustedDocumentEncoder, UntrustedDocumentError, UntrustedEncoding},
-        embedded::{EmbeddedTokenizer, PINNED_TOKENIZER_MODEL_BYTES, PINNED_ADDED_TOKENS_BYTES,
-            PINNED_TOKENIZER_CONFIG_BYTES, PINNED_SPECIAL_TOKENS_MAP_BYTES}},
+        embedded::{EmbeddedTokenizer, PINNED_TOKENIZER_DIGESTS}},
 };
 use super::{ClassificationCalibration, ClassificationDecision, ClassificationError, ClassificationOptions,
     ClassificationPlan, ClassificationPolicy, ClassificationResult};
@@ -164,8 +163,7 @@ impl ClassificationPlanner {
         }
         let fragments: [Vec<Vec<u32>>; 2] = templates.try_into().map_err(|_| ClassificationPlanningError::Template)?;
         let census: Vec<_> = controls.entries().iter().map(|e| (e.id, e.special, e.surface.as_str())).collect();
-        let assets = [PINNED_TOKENIZER_MODEL_BYTES, PINNED_ADDED_TOKENS_BYTES,
-            PINNED_TOKENIZER_CONFIG_BYTES, PINNED_SPECIAL_TOKENS_MAP_BYTES].map(Sha256Digest::of_bytes);
+        let assets = PINNED_TOKENIZER_DIGESTS.identity_assets();
         let template_digest = digest(&(CLASSIFICATION_PROMPT_VERSION, &fragments, census, eos, assets))?;
         Ok(Self { tokenizer, controls: controls.clone(), eos, fragments,
             byte_template_digest: template_digest, document_encoding: UntrustedEncoding::ByteFallback, template_digest })
@@ -183,7 +181,7 @@ impl ClassificationPlanner {
     }
     pub fn document_encoding(&self) -> &UntrustedEncoding { &self.document_encoding }
     pub fn template_digest(&self) -> &Sha256Digest { &self.template_digest }
-    pub fn tokenizer_digest(&self) -> Sha256Digest { Sha256Digest::of_bytes(PINNED_TOKENIZER_MODEL_BYTES) }
+    pub fn tokenizer_digest(&self) -> Sha256Digest { PINNED_TOKENIZER_DIGESTS.model }
 
     /// Exact byte capacity of the separately encoded source segment. The
     /// pinned untrusted encoder emits one token per source/metadata byte;

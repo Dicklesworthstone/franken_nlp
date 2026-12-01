@@ -118,7 +118,7 @@ impl Int8ExtractPlan {
         identity.schema_digest = extraction.schema_digest;
         identity.grammar_compiler_version = extraction.program.version().to_owned();
         identity.sampler_version = EXTRACT_SAMPLER_VERSION.to_owned();
-        identity.tokenizer_digest = Sha256Digest::of_bytes(PINNED_TOKENIZER_MODEL_BYTES);
+        identity.tokenizer_digest = PINNED_TOKENIZER_DIGESTS.model;
         identity.decision_policy_digest = Sha256Digest::of_bytes(&canonjson::canonical_bytes(&(
             INT8_EXTRACT_VERSION, INT8_JSON_EXECUTION, extraction.policy_digest,
         )).map_err(|_| ExtractError::Serialization)?);

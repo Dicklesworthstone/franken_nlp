@@ -14,8 +14,7 @@ use crate::{
     template::{Conversation, Message, MessageRole, RenderOptions, TemplateBuilder, ToolFormat,
         IM_START, IM_END, THINK_START, THINK_END},
     tokenizer::{bpe::EncodeOptions,
-        embedded::{EmbeddedTokenizer, PINNED_TOKENIZER_MODEL_BYTES, PINNED_ADDED_TOKENS_BYTES,
-            PINNED_TOKENIZER_CONFIG_BYTES, PINNED_SPECIAL_TOKENS_MAP_BYTES},
+        embedded::{EmbeddedTokenizer, PINNED_TOKENIZER_DIGESTS},
         specials::TemplateControlIds, untrusted::{SafeBpeWork, UntrustedDocumentEncoder,
             UntrustedDocumentError, UntrustedEncoding}},
 };
@@ -211,8 +210,7 @@ impl JudgePlanner {
             pairwise_candidates: &pairwise_candidates, rubric_candidates: &rubric_candidates,
             faithfulness: (&faithfulness.fragments, &faithfulness.candidates, FAITHFULNESS_VERSION, EVIDENCE_PARTITION_VERSION), eos,
             controls: controls.entries().iter().map(|e| (e.id, e.special, e.surface.as_str())).collect(),
-            assets: [PINNED_TOKENIZER_MODEL_BYTES, PINNED_ADDED_TOKENS_BYTES, PINNED_TOKENIZER_CONFIG_BYTES,
-                PINNED_SPECIAL_TOKENS_MAP_BYTES].map(Sha256Digest::of_bytes) };
+            assets: PINNED_TOKENIZER_DIGESTS.identity_assets() };
         let template_digest = digest(&witness)?;
         Ok(Self { tokenizer, controls: controls.clone(), eos, pairwise_fragments, rubric_fragments,
             pairwise_candidates, rubric_candidates, faithfulness, template_digest,
@@ -238,7 +236,7 @@ impl JudgePlanner {
         }
     }
     pub fn template_digest(&self) -> &Sha256Digest { &self.template_digest }
-    pub fn tokenizer_digest(&self) -> Sha256Digest { Sha256Digest::of_bytes(PINNED_TOKENIZER_MODEL_BYTES) }
+    pub fn tokenizer_digest(&self) -> Sha256Digest { PINNED_TOKENIZER_DIGESTS.model }
 
     pub fn plan(&self, request: &JudgeRequest, context: &PlanContext<'_>, limits: JudgeLimits)
         -> Result<PreparedJudge, JudgeError> {
