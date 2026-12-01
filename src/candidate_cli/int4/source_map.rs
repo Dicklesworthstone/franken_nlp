@@ -109,7 +109,8 @@ struct SummaryArgs {
 pub(super) fn definitions() -> Vec<clap::Command> {
     definitions_with_cohorts(true).into_iter().map(|command| {
         let command = if command.get_name() == "ner-map" {
-            EntityReductionArgs::augment_args(command)
+            EntityReductionArgs::augment_args(command).mut_arg("max_checkpoints", |arg| arg.help(
+                "Cooperative checkpoints for the hosted NER map. The subsequent entity union uses --max-entity-* and the original invocation deadline"))
         } else { command };
         let command = encoding::definition(command);
         let details = command.get_after_long_help().map(|help| help.to_string()).unwrap_or_default();

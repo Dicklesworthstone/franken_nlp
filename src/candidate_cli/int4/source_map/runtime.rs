@@ -148,7 +148,17 @@ fn planning_error(error: Int4SourceMapError) -> CandidateError {
     error.cancellation().map(cancelled).unwrap_or(CandidateError::Planning)
 }
 fn verification_error(error: Int4SourceMapError) -> CandidateError {
-    error.cancellation().map(cancelled).unwrap_or(CandidateError::Execution)
+    use crate::tasks::source_planning::{SourcePlanningError, grouped_int4::Int4SourceError};
+    if let Some(cause) = error.cancellation() {
+        return CandidateError::cancelled(cause);
+    }
+    match error {
+        Int4SourceMapError::WorkLimit
+        | Int4SourceMapError::Source(Int4SourceError::Planning(SourcePlanningError::OutputBudget)) =>
+            CandidateError::classified(crate::error::ErrorCode::BudgetOrTimeout),
+        Int4SourceMapError::Allocation => CandidateError::Memory,
+        _ => CandidateError::Execution,
+    }
 }
 fn execution_error(error: HostedError) -> CandidateError {
     match error {

@@ -160,8 +160,10 @@ A proposal of “Paris” as a person has its own row. The reducer groups exact 
 spellings and types. Entity resolution across spellings or documents uses `resolve`.
 
 Use `--max-entity-proposals`, `--max-entity-evidence-spans`, and
-`--max-entity-scan-work` to bound the complete union. A limit failure returns no
-partial entity list. `--max-map-result-bytes` also bounds the serialized result.
+`--max-entity-scan-work` to bound the complete union. The hosted NER map spends
+`--max-checkpoints`. The subsequent union uses its entity limits and polls the
+original invocation deadline. A limit failure returns no partial entity list.
+`--max-map-result-bytes` also bounds the serialized result.
 
 For example, add both physical widths to an existing admitted map invocation:
 

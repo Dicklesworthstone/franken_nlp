@@ -428,13 +428,16 @@ fn stale_question_team_admission_rejects_new_schedules_before_runtime_or_private
 }
 
 #[test]
-fn controlled_question_verification_keeps_timeout_distinct_from_invalid_results() {
-    use crate::tasks::source_planning::grouped_int4::Int4SourceError;
-    for cause in [DecodeCancellationKind::Deadline, DecodeCancellationKind::Timeout] {
-        assert_eq!(verification_error(Int4SourceError::Cancelled(cause).into()), CandidateError::Timeout);
+fn document_verification_retains_cancellation_and_distinguishes_exhausted_budgets() {
+    use crate::{error::ErrorCode, tasks::source_planning::{SourcePlanningError, grouped_int4::Int4SourceError}};
+    for cause in [DecodeCancellationKind::Deadline, DecodeCancellationKind::Timeout,
+        DecodeCancellationKind::ParentCancelled, DecodeCancellationKind::PollQuota, DecodeCancellationKind::User] {
+        assert_eq!(verification_error(Int4SourceError::Cancelled(cause).into()), CandidateError::cancelled(cause));
     }
-    for cause in [DecodeCancellationKind::ParentCancelled, DecodeCancellationKind::PollQuota] {
-        assert_eq!(verification_error(Int4SourceError::Cancelled(cause).into()), CandidateError::Execution);
+    let output_limit = Int4SourceError::Planning(SourcePlanningError::OutputBudget);
+    for error in [Int4SourceMapError::WorkLimit, Int4SourceMapError::Source(output_limit)] {
+        assert_eq!(verification_error(error).code(), ErrorCode::BudgetOrTimeout);
     }
+    assert_eq!(verification_error(Int4SourceMapError::Allocation), CandidateError::Memory);
     assert_eq!(verification_error(Int4SourceError::InvalidResult.into()), CandidateError::Execution);
 }
