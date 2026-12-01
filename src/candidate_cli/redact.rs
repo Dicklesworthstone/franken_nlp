@@ -1,5 +1,7 @@
 //! Model-backed detector-union redaction. Only completed edited text is exported.
 use super::*;
+#[cfg(any(test, feature = "asupersync-runtime"))]
+pub(super) mod inputs;
 pub(super) mod long;
 pub(super) mod corpus;
 pub(super) mod retention;
@@ -59,7 +61,7 @@ pub(crate) struct RedactCommand {
     include_map: bool,
     /// Raw 32..4096-byte high-entropy key via inherited stdin; source is a file or explicit retained input.
     #[arg(long)]
-    key_stdin: bool,
+    pub(super) key_stdin: bool,
     #[arg(long)]
     key_id: Option<String>,
     #[arg(long)]

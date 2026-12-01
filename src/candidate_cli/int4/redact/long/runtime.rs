@@ -149,6 +149,8 @@ pub(super) fn execute(args: Int4Args, command: DocumentArgs, _admitted: Document
     remaining()?;
     // One inherited binary key, checked before original document IO. Reuse the
     // same full256 scope for both stages; no per-chunk key or policy override.
+    let mut inputs = shared::inputs::Inputs::open(&args.input, command.redaction.source.options_path(),
+        command.redaction.flags.key_stdin, shared::inputs::Inputs::protected)?;
     let secret = command.redaction.key(input)?.map(|(key, namespace)| RedactionPseudonyms { key: Arc::new(key), namespace });
     let request = command.request(&args, limits);
     let expected_pseudonyms = {
@@ -158,15 +160,10 @@ pub(super) fn execute(args: Int4Args, command: DocumentArgs, _admitted: Document
         context.as_ref().map(|context| context.identity().clone())
     };
     remaining()?;
-    let text = if args.input.as_os_str() == "-" { read_input(input, args.max_input_bytes)? }
-        else { read_input(&mut crate::local_io::open_document(&args.input)
-            .map_err(|_| CandidateError::Input)?, args.max_input_bytes)? };
+    let text = inputs.read_document(input, args.max_input_bytes)?;
     if text.is_empty() { return Err(CandidateError::Input); }
     remaining()?;
-    let options = command.redaction.source.options_path().map(|path| {
-        read_input(&mut crate::local_io::open_document(path).map_err(|_| CandidateError::Input)?,
-            crate::candidate_cli::source::OPTIONS_BYTES)
-    }).transpose()?;
+    let options = inputs.read_options(crate::candidate_cli::source::OPTIONS_BYTES)?;
     let ner = shared::ner_options(options.as_deref())?;
     drop(options);
     // Rules preflight over the WHOLE source, before loading weights. Actual

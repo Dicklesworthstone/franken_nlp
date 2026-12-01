@@ -1,6 +1,6 @@
 //! One owned reader/writer, resident native allocation and immutable secret scope.
 use super::*;
-use std::{io::{BufRead, BufReader}, sync::Arc, time::{Duration, Instant}};
+use std::{sync::Arc, time::{Duration, Instant}};
 use crate::{
     NlpEngine, MemoryClass,
     candidate_cli::batch::{CandidateWriter, completed},
@@ -62,14 +62,13 @@ pub(super) fn execute<R: Read + Send + 'static, W: Write + Send + 'static>(
         .map_err(|_| CandidateError::Memory)?.commit().map_err(|_| CandidateError::Memory)?;
     remaining()?;
     // Read one binary key from inherited stdin and validate its commitment
-    // BEFORE opening or reading the corpus. No row/flush rekeys this scope.
+    // before reading the corpus. No row/flush rekeys this scope.
     let request = command.document.request(&args, limits.document);
+    let mut inputs = shared::inputs::Inputs::open(&args.input, command.document.redaction.source.options_path(),
+        command.document.redaction.flags.key_stdin, shared::inputs::Inputs::protected)?;
     let secret = key_scope(&command, &mut input, &request)?;
     remaining()?;
-    let options = command.document.redaction.source.options_path().map(|path| {
-        read_input(&mut crate::local_io::open_document(path).map_err(|_| CandidateError::Input)?,
-            crate::candidate_cli::source::OPTIONS_BYTES)
-    }).transpose()?;
+    let options = inputs.read_options(crate::candidate_cli::source::OPTIONS_BYTES)?;
     let ner = shared::ner_options(options.as_deref())?;
     drop(options);
     drop(detectors::detect("", &request.rules, request.rule_budget).map_err(|_| CandidateError::Planning)?);
@@ -113,12 +112,7 @@ pub(super) fn execute<R: Read + Send + 'static, W: Write + Send + 'static>(
     };
     let provenance = encoding::population(provenance, limits.document.encoding);
     let writer = CandidateWriter::new(output, &provenance, limits.transport.max_output_line_bytes, limits.output_bytes)?;
-    let reader: Box<dyn BufRead + Send> = if args.input.as_os_str() == "-" {
-        Box::new(BufReader::with_capacity(IO_BUFFER_BYTES, input))
-    } else {
-        Box::new(BufReader::with_capacity(IO_BUFFER_BYTES,
-            crate::local_io::open_document(&args.input).map_err(|_| CandidateError::Input)?))
-    };
+    let reader = inputs.into_reader(input, IO_BUFFER_BYTES);
     let host = HostCorpusLimits {
         native: NativeLimits { context_tokens: args.context_tokens, allocator_reserve_bytes: ALLOCATOR_BYTES,
             run: RunLimits { max_elapsed: remaining()?, max_checkpoints: args.max_checkpoints,

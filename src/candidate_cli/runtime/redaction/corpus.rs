@@ -1,6 +1,5 @@
 //! Redaction corpus dispatch: one owned stream, native allocation and secret scope.
 use super::*;
-use std::io::{BufRead, BufReader};
 use crate::{
     candidate_cli::{batch::{self as transport, CandidateWriter, IO_BUFFER_BYTES},
         redact::corpus::{CorpusEnvelope, short_detector}},
@@ -143,9 +142,13 @@ pub(in crate::candidate_cli) fn execute<R: Read + Send + 'static, W: Write + Sen
     // A private binary key is read ONCE from the inherited input handle, only
     // with a separate corpus path. Commitment checks precede all corpus IO.
     let request = command.request();
+    let mut inputs = checked_session_stage(|| Inputs::open(&command.input, command.ner_options.as_deref(),
+        command.key_stdin, |path| File::open(path).map_err(|_| CandidateError::Input)),
+        || session.remaining().map(|_| ()))?;
     let secret = key_scope(&command, &mut input, &request)?;
     session.remaining()?;
-    let options = command.ner_options.as_ref().map(|p| session.read(p, &mut input, source::OPTIONS_BYTES)).transpose()?;
+    let options = checked_session_stage(|| inputs.read_options(source::OPTIONS_BYTES),
+        || session.remaining().map(|_| ()))?;
     let ner = command::ner_options(options.as_deref())?;
     drop(detectors::detect("", &request.rules, request.rule_budget).map_err(|_| CandidateError::Planning)?);
     let facts = session.facts(&common)?;
@@ -164,11 +167,7 @@ pub(in crate::candidate_cli) fn execute<R: Read + Send + 'static, W: Write + Sen
     let writer = CandidateWriter::new(output, &provenance, envelope.transport.max_output_line_bytes, envelope.output_bytes)?;
     // No caller-held stdio locks, input collection, pipe relay, detached worker
     // or per-document runtime. Buffers and handles move into the corpus host.
-    let reader: Box<dyn BufRead + Send> = if command.input.as_os_str() == "-" {
-        Box::new(BufReader::with_capacity(IO_BUFFER_BYTES, input))
-    } else {
-        Box::new(BufReader::with_capacity(IO_BUFFER_BYTES, File::open(&command.input).map_err(|_| CandidateError::Input)?))
-    };
+    let reader = inputs.into_reader(input, IO_BUFFER_BYTES);
     let cancellation = CancellationToken::default();
     let model = session.load(&common, limits, &facts, cancellation.clone())?;
     let corpus = CorpusLimits { native: session.native(&common)?, transport: envelope.transport,

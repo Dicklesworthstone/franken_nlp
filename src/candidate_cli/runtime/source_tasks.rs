@@ -138,7 +138,7 @@ impl Session {
 /// evidence that an earlier cancellation occurred.
 /// Always poll after the stage, but do not replace an earlier terminal cause
 /// when physical cleanup crosses the original invocation deadline.
-fn checked_session_stage<T>(stage: impl FnOnce() -> Result<T, CandidateError>,
+pub(super) fn checked_session_stage<T>(stage: impl FnOnce() -> Result<T, CandidateError>,
     mut check: impl FnMut() -> Result<(), CandidateError>) -> Result<T, CandidateError> {
     check()?;
     let result = stage();

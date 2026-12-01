@@ -3,7 +3,8 @@ use super::*;
 mod long;
 pub(in crate::candidate_cli) mod corpus;
 use std::sync::Arc;
-use super::source_tasks::{Session, planner, source_identity};
+use super::source_tasks::{Session, checked_session_stage, planner, source_identity};
+use command::inputs::Inputs;
 use crate::{candidate_cli::redact::{self as command, RedactCommand},
     hosted::{HostedError, RedactConfig, RedactionPseudonyms},
     native_engine::{constrained_int8, decode::{DecodeCancellationKind, DecodeStepControl}, strict_int8::Int8Work},
@@ -86,6 +87,9 @@ pub(in crate::candidate_cli) fn execute(command: RedactCommand, _common: Candida
     let session = Session::new_with_prefill(&common, limits, prefill)?;
     // Key material never reaches argv, String, serialization or diagnostics.
     // A key read consumes stdin only with an explicitly separate document file.
+    let mut inputs = checked_session_stage(|| Inputs::open(&command.input, command.ner_options.as_deref(),
+        command.key_stdin, |path| File::open(path).map_err(|_| CandidateError::Input)),
+        || session.remaining().map(|_| ()))?;
     let secret = command.key(input)?.map(|(key, namespace)| RedactionPseudonyms { key: Arc::new(key), namespace });
     session.remaining()?;
     let request = command.request();
@@ -94,8 +98,10 @@ pub(in crate::candidate_cli) fn execute(command: RedactCommand, _common: Candida
             request.actions.expected_key_commitment.as_deref())).transpose().map_err(|_| CandidateError::Identity)?;
         request.actions.check_key(context.as_ref()).map_err(|_| CandidateError::Arguments)?;
     }
-    let text = session.read(&command.input, input, common.max_input_bytes)?;
-    let options = command.ner_options.as_ref().map(|p| session.read(p, input, source::OPTIONS_BYTES)).transpose()?;
+    let text = checked_session_stage(|| inputs.read_document(input, common.max_input_bytes),
+        || session.remaining().map(|_| ()))?;
+    let options = checked_session_stage(|| inputs.read_options(source::OPTIONS_BYTES),
+        || session.remaining().map(|_| ()))?;
     let ner = command::ner_options(options.as_deref())?;
     // Refuse bounded rule failures before metadata or weights. These private
     // detections are discarded, never printed or accepted as neural evidence.
