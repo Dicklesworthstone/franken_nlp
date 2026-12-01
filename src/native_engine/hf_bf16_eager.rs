@@ -13,7 +13,7 @@ use crate::artifact::safetensors::{
 
 use super::{
     attention::{AttentionError, eager_gqa_attention_in_place_with_scratch},
-    decode::DecodeStepControl,
+    decode::{DecodeCancellationKind, DecodeStepControl},
     kv::{
         KV_BYTES_PER_TOKEN, KV_ELEMENTS_PER_POSITION, KV_SLOT_COUNT, KvCache, KvCacheError, LOOP_COUNT,
         PHYSICAL_LAYER_COUNT, slot_for,
@@ -151,6 +151,10 @@ pub enum HfBf16EagerError {
     },
     /// The combined context-dependent buffer payload cannot fit in memory addressing.
     ContextBufferOverflow { positions: usize },
+    /// A caller stopped native execution between projection tiles or attention positions.
+    Cancelled(DecodeCancellationKind),
+    /// A native activation or full-vocabulary output could not be reserved.
+    ProjectionAllocation,
     /// A physical decoder layer failed its own no-bias shape check.
     Layer(HfBf16LayerError),
     /// A projection or embedding-row lookup failed.
@@ -608,6 +612,21 @@ impl HfBf16EagerEngine {
         }
     }
 
+    /// Run an untapped scalar position against the original request control.
+    /// A fixed boundary throughout the forward keeps internal matrix/attention
+    /// polls from counting as new prompt or generated tokens.
+    pub(crate) fn advance_controlled<C: DecodeStepControl>(&mut self, token: u32, project: bool,
+        boundary: EagerBoundary, control: &mut C) -> Result<Option<Vec<f32>>, HfBf16EagerError> {
+        let position = self.sequence_len()?;
+        let mut control = EagerControl { boundary, inner: control };
+        let hidden = self.forward_at_with_control(token, position, None, &mut control)?;
+        if project {
+            Ok(Some(collect_projection(&self.weights.lm_head, &hidden, &mut control, |row| row.to_f32())?))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Run the raw greedy decision without L2 taps. When raw logprob is
     /// requested the caller needs every row for the full-vocabulary normalizer.
     /// Otherwise consume logits directly from the same ordered BF16 projection.
@@ -629,6 +648,11 @@ impl HfBf16EagerEngine {
 
     fn forward_at(&mut self, token_id: u32, position: usize, taps: Option<&mut EagerTaps>)
         -> Result<Vec<Bf16>, HfBf16EagerError> {
+        self.forward_at_with_control(token_id, position, taps, &mut candidate_scoring::Continue)
+    }
+
+    fn forward_at_with_control<C: DecodeStepControl>(&mut self, token_id: u32, position: usize,
+        taps: Option<&mut EagerTaps>, control: &mut C) -> Result<Vec<Bf16>, HfBf16EagerError> {
         let token = usize::try_from(token_id).map_err(|_| HfBf16EagerError::TokenOutOfRange {
             token_id,
             vocab_size: NANBEIGE_VOCAB_SIZE,
@@ -647,6 +671,7 @@ impl HfBf16EagerEngine {
             rope: &self.rope,
             attention_scratch: &mut self.attention_scratch,
             completed_layers: 0,
+            control,
             taps,
         };
         runner.run_token(
@@ -694,7 +719,21 @@ struct EagerTaps {
     post_loop_norms: [Vec<Bf16>; LOOP_COUNT],
 }
 
-struct HfBf16EagerExecutor<'a> {
+#[derive(Clone, Copy)]
+pub(crate) enum EagerBoundary { Prompt(usize), Feedback(usize) }
+
+struct EagerControl<'a, C> { boundary: EagerBoundary, inner: &'a mut C }
+impl<C: DecodeStepControl> DecodeStepControl for EagerControl<'_, C> {
+    fn checkpoint(&mut self, _: usize) -> Option<DecodeCancellationKind> {
+        match self.boundary {
+            EagerBoundary::Prompt(position) => self.inner.prefill_checkpoint(position),
+            EagerBoundary::Feedback(step) => self.inner.checkpoint(step),
+        }
+    }
+}
+
+struct HfBf16EagerExecutor<'a, C> {
+    control: &'a mut C,
     final_norm: &'a [Bf16],
     rope: &'a RopeTablesF32,
     attention_scratch: &'a mut [f32],
@@ -702,7 +741,7 @@ struct HfBf16EagerExecutor<'a> {
     taps: Option<&'a mut EagerTaps>,
 }
 
-impl LayerExecutor<HfBf16EagerLayerWeights> for HfBf16EagerExecutor<'_> {
+impl<C: DecodeStepControl> LayerExecutor<HfBf16EagerLayerWeights> for HfBf16EagerExecutor<'_, C> {
     type Hidden = Vec<Bf16>;
     type Error = HfBf16EagerError;
 
@@ -723,7 +762,7 @@ impl LayerExecutor<HfBf16EagerLayerWeights> for HfBf16EagerExecutor<'_> {
             self.rope,
             kv_cache,
             self.attention_scratch,
-            &mut candidate_scoring::Continue,
+            self.control,
         )?;
         if let Some(taps) = &mut self.taps {
             taps.layer_outputs.push(HfBf16EagerLayerOutput {
@@ -758,6 +797,21 @@ impl LayerExecutor<HfBf16EagerLayerWeights> for HfBf16EagerExecutor<'_> {
     }
 }
 
+/// Input shapes are validated before reserving output. No partial projection
+/// escapes cancellation. The largest matrix row is the 10,752-wide MLP down row.
+fn collect_projection<C: DecodeStepControl + ?Sized, T>(matrix: &Bf16Matrix, hidden: &[Bf16],
+    control: &mut C, mut export: impl FnMut(Bf16) -> T) -> Result<Vec<T>, HfBf16EagerError> {
+    let mut rows = matrix.projected_rows(hidden)?;
+    let mut output = Vec::new();
+    if let Some(cause) = control.checkpoint(0) { return Err(HfBf16EagerError::Cancelled(cause)); }
+    output.try_reserve_exact(rows.len()).map_err(|_| HfBf16EagerError::ProjectionAllocation)?;
+    while rows.len() != 0 {
+        output.extend(rows.by_ref().take(32).map(&mut export));
+        if let Some(cause) = control.checkpoint(0) { return Err(HfBf16EagerError::Cancelled(cause)); }
+    }
+    Ok(output)
+}
+
 fn run_hf_bf16_layer<C: DecodeStepControl + ?Sized>(
     layer: &HfBf16EagerLayerWeights,
     loop_index: usize,
@@ -774,15 +828,9 @@ fn run_hf_bf16_layer<C: DecodeStepControl + ?Sized>(
         return Err(HfBf16EagerError::InvalidRunnerBoundary);
     }
     let attention_norm = layer.input_rms_norm(hidden)?;
-    let mut query = layer
-        .q_proj
-        .project_f32_accumulate_cast_back(&attention_norm)?;
-    let mut key = layer
-        .k_proj
-        .project_f32_accumulate_cast_back(&attention_norm)?;
-    let value = layer
-        .v_proj
-        .project_f32_accumulate_cast_back(&attention_norm)?;
+    let mut query = collect_projection(&layer.q_proj, &attention_norm, control, |row| row)?;
+    let mut key = collect_projection(&layer.k_proj, &attention_norm, control, |row| row)?;
+    let value = collect_projection(&layer.v_proj, &attention_norm, control, |row| row)?;
     for head in query.chunks_exact_mut(NANBEIGE_HEAD_DIM) {
         rope.apply_split_half(positions.rope_position, head)?;
     }
@@ -790,9 +838,14 @@ fn run_hf_bf16_layer<C: DecodeStepControl + ?Sized>(
         rope.apply_split_half(positions.rope_position, head)?;
     }
     cache.append_bf16(kv_slot, positions.cache_position, &key, &value)?;
-    eager_gqa_attention_in_place_with_scratch(&mut query, cache, kv_slot, attention_scratch, control)?;
-    let attention_output = layer.o_proj.project_f32_accumulate_cast_back(&query)?;
-    Ok(layer.finish_attention_and_mlp(hidden, &attention_output)?)
+    eager_gqa_attention_in_place_with_scratch(&mut query, cache, kv_slot, attention_scratch, control)
+        .map_err(|error| match error {
+            AttentionError::Cancelled(cause) => HfBf16EagerError::Cancelled(cause),
+            other => HfBf16EagerError::Attention(other),
+        })?;
+    let attention_output = collect_projection(&layer.o_proj, &query, control, |row| row)?;
+    layer.finish_attention_and_mlp_with(hidden, &attention_output,
+        |matrix, input| collect_projection(matrix, input, control, |row| row))
 }
 
 fn validate_matrix(
@@ -875,7 +928,38 @@ mod generation_forward_tests {
     }
 
     #[test]
-    fn cached_scoring_cancels_within_attention_and_reuses_engine_after_cleanup() {
+    fn matrix_tiles_keep_prompt_and_feedback_control_at_the_original_index() {
+        struct Stop { expected: usize, feedback: bool, polls: usize }
+        impl DecodeStepControl for Stop {
+            fn checkpoint(&mut self, index: usize) -> Option<DecodeCancellationKind> {
+                assert!(self.feedback);
+                assert_eq!(self.expected, index);
+                self.polls += 1;
+                (self.polls == 3).then_some(DecodeCancellationKind::LinkedExit)
+            }
+            fn prefill_checkpoint(&mut self, index: usize) -> Option<DecodeCancellationKind> {
+                assert!(!self.feedback);
+                assert_eq!(self.expected, index);
+                self.polls += 1;
+                (self.polls == 3).then_some(DecodeCancellationKind::Deadline)
+            }
+        }
+        let weights = matrix(100, 3, 2);
+        let hidden = [Bf16::from_f32(1.0); 3];
+        for feedback in [false, true] {
+            let mut inner = Stop { expected: 7, feedback, polls: 0 };
+            let boundary = if feedback { EagerBoundary::Feedback(7) } else { EagerBoundary::Prompt(7) };
+            let mut control = EagerControl { boundary, inner: &mut inner };
+            let mut visited = 0;
+            let result = collect_projection(&weights, &hidden, &mut control, |row| { visited += 1; row });
+            let cause = if feedback { DecodeCancellationKind::LinkedExit } else { DecodeCancellationKind::Deadline };
+            assert_eq!(result, Err(HfBf16EagerError::Cancelled(cause)));
+            assert_eq!(visited, 64);
+        }
+    }
+
+    #[test]
+    fn cached_scoring_cancels_within_forward_and_reuses_engine_after_cleanup() {
         use candidate_scoring::{EagerPrefixSession, PrefixBudget, PrefixScoringError};
         use crate::native_engine::{
             decode::DecodeCancellationKind,
@@ -914,6 +998,40 @@ mod generation_forward_tests {
         let mut reference = small_engine();
         assert_eq!(engine.decode(4).unwrap().logits, reference.decode(4).unwrap().logits);
         assert_eq!(engine.attention_scratch.as_ptr(), scratch_address);
+    }
+
+    #[test]
+    fn controlled_prefill_and_feedback_match_all_reference_positions() {
+        struct Observe { expected: usize, feedback: bool, polls: usize }
+        impl DecodeStepControl for Observe {
+            fn checkpoint(&mut self, step: usize) -> Option<DecodeCancellationKind> {
+                assert!(self.feedback);
+                assert_eq!(step, self.expected);
+                self.polls += 1;
+                None
+            }
+            fn prefill_checkpoint(&mut self, step: usize) -> Option<DecodeCancellationKind> {
+                assert!(!self.feedback);
+                assert_eq!(step, self.expected);
+                self.polls += 1;
+                None
+            }
+        }
+        let mut engine = small_engine();
+        let mut reference = engine.clone();
+        for (position, token) in [2, 4, 3].into_iter().enumerate() {
+            let expected = reference.decode(token).unwrap();
+            let project = position != 0;
+            let mut control = Observe { expected: position.min(1), feedback: position == 2, polls: 0 };
+            let boundary = if position < 2 { EagerBoundary::Prompt(position) } else { EagerBoundary::Feedback(1) };
+            let logits = engine.advance_controlled(token, project, boundary, &mut control).unwrap();
+            assert!(control.polls > KV_SLOT_COUNT);
+            assert_eq!(logits, project.then_some(expected.logits));
+            for slot in 0..KV_SLOT_COUNT {
+                assert_eq!(engine.kv_cache.key_at(slot, position), reference.kv_cache.key_at(slot, position));
+                assert_eq!(engine.kv_cache.value_at(slot, position), reference.kv_cache.value_at(slot, position));
+            }
+        }
     }
 
     #[test]

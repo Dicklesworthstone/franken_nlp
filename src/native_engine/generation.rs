@@ -16,7 +16,7 @@ use crate::{canonjson, execution_identity::{ExecutionIdentity, NumericsProfile, 
 use super::{
     decode::{DecodeByteDecoder, DecodeCancellationKind, DecodeEventSink, DecodeScoreSpace,
         DecodeStepControl, DecodeTokenEvent, DECODE_TOKEN_EVENT_SCHEMA_VERSION},
-    hf_bf16_eager::{HfBf16EagerEngine, HfBf16EagerError, HF_BF16_EAGER_PROFILE, candidate_scoring::ClearCache},
+    hf_bf16_eager::{EagerBoundary, HfBf16EagerEngine, HfBf16EagerError, HF_BF16_EAGER_PROFILE, candidate_scoring::ClearCache},
     kv::KV_BYTES_PER_TOKEN, lmhead::NANBEIGE_VOCAB_SIZE,
     sampler::{Seed256, StableRequestKey, SAMPLER_VERSION},
 };
@@ -290,21 +290,29 @@ impl GenerationPlan {
         request_seq: u64, budget: GenerationBudget, sink: &mut S, control: &mut C) -> Result<GeneratedSequence, GenerationError> {
         self.preflight_eager(admitted, engine, budget)?;
         let guard = ClearCache(engine);
-        self.run_with_projection(decoder, request_seq, sink, control, |token, project| {
-            guard.0.advance_for_selection(token, project).map_err(GenerationError::Engine)
+        self.run_with_projection(decoder, request_seq, sink, control, |token, project, boundary, control| {
+            guard.0.advance_controlled(token, project, boundary, control).map_err(|error| match error {
+                HfBf16EagerError::Cancelled(cause) => GenerationError::Cancelled(cause),
+                other => GenerationError::Engine(other),
+            })
         })
     }
 
     /// Every position advances KV. Request a full head only at selection.
     fn run_with_projection<D: DecodeByteDecoder, S: DecodeEventSink, C: DecodeStepControl,
-        F: FnMut(u32, bool) -> Result<Option<Vec<f32>>, GenerationError>>(
+        F: FnMut(u32, bool, EagerBoundary, &mut C) -> Result<Option<Vec<f32>>, GenerationError>>(
         &self, decoder: &D, request_seq: u64, sink: &mut S, control: &mut C, mut forward: F,
     ) -> Result<GeneratedSequence, GenerationError> {
         let mut row = cursor::Cursor::new(self, request_seq, GENERATION_VERSION)?;
         while !row.done {
             row.before_forward(control)?;
             let (token, needs_selection) = row.next_token()?;
-            let logits = forward(token, needs_selection)?;
+            let boundary = if row.prompt_cursor < self.prompt.len() {
+                EagerBoundary::Prompt(row.prompt_cursor)
+            } else {
+                EagerBoundary::Feedback(row.output.token_ids.len())
+            };
+            let logits = forward(token, needs_selection, boundary, control)?;
             if logits.is_some() != needs_selection {
                 return Err(GenerationError::Contract("unexpected projection at cursor position"));
             }

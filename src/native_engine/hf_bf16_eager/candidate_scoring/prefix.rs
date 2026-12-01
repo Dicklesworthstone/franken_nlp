@@ -124,7 +124,8 @@ impl From<ClassificationError> for PrefixScoringError {
 impl From<HfBf16EagerError> for PrefixScoringError {
     fn from(e: HfBf16EagerError) -> Self {
         match e {
-            HfBf16EagerError::Attention(AttentionError::Cancelled(cause)) => Self::Cancelled(cause),
+            HfBf16EagerError::Cancelled(cause)
+            | HfBf16EagerError::Attention(AttentionError::Cancelled(cause)) => Self::Cancelled(cause),
             other => Self::Engine(other),
         }
     }

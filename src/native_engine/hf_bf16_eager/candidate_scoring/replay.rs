@@ -10,6 +10,7 @@ use std::{error::Error, fmt};
 
 use serde::{Deserialize, Serialize};
 
+use super::super::EagerBoundary;
 use super::{HfBf16EagerEngine, HfBf16EagerError};
 use crate::{
     canonjson,
@@ -251,9 +252,12 @@ impl<C: DecodeStepControl> EagerReplay<'_, C> {
         self.remaining_logits = remaining_logits;
         let guard = ClearCache(&mut *self.engine);
         let work = &mut self.work;
-        let logits = replay_logits(self.prompt, prefix, &mut *self.control, |token, project| {
-            let logits = guard.0.advance_for_selection(token, project)
-                .map_err(EagerClassificationError::Engine)?;
+        let logits = replay_logits(self.prompt, prefix, &mut *self.control, |token, project, index, control| {
+            let logits = guard.0.advance_controlled(token, project, EagerBoundary::Prompt(index), control)
+                .map_err(|error| match error {
+                    HfBf16EagerError::Cancelled(cause) => EagerClassificationError::Cancelled(cause),
+                    other => EagerClassificationError::Engine(other),
+                })?;
             work.forward_positions += 1;
             if project { work.projected_logits += projected; }
             Ok(logits)
@@ -296,7 +300,7 @@ fn validate_rows(rows: ProjectionRows<'_>) -> Result<(), EagerClassificationErro
 
 fn replay_logits<C, F>(prompt: &[u32], prefix: &[u32], control: &mut C, mut forward: F)
     -> Result<Vec<f32>, EagerClassificationError>
-where C: DecodeStepControl, F: FnMut(u32, bool) -> Result<Option<Vec<f32>>, EagerClassificationError> {
+where C: DecodeStepControl, F: FnMut(u32, bool, usize, &mut C) -> Result<Option<Vec<f32>>, EagerClassificationError> {
     if prompt.is_empty() { return Err(EagerClassificationError::InvalidPrompt); }
     let total = prompt.len().checked_add(prefix.len()).ok_or(EagerClassificationError::ArithmeticOverflow)?;
     for (index, &token) in prompt.iter().chain(prefix).enumerate() {
@@ -304,7 +308,7 @@ where C: DecodeStepControl, F: FnMut(u32, bool) -> Result<Option<Vec<f32>>, Eage
             return Err(EagerClassificationError::Cancelled(kind));
         }
         let last = index + 1 == total;
-        let outcome = forward(token, last);
+        let outcome = forward(token, last, index, control);
         if let Some(kind) = control.prefill_checkpoint(index) {
             return Err(EagerClassificationError::Cancelled(kind));
         }
@@ -362,7 +366,7 @@ mod tests {
     #[test]
     fn replay_uses_exact_prompt_then_prefix_and_only_returns_last_logits() {
         let mut observed = Vec::new();
-        let output = replay_logits(&[7, 8], &[9, 10], &mut Continue, |token, project| {
+        let output = replay_logits(&[7, 8], &[9, 10], &mut Continue, |token, project, _, _| {
             observed.push((token, project));
             Ok(project.then(|| vec![token as f32]))
         }).unwrap();
@@ -380,7 +384,7 @@ mod tests {
             }
         }
         let mut observed = Vec::new();
-        let result = replay_logits(&[7, 8], &[9], &mut Cancel, |token, project| {
+        let result = replay_logits(&[7, 8], &[9], &mut Cancel, |token, project, _, _| {
             observed.push(token); Ok(project.then(|| vec![0.0]))
         });
         assert_eq!(result, Err(EagerClassificationError::Cancelled(DecodeCancellationKind::CostBudget)));
@@ -389,15 +393,15 @@ mod tests {
 
     #[test]
     fn replay_projects_the_prompt_root_and_requires_its_final_head() {
-        let logits = replay_logits(&[42], &[], &mut Continue, |token, project| {
+        let logits = replay_logits(&[42], &[], &mut Continue, |token, project, _, _| {
             assert_eq!(token, 42);
             assert!(project);
             Ok(Some(vec![1.25]))
         }).unwrap();
         assert_eq!(logits, vec![1.25]);
-        assert_eq!(replay_logits(&[42], &[], &mut Continue, |_, _| Ok(None)),
+        assert_eq!(replay_logits(&[42], &[], &mut Continue, |_, _, _, _| Ok(None)),
             Err(EagerClassificationError::InvalidProjection));
-        assert_eq!(replay_logits(&[42, 43], &[], &mut Continue, |_, _| Ok(Some(vec![0.0]))),
+        assert_eq!(replay_logits(&[42, 43], &[], &mut Continue, |_, _, _, _| Ok(Some(vec![0.0]))),
             Err(EagerClassificationError::InvalidProjection));
     }
 
@@ -411,7 +415,7 @@ mod tests {
             }
         }
         for outcome in [Ok(Some(vec![0.0])), Err(EagerClassificationError::InvalidProjection)] {
-            let result = replay_logits(&[1], &[], &mut DuringHead { polls: 0 }, |_, _| outcome.clone());
+            let result = replay_logits(&[1], &[], &mut DuringHead { polls: 0 }, |_, _, _, _| outcome.clone());
             assert_eq!(result, Err(EagerClassificationError::Cancelled(DecodeCancellationKind::CostBudget)));
         }
     }
@@ -428,7 +432,7 @@ mod tests {
     #[test]
     fn forward_errors_stop_before_later_tokens() {
         let mut observed = Vec::new();
-        let result = replay_logits(&[7, 8], &[9], &mut Continue, |token, project| {
+        let result = replay_logits(&[7, 8], &[9], &mut Continue, |token, project, _, _| {
             observed.push(token);
             if token == 8 { Err(EagerClassificationError::InvalidProjection) } else { Ok(project.then(|| vec![0.0])) }
         });

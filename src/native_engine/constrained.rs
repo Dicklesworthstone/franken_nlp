@@ -14,7 +14,7 @@ use crate::grammar::{
 };
 use super::{
     decode::{DecodeCancellationKind, DecodeStepControl},
-    hf_bf16_eager::{HfBf16EagerEngine, HfBf16EagerError, candidate_scoring::ClearCache},
+    hf_bf16_eager::{EagerBoundary, HfBf16EagerEngine, HfBf16EagerError, candidate_scoring::ClearCache},
     kv::{KV_ELEMENTS_PER_POSITION, KV_SLOT_COUNT},
     lmhead::NANBEIGE_VOCAB_SIZE,
 };
@@ -158,8 +158,11 @@ pub fn decode_json_eager<C: DecodeStepControl>(
     if kv_bytes > budget.max_kv_bytes { return Err(JsonDecodeError::BudgetExceeded("KV")); }
     let profile = engine.profile();
     let guard = ClearCache(engine);
-    run(prompt, program, vocabulary, options, budget, profile, control, |token, project| {
-        guard.0.advance_for_selection(token, project).map_err(JsonDecodeError::Engine)
+    run(prompt, program, vocabulary, options, budget, profile, control, |token, project, boundary, control| {
+        guard.0.advance_controlled(token, project, boundary, control).map_err(|error| match error {
+            HfBf16EagerError::Cancelled(cause) => JsonDecodeError::Cancelled(cause),
+            other => JsonDecodeError::Engine(other),
+        })
     })
 }
 
@@ -222,7 +225,7 @@ fn select(logits: &[f32], mask: &DenseTokenMask, accepting: bool, options: &Json
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run<V: Vocabulary, C: DecodeStepControl, F: FnMut(u32, bool) -> Result<Option<Vec<f32>>, JsonDecodeError>>(
+fn run<V: Vocabulary, C: DecodeStepControl, F: FnMut(u32, bool, EagerBoundary, &mut C) -> Result<Option<Vec<f32>>, JsonDecodeError>>(
     prompt: &[u32], program: &JsonProgram, vocabulary: &V, options: &JsonDecodeOptions,
     budget: JsonWorkBudget, profile: &str, control: &mut C, mut forward: F,
 ) -> Result<JsonDecodeOutput, JsonDecodeError> {
@@ -234,10 +237,10 @@ fn run<V: Vocabulary, C: DecodeStepControl, F: FnMut(u32, bool) -> Result<Option
     let (&last, prefix) = prompt.split_last().ok_or(JsonDecodeError::InvalidRequest("empty prompt"))?;
     for (index, &token) in prefix.iter().enumerate() {
         if let Some(kind) = control.prefill_checkpoint(index) { return Err(JsonDecodeError::Cancelled(kind)); }
-        if forward(token, false)?.is_some() { return Err(JsonDecodeError::InvalidLogits); }
+        if forward(token, false, EagerBoundary::Prompt(index), control)?.is_some() { return Err(JsonDecodeError::InvalidLogits); }
     }
     if let Some(kind) = control.prefill_checkpoint(prefix.len()) { return Err(JsonDecodeError::Cancelled(kind)); }
-    let mut logits = forward(last, true)?.ok_or(JsonDecodeError::InvalidLogits)?;
+    let mut logits = forward(last, true, EagerBoundary::Prompt(prefix.len()), control)?.ok_or(JsonDecodeError::InvalidLogits)?;
     checked_logits(&logits, vocabulary.width())?;
     let mut positions = prompt.len() as u64;
     let mut state = program.initial_state();
@@ -266,7 +269,7 @@ fn run<V: Vocabulary, C: DecodeStepControl, F: FnMut(u32, bool) -> Result<Option
         // Always feed back nonterminal selected tokens, even if their bytes
         // already form valid JSON. The next logits must score explicit EOS.
         drop(logits);
-        logits = forward(selected, true)?.ok_or(JsonDecodeError::InvalidLogits)?;
+        logits = forward(selected, true, EagerBoundary::Feedback(step + 1), control)?.ok_or(JsonDecodeError::InvalidLogits)?;
         positions += 1;
         checked_logits(&logits, vocabulary.width())?;
     }
@@ -328,7 +331,7 @@ mod tests {
         let v = Table(vec![vec![], b"true".to_vec(), b"malformed".to_vec()]);
         let mut seen = Vec::new();
         let mut exact = budget(); exact.max_forward_positions = 4; exact.max_projected_logits = 6;
-        let out = run(&[2, 1, 2], &p, &v, &options(2), exact, "fixture", &mut Continue, |token, project| {
+        let out = run(&[2, 1, 2], &p, &v, &options(2), exact, "fixture", &mut Continue, |token, project, _, _| {
             seen.push((token, project)); Ok(project.then(|| vec![100.0, 1.0, 1000.0]))
         }).unwrap();
         assert_eq!(out.json, "true"); assert_eq!(out.token_ids, vec![1, 0]);
@@ -354,7 +357,7 @@ mod tests {
                 SourceRuntimeLimits::default()).unwrap();
             let vocab = Table(vec![vec![], br#""needle""#.to_vec()]);
             run(&[1], &program, &vocab, &options(2), budget(), "fixture", control,
-                |_, project| Ok(project.then(|| vec![2.0, 1.0])))
+                |_, project, _, _| Ok(project.then(|| vec![2.0, 1.0])))
         };
         let mut short = Control { eos_polls: 0, cancel_at: None };
         assert_eq!(execute("needle", &mut short).unwrap().json, r#""needle""#);
@@ -370,7 +373,7 @@ mod tests {
     fn multi_byte_tokens_can_cross_multiple_json_boundaries() {
         let p = program(r#"{"type":"object","properties":{"x":{"type":"boolean"}},"required":["x"],"additionalProperties":false}"#);
         let v = Table(vec![vec![], br#"{"x":true}"#.to_vec()]);
-        let out = run(&[1], &p, &v, &options(2), budget(), "fixture", &mut Continue, |_, project| Ok(project.then(|| vec![0.0, 1.0]))).unwrap();
+        let out = run(&[1], &p, &v, &options(2), budget(), "fixture", &mut Continue, |_, project, _, _| Ok(project.then(|| vec![0.0, 1.0]))).unwrap();
         assert_eq!(out.json, r#"{"x":true}"#);
     }
 
@@ -378,7 +381,7 @@ mod tests {
     fn token_budget_never_returns_partial_or_eosless_json() {
         let p = program(r#"{"type":"boolean"}"#);
         let v = Table(vec![vec![], b"true".to_vec()]);
-        assert!(matches!(run(&[1], &p, &v, &options(1), budget(), "fixture", &mut Continue, |_, project| Ok(project.then(|| vec![0.0, 1.0]))), Err(JsonDecodeError::BudgetExceeded(_))));
+        assert!(matches!(run(&[1], &p, &v, &options(1), budget(), "fixture", &mut Continue, |_, project, _, _| Ok(project.then(|| vec![0.0, 1.0]))), Err(JsonDecodeError::BudgetExceeded(_))));
     }
 
     #[test]
@@ -386,7 +389,7 @@ mod tests {
         let p = program(r#"{"type":"boolean"}"#);
         let v = Table(vec![vec![], b"true".to_vec(), b"false".to_vec()]);
         let mut opts = options(2); opts.excluded_token_ids.insert(1);
-        let out = run(&[1], &p, &v, &opts, budget(), "fixture", &mut Continue, |_, project| Ok(project.then(|| vec![0.0, 100.0, 1.0]))).unwrap();
+        let out = run(&[1], &p, &v, &opts, budget(), "fixture", &mut Continue, |_, project, _, _| Ok(project.then(|| vec![0.0, 100.0, 1.0]))).unwrap();
         assert_eq!(out.json, "false");
     }
 
@@ -394,7 +397,7 @@ mod tests {
     fn nonfinite_logits_reject_even_when_the_bad_row_is_illegal() {
         let p = program(r#"{"type":"boolean"}"#); let v = Table(vec![vec![], b"true".to_vec()]);
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            assert!(matches!(run(&[1], &p, &v, &options(2), budget(), "fixture", &mut Continue, |_, project| Ok(project.then(|| vec![bad, 1.0]))), Err(JsonDecodeError::InvalidLogits)));
+            assert!(matches!(run(&[1], &p, &v, &options(2), budget(), "fixture", &mut Continue, |_, project, _, _| Ok(project.then(|| vec![bad, 1.0]))), Err(JsonDecodeError::InvalidLogits)));
         }
     }
 
@@ -402,7 +405,7 @@ mod tests {
     fn numeric_acceptance_does_not_force_shorter_prefix_candidate() {
         let p = program(r#"{"type":"integer","enum":[1,10]}"#);
         let v = Table(vec![vec![], b"1".to_vec(), b"0".to_vec()]);
-        let out = run(&[1], &p, &v, &options(3), budget(), "fixture", &mut Continue, |_, project| Ok(project.then(|| vec![0.0, 2.0, 1.0]))).unwrap();
+        let out = run(&[1], &p, &v, &options(3), budget(), "fixture", &mut Continue, |_, project, _, _| Ok(project.then(|| vec![0.0, 2.0, 1.0]))).unwrap();
         assert_eq!(out.json, "10"); assert_eq!(out.token_ids, vec![1, 2, 0]);
     }
 
@@ -416,7 +419,7 @@ mod tests {
     fn preflight_rejects_work_before_any_forward() {
         let p = program(r#"{"type":"boolean"}"#); let v = Table(vec![vec![], b"true".to_vec()]);
         let mut b = budget(); b.max_projected_logits = 1;
-        assert!(run(&[1], &p, &v, &options(2), b, "fixture", &mut Continue, |_, _| panic!("must not forward")).is_err());
+        assert!(run(&[1], &p, &v, &options(2), b, "fixture", &mut Continue, |_, _, _, _| panic!("must not forward")).is_err());
     }
 
     #[test]
@@ -427,13 +430,13 @@ mod tests {
             fn prefill_checkpoint(&mut self, index: usize) -> Option<DecodeCancellationKind> { (index == 1).then_some(DecodeCancellationKind::Deadline) }
         }
         let p = program(r#"{"type":"boolean"}"#); let v = Table(vec![vec![], b"true".to_vec()]); let mut calls = 0;
-        let out = run(&[1, 1], &p, &v, &options(2), budget(), "fixture", &mut Cancel, |_, project| { calls += 1; Ok(project.then(|| vec![0.0, 1.0])) });
+        let out = run(&[1, 1], &p, &v, &options(2), budget(), "fixture", &mut Cancel, |_, project, _, _| { calls += 1; Ok(project.then(|| vec![0.0, 1.0])) });
         assert!(matches!(out, Err(JsonDecodeError::Cancelled(DecodeCancellationKind::Deadline)))); assert_eq!(calls, 1);
     }
 
     #[test]
     fn aggregate_mask_work_is_enforced_across_steps() {
         let p = program(r#"{"type":"boolean"}"#); let v = Table(vec![vec![], b"true".to_vec()]); let mut b = budget(); b.max_total_mask_node_visits = 3;
-        assert!(matches!(run(&[1], &p, &v, &options(2), b, "fixture", &mut Continue, |_, project| Ok(project.then(|| vec![0.0, 1.0]))), Err(JsonDecodeError::BudgetExceeded("mask work"))));
+        assert!(matches!(run(&[1], &p, &v, &options(2), b, "fixture", &mut Continue, |_, project, _, _| Ok(project.then(|| vec![0.0, 1.0]))), Err(JsonDecodeError::BudgetExceeded("mask work"))));
     }
 }

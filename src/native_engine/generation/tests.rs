@@ -8,7 +8,7 @@ impl GenerationPlan {
         F: FnMut(u32) -> Result<Vec<f32>, GenerationError>>(
         &self, decoder: &D, request_seq: u64, sink: &mut S, control: &mut C, mut forward: F,
     ) -> Result<GeneratedSequence, GenerationError> {
-        self.run_with_projection(decoder, request_seq, sink, control, |token, project| {
+        self.run_with_projection(decoder, request_seq, sink, control, |token, project, _, _| {
             Ok(project.then_some(forward(token)?))
         })
     }
@@ -479,7 +479,7 @@ fn eager_generation_charges_and_requests_only_selection_heads() {
         let plan = GenerationPlan::compile(prompt.clone(), options, identity(), "head-rows", 0,
             GenerationLimits::default()).unwrap();
         let mut calls = Vec::new();
-        let output = plan.run_with_projection(&Decoder, 1, &mut Discard, &mut Continue, |token, project| {
+        let output = plan.run_with_projection(&Decoder, 1, &mut Discard, &mut Continue, |token, project, _, _| {
             calls.push((token, project));
             Ok(project.then(|| row(1)))
         }).unwrap();

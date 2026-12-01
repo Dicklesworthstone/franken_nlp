@@ -138,21 +138,25 @@ impl HfBf16EagerLayerWeights {
         hidden: &[Bf16],
         attention_output: &[Bf16],
     ) -> Result<Vec<Bf16>, HfBf16LayerError> {
-        let after_attention = residual_add_f32_cast_back(hidden, attention_output)?;
+        self.finish_attention_and_mlp_with(hidden, attention_output,
+            |matrix, input| matrix.project_f32_accumulate_cast_back(input).map_err(Into::into))
+    }
+
+    pub(super) fn finish_attention_and_mlp_with<E: From<HfBf16LayerError>>(
+        &self, hidden: &[Bf16], attention_output: &[Bf16],
+        mut project: impl FnMut(&Bf16Matrix, &[Bf16]) -> Result<Vec<Bf16>, E>,
+    ) -> Result<Vec<Bf16>, E> {
+        let after_attention = residual_add_f32_cast_back(hidden, attention_output)
+            .map_err(HfBf16LayerError::from)?;
         let normalized = rms_norm_f32_reduce_cast_back(
-            &after_attention,
-            &self.post_attention_norm,
-            RMS_NORM_EPSILON,
-        )?;
-        let gate = self
-            .gate_proj
-            .project_f32_accumulate_cast_back(&normalized)?;
-        let up = self.up_proj.project_f32_accumulate_cast_back(&normalized)?;
-        let activated = swiglu_f32_cast_back(&gate, &up)?;
-        let mlp_output = self
-            .down_proj
-            .project_f32_accumulate_cast_back(&activated)?;
-        Ok(residual_add_f32_cast_back(&after_attention, &mlp_output)?)
+            &after_attention, &self.post_attention_norm, RMS_NORM_EPSILON,
+        ).map_err(HfBf16LayerError::from)?;
+        let gate = project(&self.gate_proj, &normalized)?;
+        let up = project(&self.up_proj, &normalized)?;
+        let activated = swiglu_f32_cast_back(&gate, &up).map_err(HfBf16LayerError::from)?;
+        let mlp_output = project(&self.down_proj, &activated)?;
+        residual_add_f32_cast_back(&after_attention, &mlp_output)
+            .map_err(HfBf16LayerError::from).map_err(E::from)
     }
 }
 
