@@ -12,6 +12,7 @@ use super::super::{
 use crate::{
     canonjson,
     native_engine::{
+        attention::AttentionError,
         decode::{DecodeCancellationKind, DecodeStepControl},
         kv::{KvCache, KvRewindError, KV_BYTES_PER_TOKEN, KV_SLOT_COUNT, PHYSICAL_LAYER_COUNT},
         layer::{HfBf16EagerLayerWeights, HfBf16LayerError},
@@ -121,7 +122,12 @@ impl From<ClassificationError> for PrefixScoringError {
     fn from(e: ClassificationError) -> Self { Self::Classification(e) }
 }
 impl From<HfBf16EagerError> for PrefixScoringError {
-    fn from(e: HfBf16EagerError) -> Self { Self::Engine(e) }
+    fn from(e: HfBf16EagerError) -> Self {
+        match e {
+            HfBf16EagerError::Attention(AttentionError::Cancelled(cause)) => Self::Cancelled(cause),
+            other => Self::Engine(other),
+        }
+    }
 }
 impl From<KvRewindError> for PrefixScoringError {
     fn from(e: KvRewindError) -> Self { Self::Rewind(e) }
@@ -304,14 +310,15 @@ fn forward_hidden<C: DecodeStepControl>(engine: &mut HfBf16EagerEngine, token: u
         .map_err(HfBf16EagerError::from)?);
     let runner = LoopRunner::from_layer_weights(&engine.weights.layers);
     let mut executor = HiddenExecutor { final_norm: &engine.weights.final_norm,
-        rope: &engine.rope, completed_layers: 0, control };
+        rope: &engine.rope, attention_scratch: &mut engine.attention_scratch, completed_layers: 0, control };
     runner.run_token(&mut executor, &mut hidden, PositionContext::at(position), &mut engine.kv_cache)?;
     if executor.completed_layers != KV_SLOT_COUNT { return Err(PrefixScoringError::InvalidExecution); }
     checkpoint(executor.control, position)?;
     Ok(hidden)
 }
 struct HiddenExecutor<'a, C> {
-    final_norm: &'a [Bf16], rope: &'a RopeTablesF32, completed_layers: usize, control: &'a mut C,
+    final_norm: &'a [Bf16], rope: &'a RopeTablesF32, attention_scratch: &'a mut [f32],
+    completed_layers: usize, control: &'a mut C,
 }
 impl<C: DecodeStepControl> LayerExecutor<HfBf16EagerLayerWeights> for HiddenExecutor<'_, C> {
     type Hidden = Vec<Bf16>;
@@ -322,7 +329,8 @@ impl<C: DecodeStepControl> LayerExecutor<HfBf16EagerLayerWeights> for HiddenExec
     ) -> Result<(), Self::Error> {
         checkpoint(self.control, positions.cache_position)?;
         *hidden = run_hf_bf16_layer(binding.weights(), binding.loop_index(), binding.layer_index(),
-            binding.kv_slot(), hidden, positions, self.rope, kv_cache)?;
+            binding.kv_slot(), hidden, positions, self.rope, kv_cache, self.attention_scratch,
+            &mut PrefillControl { inner: &mut *self.control, position: positions.cache_position })?;
         self.completed_layers += 1;
         Ok(())
     }

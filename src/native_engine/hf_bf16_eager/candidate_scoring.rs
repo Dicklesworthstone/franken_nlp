@@ -23,7 +23,7 @@ pub use prefix::{
     classify_eager_cached, classify_eager_cached_with_control,
 };
 
-struct Continue;
+pub(super) struct Continue;
 impl crate::native_engine::decode::DecodeStepControl for Continue {
     fn checkpoint(&mut self, _: usize) -> Option<crate::native_engine::decode::DecodeCancellationKind> { None }
 }

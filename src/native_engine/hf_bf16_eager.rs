@@ -12,9 +12,10 @@ use crate::artifact::safetensors::{
 };
 
 use super::{
-    attention::{AttentionError, eager_gqa_attention_from_cache},
+    attention::{AttentionError, eager_gqa_attention_in_place_with_scratch},
+    decode::DecodeStepControl,
     kv::{
-        KV_ELEMENTS_PER_POSITION, KV_SLOT_COUNT, KvCache, KvCacheError, LOOP_COUNT,
+        KV_BYTES_PER_TOKEN, KV_ELEMENTS_PER_POSITION, KV_SLOT_COUNT, KvCache, KvCacheError, LOOP_COUNT,
         PHYSICAL_LAYER_COUNT, slot_for,
     },
     layer::{
@@ -148,6 +149,8 @@ pub enum HfBf16EagerError {
         expected: usize,
         actual: usize,
     },
+    /// The combined context-dependent buffer payload cannot fit in memory addressing.
+    ContextBufferOverflow { positions: usize },
     /// A physical decoder layer failed its own no-bias shape check.
     Layer(HfBf16LayerError),
     /// A projection or embedding-row lookup failed.
@@ -519,19 +522,44 @@ pub struct HfBf16EagerEngine {
     weights: HfBf16EagerWeights,
     kv_cache: KvCache,
     rope: RopeTablesF32,
+    attention_scratch: Vec<f32>,
 }
 
 impl HfBf16EagerEngine {
+    /// Heap payload of the context buffers reserved by a new engine: all 44
+    /// K/V pairs, the RoPE inverse-frequency and cos/sin tables, and the
+    /// reusable f32 attention scores. Hosts can price these bytes before
+    /// constructing an engine. Model weights, transient activations, output,
+    /// and allocator overhead require separate admission.
+    pub fn context_buffer_bytes(positions: usize) -> Result<usize, HfBf16EagerError> {
+        if positions == 0 { return Err(RopeError::ZeroAdmittedContext.into()); }
+        let rope_row_bytes = NANBEIGE_HEAD_DIM * size_of::<f32>();
+        let inverse_frequency_bytes = rope_row_bytes / 2;
+        let bytes_per_position = KV_BYTES_PER_TOKEN + rope_row_bytes + size_of::<f32>();
+        positions.checked_mul(bytes_per_position)
+            .and_then(|bytes| bytes.checked_add(inverse_frequency_bytes))
+            .ok_or(HfBf16EagerError::ContextBufferOverflow { positions })
+    }
+
     /// Validates every fixed tensor shape and provisions all bf16 K/V slots
-    /// and RoPE rows before entering the token loop.
+    /// and RoPE rows before entering the token loop. One f32 per admitted
+    /// position serves every query head and logical layer across requests.
     pub fn new(
         weights: HfBf16EagerWeights,
         admitted_context_cap: usize,
     ) -> Result<Self, HfBf16EagerError> {
         weights.validate()?;
+        Self::context_buffer_bytes(admitted_context_cap)?;
+        let kv_cache = KvCache::try_with_capacity(admitted_context_cap)?;
+        let rope = RopeTablesF32::nanbeige(admitted_context_cap)?;
+        let mut attention_scratch = Vec::new();
+        attention_scratch.try_reserve_exact(admitted_context_cap)
+            .map_err(|_| AttentionError::Allocation)?;
+        attention_scratch.resize(admitted_context_cap, 0.0);
         Ok(Self {
-            kv_cache: KvCache::try_with_capacity(admitted_context_cap)?,
-            rope: RopeTablesF32::nanbeige(admitted_context_cap)?,
+            kv_cache,
+            rope,
+            attention_scratch,
             weights,
         })
     }
@@ -598,6 +626,7 @@ impl HfBf16EagerEngine {
         let mut executor = HfBf16EagerExecutor {
             final_norm: &self.weights.final_norm,
             rope: &self.rope,
+            attention_scratch: &mut self.attention_scratch,
             completed_layers: 0,
             taps,
         };
@@ -649,6 +678,7 @@ struct EagerTaps {
 struct HfBf16EagerExecutor<'a> {
     final_norm: &'a [Bf16],
     rope: &'a RopeTablesF32,
+    attention_scratch: &'a mut [f32],
     completed_layers: usize,
     taps: Option<&'a mut EagerTaps>,
 }
@@ -673,6 +703,8 @@ impl LayerExecutor<HfBf16EagerLayerWeights> for HfBf16EagerExecutor<'_> {
             positions,
             self.rope,
             kv_cache,
+            self.attention_scratch,
+            &mut candidate_scoring::Continue,
         )?;
         if let Some(taps) = &mut self.taps {
             taps.layer_outputs.push(HfBf16EagerLayerOutput {
@@ -707,7 +739,7 @@ impl LayerExecutor<HfBf16EagerLayerWeights> for HfBf16EagerExecutor<'_> {
     }
 }
 
-fn run_hf_bf16_layer(
+fn run_hf_bf16_layer<C: DecodeStepControl + ?Sized>(
     layer: &HfBf16EagerLayerWeights,
     loop_index: usize,
     layer_index: usize,
@@ -716,6 +748,8 @@ fn run_hf_bf16_layer(
     positions: PositionContext,
     rope: &RopeTablesF32,
     cache: &mut KvCache,
+    attention_scratch: &mut [f32],
+    control: &mut C,
 ) -> Result<Vec<Bf16>, HfBf16EagerError> {
     if slot_for(loop_index, layer_index) != Some(kv_slot) {
         return Err(HfBf16EagerError::InvalidRunnerBoundary);
@@ -737,8 +771,8 @@ fn run_hf_bf16_layer(
         rope.apply_split_half(positions.rope_position, head)?;
     }
     cache.append_bf16(kv_slot, positions.cache_position, &key, &value)?;
-    let attention = eager_gqa_attention_from_cache(&query, cache, kv_slot)?;
-    let attention_output = layer.o_proj.project_f32_accumulate_cast_back(&attention)?;
+    eager_gqa_attention_in_place_with_scratch(&mut query, cache, kv_slot, attention_scratch, control)?;
+    let attention_output = layer.o_proj.project_f32_accumulate_cast_back(&query)?;
     Ok(layer.finish_attention_and_mlp(hidden, &attention_output)?)
 }
 
@@ -802,18 +836,81 @@ mod generation_forward_tests {
             weights,
             kv_cache: KvCache::try_with_capacity(3).unwrap(),
             rope: RopeTablesF32::nanbeige(3).unwrap(),
+            attention_scratch: vec![0.0; 3],
         }
+    }
+
+    #[test]
+    fn context_quote_accounts_for_all_resident_payloads_before_allocation() {
+        for cap in [1, 3, 8192] {
+            let kv = cap * 44 * 2 * 1024 * size_of::<u16>();
+            let rope = (64 + 2 * cap * 64) * size_of::<f32>();
+            assert_eq!(HfBf16EagerEngine::context_buffer_bytes(cap), Ok(kv + rope + cap * size_of::<f32>()));
+        }
+        assert_eq!(HfBf16EagerEngine::context_buffer_bytes(0),
+            Err(HfBf16EagerError::Rope(RopeError::ZeroAdmittedContext)));
+        for cap in [usize::MAX / KV_BYTES_PER_TOKEN, usize::MAX] {
+            assert_eq!(HfBf16EagerEngine::context_buffer_bytes(cap),
+                Err(HfBf16EagerError::ContextBufferOverflow { positions: cap }));
+        }
+    }
+
+    #[test]
+    fn cached_scoring_cancels_within_attention_and_reuses_engine_after_cleanup() {
+        use candidate_scoring::{EagerPrefixSession, PrefixBudget, PrefixScoringError};
+        use crate::native_engine::{
+            decode::DecodeCancellationKind,
+            lmhead::scoring::{CandidateLogits, ProjectionRows},
+        };
+
+        struct CancelDuringSecondPosition { polls: usize }
+        impl DecodeStepControl for CancelDuringSecondPosition {
+            fn checkpoint(&mut self, _: usize) -> Option<DecodeCancellationKind> {
+                panic!("finite candidate scoring never commits generated tokens")
+            }
+            fn prefill_checkpoint(&mut self, position: usize) -> Option<DecodeCancellationKind> {
+                if position == 1 {
+                    self.polls += 1;
+                    // This exceeds all 44 layer and both norm boundary polls.
+                    if self.polls == 128 { return Some(DecodeCancellationKind::Deadline); }
+                }
+                None
+            }
+        }
+
+        let mut engine = small_engine();
+        let scratch_address = engine.attention_scratch.as_ptr();
+        let mut control = CancelDuringSecondPosition { polls: 0 };
+        let rows = ProjectionRows::Selected(&[1]);
+        {
+            let mut session = EagerPrefixSession::new(&mut engine, &[2, 4], 0, u64::MAX,
+                PrefixBudget::default(), &mut control).unwrap();
+            assert_eq!(session.project(&[], rows), Err(PrefixScoringError::Cancelled(DecodeCancellationKind::Deadline)));
+            assert!(session.is_poisoned());
+            assert_eq!(session.work().forward_positions, 1);
+            assert_eq!(session.project(&[], rows), Err(PrefixScoringError::Poisoned));
+        }
+        assert_eq!(control.polls, 128);
+        assert!(engine.kv_cache.all_slots_have_len(0));
+        let mut reference = small_engine();
+        assert_eq!(engine.decode(4).unwrap().logits, reference.decode(4).unwrap().logits);
+        assert_eq!(engine.attention_scratch.as_ptr(), scratch_address);
     }
 
     #[test]
     fn untapped_prefill_matches_diagnostic_hidden_logits_and_all_cache_slots() {
         let mut diagnostic = small_engine();
         let mut untapped = diagnostic.clone();
+        let scratch_address = untapped.attention_scratch.as_ptr();
         // A one-token prompt requests its first head. Then skip an intermediate
         // head and verify that the next selected position still agrees exactly.
         for (position, (token, project)) in [(2, true), (4, false), (3, true)].into_iter().enumerate() {
             let expected = diagnostic.decode(token).unwrap();
+            untapped.attention_scratch.fill(f32::NAN);
             let actual = untapped.advance_for_selection(token, project).unwrap();
+            assert_eq!(untapped.attention_scratch.as_ptr(), scratch_address);
+            assert!(untapped.attention_scratch[..=position].iter().all(|p| p.is_finite()));
+            assert!(untapped.attention_scratch[position + 1..].iter().all(|p| p.is_nan()));
             assert_eq!(actual.as_ref(), project.then_some(&expected.logits));
             assert_eq!(untapped.sequence_len(), Ok(position + 1));
             for slot in 0..KV_SLOT_COUNT {
