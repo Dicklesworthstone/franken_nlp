@@ -8,7 +8,8 @@ use crate::{
     native_engine::{decode::{DecodeCancellationKind, DecodeStepControl},
         strict_int4::weights::snapshot::INT4_SNAPSHOT_VERSION},
     tasks::{ir::PlanContext, source_planning::{SourceTaskPlanner,
-        grouped_int4::long::{Int4SourceMapError, Int4SourceMapPreflight,
+        grouped_int4::long::{Int4SourceMapError, Int4SourceMapPreflight, Int4SourceMapRun,
+            entity_reduction::Int4DocumentEntityRun,
             cohort::{Int4SourceMapCohortStats, hierarchy::Int4HierarchyCohortStats},
             question::{SourceQuestion, Int4QuestionPreflight,
                 synthesis::{SourceQuestionSynthesis, Int4QuestionSynthesisPreflight,
@@ -179,6 +180,12 @@ pub(super) fn execute(args: Int4Args, options: MapArgs, _admitted: MapLimits,
     let _preparation = lease.reserve(MemoryClass::JobBuffers, common.preparation_bytes)
         .map_err(|_| CandidateError::Memory)?.commit().map_err(|_| CandidateError::Memory)?;
     remaining()?;
+    // The complete native map remains live during reduction and publication.
+    let _entity_workspace = limits.entities.map(|settings| {
+        let bytes = settings.required_workspace_bytes().ok_or(CandidateError::Arguments)?;
+        lease.reserve(MemoryClass::JobBuffers, bytes).map_err(|_| CandidateError::Memory)?
+            .commit().map_err(|_| CandidateError::Memory)
+    }).transpose()?;
     let option_json = options.source.options_path().map(|path| {
         read_input(&mut crate::local_io::open_document(path).map_err(|_| CandidateError::Input)?,
             shared::OPTIONS_BYTES)
@@ -320,6 +327,7 @@ pub(super) fn execute(args: Int4Args, options: MapArgs, _admitted: MapLimits,
             else if options.kind == Kind::Answer { "fnlp-candidate-int4-document-qa-v1" }
             else if limits.hierarchy.is_some() { "fnlp-candidate-int4-summary-hierarchy-v1" }
             else if limits.synthesis.is_some() { "fnlp-candidate-int4-summary-synthesis-v1" }
+            else if limits.entities.is_some() { "fnlp-candidate-int4-document-entities-v1" }
             else if limits.keyphrases.is_some() { "fnlp-candidate-int4-keyphrase-ranking-v1" }
             else { "fnlp-candidate-int4-source-map-v1" }, schema_version: 1,
         scope: "real-source-current-candidate-int4", evidence: "non_authoritative", task: options.kind.name(),
@@ -416,20 +424,14 @@ pub(super) fn execute(args: Int4Args, options: MapArgs, _admitted: MapLimits,
                         Arc::clone(&planner), Arc::new(vocabulary), config, common.kernel,
                         common.compute.threads, prefill, cancellation),
                 }.map_err(execution_error)?;
-                expected.verify_completed(result.result()).map_err(|_| CandidateError::Execution)?;
-                remaining()?;
-                publish_team_map(&provenance, result.result(), result.compute(), &planner,
-                    limits.max_result_bytes + 4096, output, &publication)
+                publish_document_map(&provenance, &expected, result.result(), limits, MapSchedule::Team(result.compute()),
+                    &planner, output, &mut DeadlineControl { started, deadline }, &publication)
             } else if let Some(chunks) = limits.cohort_chunks {
                 let result = engine.map_int4_source_cohorts(&model, text, Arc::clone(&planner), Arc::new(vocabulary),
                     config, common.kernel, cancellation).map_err(execution_error)?;
-                expected.verify_completed(&result.result().document).map_err(|_| CandidateError::Execution)?;
-                remaining()?;
-                // Preserve the semantic document and keep its host guard live
-                // through complete serialization, write and flush. Only this
-                // outer scheduling field describes shared native execution.
-                publish_map(&provenance, &result.result().document, Some((&result.result().cohorts, chunks)),
-                    &planner, limits.max_result_bytes + 4096, output, &publication)
+                publish_document_map(&provenance, &expected, &result.result().document, limits,
+                    MapSchedule::Cohort(&result.result().cohorts, chunks), &planner, output,
+                    &mut DeadlineControl { started, deadline }, &publication)
             } else {
                 let result = match common.prefill {
                     None => engine.map_int4_source(&model, text, Arc::clone(&planner), Arc::new(vocabulary),
@@ -437,10 +439,8 @@ pub(super) fn execute(args: Int4Args, options: MapArgs, _admitted: MapLimits,
                     Some(prefill) => engine.map_int4_source_layer_major(&model, text,
                         Arc::clone(&planner), Arc::new(vocabulary), config, common.kernel, prefill, cancellation),
                 }.map_err(execution_error)?;
-                expected.verify_completed(result.result()).map_err(|_| CandidateError::Execution)?;
-                remaining()?;
-                publish_map(&provenance, result.result(), None, &planner,
-                    limits.max_result_bytes + 4096, output, &publication)
+                publish_document_map(&provenance, &expected, result.result(), limits, MapSchedule::Serial,
+                    &planner, output, &mut DeadlineControl { started, deadline }, &publication)
             }
         }
         Prepared::Question(mut config, expected) => {
@@ -640,6 +640,36 @@ pub(super) fn execute(args: Int4Args, options: MapArgs, _admitted: MapLimits,
         }
     }
 }
+enum MapSchedule<'a> {
+    Serial,
+    Cohort(&'a Int4SourceMapCohortStats, usize),
+    Team(&'a crate::hosted::Int4ComputeReceipt),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_document_map(provenance: &Provenance<'_>, expected: &Int4SourceMapPreflight, map: &Int4SourceMapRun,
+    limits: MapLimits, schedule: MapSchedule<'_>, planner: &SourceTaskPlanner, output: &mut impl Write,
+    control: &mut impl DecodeStepControl, check: &impl Fn() -> Result<(), CandidateError>) -> Result<(), CandidateError> {
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum Document<'a> { Chunks(&'a Int4SourceMapRun), Entities(&'a Int4DocumentEntityRun) }
+    let entities;
+    let document = if let Some(settings) = limits.entities {
+        entities = expected.reduce_entities_with_control(map, settings, control).map_err(verification_error)?;
+        Document::Entities(&entities)
+    } else {
+        expected.verify_completed_with_control(map, control).map_err(verification_error)?;
+        Document::Chunks(map)
+    };
+    check()?;
+    let cap = limits.max_result_bytes + 4096;
+    match schedule {
+        MapSchedule::Team(compute) => publish_team_map(provenance, &document, compute, planner, cap, output, check),
+        MapSchedule::Cohort(stats, width) => publish_map(provenance, &document, Some((stats, width)), planner, cap, output, check),
+        MapSchedule::Serial => publish_map(provenance, &document, None, planner, cap, output, check),
+    }
+}
+
 #[derive(Serialize)]
 struct SnapshotRecord { operation: &'static str, format: &'static str, file_bytes: u64 }
 impl SnapshotRecord {

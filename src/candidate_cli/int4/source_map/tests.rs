@@ -766,3 +766,32 @@ fn population_encoding_provenance_preserves_byte_wire_and_never_invents_factory_
     assert_eq!(encoded["input_encoding"]["complete_document_limits"]["max_output_tokens"], 234567);
     assert!(encoded["input_encoding"].get("work_used").is_none());
 }
+
+#[test]
+fn document_entities_admit_the_complete_union_alongside_the_native_map_on_every_schedule() {
+    for schedule in [&[][..], &["--compute-threads", "2", "--prefill-rows", "2"][..],
+        &["--cohort-chunks", "2"][..], &["--input-encoding", "safe-bpe-v1"][..]] {
+        let (plain, mut args) = arguments(Kind::Ner, schedule);
+        args.memory_mib = 131_072;
+        let base = plain.validate(&args).unwrap();
+        assert!(base.entities.is_none());
+        let mut flags = schedule.to_vec();
+        flags.extend_from_slice(&["--reduce-entities", "--max-entity-proposals", "12",
+            "--max-entity-evidence-spans", "20", "--max-entity-scan-work", "1000"]);
+        let (union, mut args) = arguments(Kind::Ner, &flags);
+        args.memory_mib = 131_072;
+        let limits = union.validate(&args).unwrap();
+        let settings = limits.entities.unwrap();
+        assert_eq!((settings.max_proposals, settings.max_evidence_spans, settings.max_scan_work), (12, 20, 1000));
+        assert_eq!(limits.common.minimum_memory_bytes, base.common.minimum_memory_bytes + settings.required_workspace_bytes().unwrap());
+        assert_eq!(limits.mapping.chunks, base.mapping.chunks);
+        assert_eq!(limits.mapping.max_model_work, base.mapping.max_model_work);
+        args.memory_mib = (limits.common.minimum_memory_bytes - 1) / MIB;
+        assert!(union.validate(&args).is_err());
+    }
+    let root = crate::candidate_cli::definition();
+    for route in ["ner-corpus", "keyphrases-map", "answer-map"] {
+        assert!(root.clone().try_get_matches_from(["candidate", "source-int4", route, "--source-dir", "fixture",
+            "--source-manifest", "manifest", "--memory-mib", "8192", "--reduce-entities"]).is_err());
+    }
+}

@@ -12,6 +12,11 @@ use crate::{
     validation::grounded_fields::{GroundingBudget, SourceFieldEvidence, VerifiedSourceSpan},
 };
 
+use crate::{
+    candidate_cli::map::entity_reduction::EntityReductionArgs,
+    tasks::source_planning::entity_reduction::DocumentEntityLimits,
+};
+
 mod question;
 pub(in crate::candidate_cli::int4) mod corpus;
 mod synthesis;
@@ -32,6 +37,7 @@ pub(super) struct MapArgs {
     cohort_hierarchy_groups: Option<usize>,
     summary: Option<SummaryArgs>,
     keyphrases: Option<keyphrases::KeyphraseArgs>,
+    entities: Option<EntityReductionArgs>,
     question: Option<question::QuestionArgs>,
 }
 #[derive(Args, Clone, Copy, Debug, Eq, PartialEq)]
@@ -102,6 +108,9 @@ struct SummaryArgs {
 }
 pub(super) fn definitions() -> Vec<clap::Command> {
     definitions_with_cohorts(true).into_iter().map(|command| {
+        let command = if command.get_name() == "ner-map" {
+            EntityReductionArgs::augment_args(command)
+        } else { command };
         let command = encoding::definition(command);
         let details = command.get_after_long_help().map(|help| help.to_string()).unwrap_or_default();
         compute::definition(command)
@@ -158,6 +167,7 @@ pub(super) struct MapLimits {
     pub mapping: Int4SourceMapLimits,
     pub summary: Option<Int4SummaryLimits>,
     pub keyphrases: Option<Int4KeyphraseLimits>,
+    pub entities: Option<DocumentEntityLimits>,
     pub synthesis: Option<crate::tasks::source_planning::grouped_int4::long::summary::synthesis::SummarySynthesisLimits>,
     pub question_synthesis: Option<crate::tasks::source_planning::grouped_int4::long::question::synthesis::QuestionSynthesisLimits>,
     pub hierarchy: Option<crate::tasks::source_planning::grouped_int4::long::summary::synthesis::hierarchy::SummaryHierarchyLimits>,
@@ -183,6 +193,9 @@ impl MapArgs {
             cohort_chunks: matches.try_get_one::<usize>("cohort_chunks").ok().flatten().copied(),
             cohort_hierarchy_groups: matches.try_get_one::<usize>("cohort_hierarchy_groups").ok().flatten().copied(),
             summary: if kind == Kind::Summarize { Some(SummaryArgs::from_arg_matches(matches)?) } else { None },
+            entities: if kind == Kind::Ner && matches.try_get_one::<bool>("reduce_entities").ok().flatten() == Some(&true) {
+                Some(EntityReductionArgs::from_arg_matches(matches)?)
+            } else { None },
             keyphrases: if kind == Kind::Keyphrases { Some(keyphrases::KeyphraseArgs::from_arg_matches(matches)?) } else { None },
             question: if kind == Kind::Answer { Some(question::QuestionArgs::from_arg_matches(matches)?) } else { None } })
     }
@@ -237,6 +250,9 @@ impl MapArgs {
         m.validate(args, &self.source, common, self.cohort_chunks)?;
         let reduction_reserve_bytes = mib(m.reduction_reserve_mib)?;
         let mapping = self.mapping_limits(args)?;
+        let entities = self.entities.map(|options| options.limits(self.kind.name(), m.max_map_result_bytes))
+            .transpose()?.flatten();
+        if entities.is_some() && document_job { return Err(CandidateError::Arguments); }
         let keyphrases = self.keyphrases.map(|settings| settings.limits(mapping)).transpose()?.flatten();
         if let Some(question) = &self.question { question.validate()?; }
         let synthesis = match self.summary {
@@ -371,8 +387,12 @@ impl MapArgs {
         } else {
             common.minimum_memory_bytes = sum(&[common.minimum_memory_bytes, input, workspace_bytes, output])?;
         }
+        if let Some(settings) = entities {
+            let extra = settings.required_workspace_bytes().ok_or(CandidateError::Arguments)?;
+            common.minimum_memory_bytes = sum(&[common.minimum_memory_bytes, extra])?;
+        }
         if common.minimum_memory_bytes > common.memory_bytes { return Err(CandidateError::Arguments); }
-        Ok(MapLimits { common, mapping, summary, keyphrases, synthesis, question_synthesis, hierarchy, question_hierarchy,
+        Ok(MapLimits { common, mapping, summary, keyphrases, entities, synthesis, question_synthesis, hierarchy, question_hierarchy,
             reduction_reserve_bytes, max_result_bytes, workspace_bytes,
             cohort_chunks: self.cohort_chunks, cohort, hierarchy_cohorts, hierarchy_preparation_bytes, encoding })
     }

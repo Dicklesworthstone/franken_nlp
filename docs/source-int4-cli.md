@@ -147,15 +147,26 @@ either byte fallback or `--input-encoding safe-bpe-v1`.
 | Command | Complete result retained by the prompt schedule |
 | --- | --- |
 | `ner-map` | Every source chunk's validated entity evidence |
+| `ner-map --reduce-entities` | One document-wide row per exact surface and entity type, with every verified occurrence in each contributing chunk |
 | `keyphrases-map` | Every independent keyphrase map |
 | `keyphrases-map --reduce-keyphrases` | Exact global phrase support and final document-wide ranking |
 | `summarize-map` | Exact cited bullet union, with the final cap applied at the complete root |
 | `answer-map --question FILE` | Each nonblank chunk's answer or abstention, with original whitespace spans |
 
+With `ner-map --reduce-entities`, two chunks that propose “Paris” as a location
+contribute to the same row. Each contributing chunk retains its original byte and
+Unicode-scalar intervals and whether the mention was ambiguous within that chunk.
+A proposal of “Paris” as a person has its own row. The reducer groups exact UTF-8
+spellings and types. Entity resolution across spellings or documents uses `resolve`.
+
+Use `--max-entity-proposals`, `--max-entity-evidence-spans`, and
+`--max-entity-scan-work` to bound the complete union. A limit failure returns no
+partial entity list. `--max-map-result-bytes` also bounds the serialized result.
+
 For example, add both physical widths to an existing admitted map invocation:
 
 ```sh
-fnlp candidate source-int4 ner-map report.txt \
+fnlp candidate source-int4 ner-map report.txt --reduce-entities \
   --snapshot /models/nanbeige.int4.snapshot \
   --expected-model-sha256 "$MODEL_SHA256" \
   --memory-mib 8192 --prefill-rows 4 --compute-threads 4
