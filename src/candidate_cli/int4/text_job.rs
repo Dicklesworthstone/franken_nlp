@@ -68,6 +68,7 @@ pub(super) fn definition() -> clap::Command {
                 .mut_arg("prefill_rows", |arg| arg.hide(false).help("Explicit INT4 layer-major prompt execution, 1..=64 rows, with serial or persistent-team compute; admitted physical schedule may change on resume without renewing work"))
                 .mut_arg("store_results", |arg| arg.help("Required consent to retain private generated text, tokens and optional logprobs"))
                 .mut_arg("limits_file", |arg| arg.help("Exact immutable JobLimits JSON; all five lifetime native counters and zero mask work"));
+            let command = generation_policy::sampling(command);
             if name == "resume" {
                 command.arg(clap::Arg::new("discard_uncommitted_tail").long("discard-uncommitted-tail")
                     .action(clap::ArgAction::SetTrue)

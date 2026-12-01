@@ -13,6 +13,17 @@ fn command(task: &str, extra: &[&str]) -> Int4Command {
     command
 }
 pub(super) fn args(task: &str, extra: &[&str]) -> Int4Args { command(task, extra).args }
+#[test]
+fn source_generation_and_chat_expand_the_same_pinned_sampling_recipe() {
+    for task in ["generate", "chat"] {
+        let options = args(task, &["--seed", "42", "--sample", "--preset", "nanbeige"])
+            .options(166_101).unwrap();
+        assert!(matches!(options.sampling, GenerationSampling::Seeded {
+            effective_seed, temperature_milli: 600, top_k: Some(20), top_p_ppm: 950_000
+        } if effective_seed == *crate::native_engine::sampler::Seed256::from_u64(42).as_bytes()));
+    }
+}
+
 struct NoRead;
 impl Read for NoRead {
     fn read(&mut self, _: &mut [u8]) -> io::Result<usize> { panic!("invalid request reached input IO"); }

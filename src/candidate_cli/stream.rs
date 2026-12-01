@@ -86,8 +86,8 @@ pub(super) fn definition() -> clap::Command {
         .about("Stream native generation/chat as bounded provisional token NDJSON")
         .long_about("Explicit non-certified local INT8 model only. Emits run_start, token and, only after native drain and independent final validation, run_complete. Token data contains exact u8 byte arrays, which may split UTF-8 characters. EOF, an EOS token or a partial line is NOT successful completion. Errors emit a content-free run_error on stderr and exit nonzero; stdout is never retried after a failed write. The final frame contains the same complete task result as buffered generation. No network, thinking or tool execution. Blocking writes apply backpressure and are not safely preemptible."))
         .after_long_help("--compute-threads 2..=64 selects one persistent INT8 row team across the complete stream; 1 retains serial execution. Combine it with --prefill-rows 1..=64 to reuse that team for bounded layer-major prompt morsels and every decoded token. The complete native, prompt, worker and transport memory is admitted before input/model IO. All workers join before run_complete, which reports physical compute separately from the unchanged task result.")
-        .mut_subcommand("generate", |command| compute::definition(input_encoding::definition(command)))
-        .mut_subcommand("chat", |command| compute::definition(input_encoding::definition(command)))
+        .mut_subcommand("generate", |command| generation_policy::sampling(compute::definition(input_encoding::definition(command))))
+        .mut_subcommand("chat", |command| generation_policy::sampling(compute::definition(input_encoding::definition(command))))
 }
 impl StreamCommand {
     pub(super) fn from_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {

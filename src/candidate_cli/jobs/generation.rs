@@ -121,7 +121,7 @@ pub(in crate::candidate_cli) fn definition() -> clap::Command {
         .mut_subcommand("resume", encoding_definition)
 }
 fn encoding_definition(command: clap::Command) -> clap::Command {
-    compute::definition(input_encoding::definition(command)).after_long_help(
+    generation_policy::sampling(compute::definition(input_encoding::definition(command))).after_long_help(
         "Both generation and chat jobs accept explicit --input-encoding safe-bpe-v1. One per-transcript tokenizer allowance covers the original prompt or every history message plus the final user turn. --max-input-bytes and the native prompt capacity bound transcript bytes and tokens; --max-tokenizer-pair-checks and --max-tokenizer-pair-bytes bound its BPE work. One additional --max-total-tokenizer-* invocation allowance spans every item and failed or cancelled preparation. The policy and all caps are authenticated: repeat them on resume. A resumed invocation receives the same declared tokenizer allowance while persisted native work and attempts remain spent. Compact encoding preserves original bytes and excludes template controls, but changes prompt tokens and makes no identical-output, tokenizer-parity, quality or speed claim. Encoder workspace is admitted alongside the sampler, native buffers and any prompt/worker scratch, and the actual factory remains owned through physical worker join. Compact completion metadata reports the encoding policy and invocation limits. Byte-fallback remains the default and adds no encoding fields. Retention still requires explicit consent.")
 }
 impl TextJobCommand {

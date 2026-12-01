@@ -8,6 +8,22 @@ use super::{CandidateError, GenerationOptions};
 use clap::Args;
 use crate::native_engine::{lmhead::NANBEIGE_VOCAB_SIZE, strict_int8::prefill::Int8PrefillLimits};
 
+/// Materialize the pinned preset into the same three values used by the
+/// native plan, addressed sampler and retained-job identity. Only text
+/// generation commands install these flags. The seed is always supplied
+/// by the caller so replay and resume do not acquire fresh entropy.
+pub(in crate::candidate_cli) fn sampling(command: clap::Command) -> clap::Command {
+    command
+        .arg(clap::Arg::new("sample").long("sample").action(clap::ArgAction::SetTrue)
+            .requires("seed").help("Select replayable sampling with the supplied --seed"))
+        .arg(clap::Arg::new("preset").long("preset").value_parser(["nanbeige"])
+            .requires("seed").conflicts_with_all(["temperature_milli", "top_k", "top_p_ppm"])
+            .help("Pinned Nanbeige sampling policy: temperature 0.6, top-k 20, top-p 0.95"))
+        .mut_arg("temperature_milli", |arg| arg.default_value_if("preset", "nanbeige", "600"))
+        .mut_arg("top_k", |arg| arg.default_value_if("preset", "nanbeige", "20"))
+        .mut_arg("top_p_ppm", |arg| arg.default_value_if("preset", "nanbeige", "950000"))
+}
+
 #[derive(Args, Clone)]
 pub(super) struct GenerationPolicyArgs {
     /// Explicit candidate layer-major prompt execution, 1..=64 rows per morsel.

@@ -93,8 +93,8 @@ pub(crate) struct CandidateArgs {
     /// Maximum native-execution checkpoints, separate from loader checkpoints.
     #[arg(long, default_value_t = 1_000_000_000)]
     max_checkpoints: u64,
-    /// Exactly 64 lowercase hexadecimal digits; absent means greedy decoding.
-    #[arg(long, value_name = "HEX")]
+    /// Replay seed as a decimal u64 or 64 lowercase hexadecimal digits; absent means greedy decoding.
+    #[arg(long, value_name = "U64_OR_HEX")]
     seed: Option<String>,
     #[arg(long, requires = "seed")]
     temperature_milli: Option<u32>,
@@ -201,10 +201,10 @@ pub(crate) fn definition() -> clap::Command {
         .subcommand(stream::definition())
         .subcommand(text_batch::definition())
         .subcommand(jobs::generation::definition())
-        .subcommand(compute::definition(input_encoding::definition(CandidateArgs::augment_args(clap::Command::new("generate")
-            .about("Generate from a bounded UTF-8 prompt using the pinned chat template")))))
-        .subcommand(compute::definition(input_encoding::definition(CandidateArgs::augment_args(clap::Command::new("chat")
-            .about("Complete a bounded JSON array of system/user/assistant messages")))))
+        .subcommand(generation_policy::sampling(compute::definition(input_encoding::definition(CandidateArgs::augment_args(clap::Command::new("generate")
+            .about("Generate from a bounded UTF-8 prompt using the pinned chat template"))))))
+        .subcommand(generation_policy::sampling(compute::definition(input_encoding::definition(CandidateArgs::augment_args(clap::Command::new("chat")
+            .about("Complete a bounded JSON array of system/user/assistant messages"))))))
 }
 
 impl CandidateCommand {
@@ -520,6 +520,11 @@ impl CandidateArgs {
 }
 
 fn parse_seed(value: &str) -> Result<[u8; 32], CandidateError> {
+    crate::native_engine::sampler::Seed256::parse_cli(value)
+        .map(|seed| *seed.as_bytes()).map_err(|_| CandidateError::Arguments)
+}
+
+fn parse_model_digest(value: &str) -> Result<[u8; 32], CandidateError> {
     if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
         return Err(CandidateError::Arguments);
     }

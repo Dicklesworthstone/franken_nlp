@@ -13,8 +13,8 @@ pub(super) struct StreamArgs {
 }
 
 pub(super) fn definition() -> clap::Command {
-    let task = |name: &'static str, about: &'static str| compute::definition(input_encoding::definition(
-        StreamArgs::augment_args(Int4Args::augment_args(clap::Command::new(name).about(about)))))
+    let task = |name: &'static str, about: &'static str| generation_policy::sampling(compute::definition(input_encoding::definition(
+        StreamArgs::augment_args(Int4Args::augment_args(clap::Command::new(name).about(about))))))
         .mut_arg("prefill_rows", |arg| arg.help("Explicit grouped-INT4 layer-major prompt execution, 1..=64 rows; extra workspace is process-admitted"));
     clap::Command::new("stream")
         .about("Stream candidate INT4 generation/chat as bounded provisional token NDJSON")

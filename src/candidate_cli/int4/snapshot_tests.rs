@@ -39,7 +39,7 @@ fn source_and_external_pin_snapshot_modes_are_exclusive_and_complete() {
 
 #[test]
 fn malformed_pins_empty_paths_and_programmatic_mode_mixing_refuse_before_io() {
-    for hash in ["".to_owned(), "a".repeat(63), "a".repeat(65), "AB".repeat(32), "gg".repeat(32), "auto".to_owned()] {
+    for hash in ["".to_owned(), "42".to_owned(), "a".repeat(63), "a".repeat(65), "AB".repeat(32), "gg".repeat(32), "auto".to_owned()] {
         let mut command = snapshot("generate"); command.args.expected_model_sha256 = Some(hash);
         assert_eq!(command.execute(&mut NoRead, &mut Vec::new()), Err(CandidateError::Arguments));
     }

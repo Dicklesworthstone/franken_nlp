@@ -51,8 +51,16 @@ Caller text is encoded separately from trusted template controls, using all
 six tokenizer-special IDs and four template-only thinking/tool IDs as the
 untrusted exclusion set. The source bytes remain data; no tool is executed.
 
-Greedy decoding is the default. Sampling requires exactly 64 lowercase hex
-digits; no ambient seed or global random generator is consulted:
+Greedy decoding is the default. To use the pinned Nanbeige sampling recipe, supply a replay seed:
+
+```sh
+fnlp candidate generate --model ./model.fnlpq --memory-mib 8192 \\
+  --sample --preset nanbeige --seed 42 prompt.txt
+```
+
+The preset sets temperature to 0.6, top-k to 20 and top-p to 0.95. It is available on INT8 and source-INT4 generate/chat commands, text streams, text batches and retained text jobs. To customize the three sampling parameters, omit the preset and supply the individual flags. For retained jobs, resume with the same effective recipe and seed.
+
+A decimal u64 seed expands as SHA-256 over the bytes of `fnlp-seed-u64-v1` followed by the unsigned integer in eight-byte big-endian form. The reported 64-digit lowercase hexadecimal effective seed can be passed back verbatim. A seed alone preserves the existing explicit-sampling behavior. For example:
 
 ```sh
 fnlp candidate generate ./prompt.txt \

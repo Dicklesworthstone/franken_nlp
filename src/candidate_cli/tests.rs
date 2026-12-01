@@ -144,9 +144,31 @@ fn sampling_requires_a_seed_and_does_not_silently_change_greedy_mode() {
 }
 
 #[test]
+fn nanbeige_preset_and_explicit_flags_build_the_same_native_options() {
+    let preset = args(&["--sample", "--preset", "nanbeige", "--seed", "42"]).options(166_101).unwrap();
+    let seed = crate::native_engine::sampler::Seed256::from_u64(42).to_lower_hex();
+    let explicit = args(&["--seed", &seed, "--temperature-milli", "600", "--top-k", "20",
+        "--top-p-ppm", "950000"]).options(166_101).unwrap();
+    assert!(preset == explicit);
+
+    for flags in [vec!["--preset", "nanbeige"], vec!["--sample"],
+        vec!["--seed", "42", "--preset", "nanbeige", "--top-k", "4"],
+        vec!["--seed", "42", "--preset", "other"]] {
+        let mut argv = vec!["candidate", "generate", "--model", "m", "--memory-mib", "8192"];
+        argv.extend(flags);
+        assert!(definition().try_get_matches_from(argv).is_err());
+    }
+}
+
+#[test]
 fn seed_parser_rejects_noncanonical_and_multibyte_input_without_slicing_panics() {
     assert_eq!(parse_seed(&"ab".repeat(32)).unwrap(), [0xab; 32]);
-    for bad in ["a".repeat(63), "a".repeat(65), "AB".repeat(32), "é".repeat(32), "g".repeat(64)] {
+    for value in [0, 42, u64::MAX] {
+        let seed = crate::native_engine::sampler::Seed256::from_u64(value);
+        assert_eq!(parse_seed(&value.to_string()).unwrap(), *seed.as_bytes());
+        assert_eq!(parse_seed(&seed.to_lower_hex()).unwrap(), *seed.as_bytes());
+    }
+    for bad in ["18446744073709551616".to_owned(), "a".repeat(63), "a".repeat(65), "AB".repeat(32), "é".repeat(32), "g".repeat(64)] {
         assert_eq!(parse_seed(&bad), Err(CandidateError::Arguments));
     }
 }

@@ -106,8 +106,8 @@ struct Int4Args {
     snapshot_checkpoints: u64,
     #[arg(long, default_value_t = 1_000_000_000)]
     max_checkpoints: u64,
-    /// Exactly 64 lowercase hexadecimal digits; absent means greedy.
-    #[arg(long, value_name = "HEX")]
+    /// Replay seed as a decimal u64 or 64 lowercase hexadecimal digits; absent means greedy.
+    #[arg(long, value_name = "U64_OR_HEX")]
     seed: Option<String>,
     #[arg(long, requires = "seed")]
     temperature_milli: Option<u32>,
@@ -216,7 +216,8 @@ pub(super) struct Int4Command {
 }
 
 pub(super) fn definition() -> clap::Command {
-    let task = |name: &'static str, about: &'static str| Int4Args::augment_args(clap::Command::new(name).about(about))
+    let task = |name: &'static str, about: &'static str| generation_policy::sampling(
+        Int4Args::augment_args(clap::Command::new(name).about(about)))
         .mut_arg("prefill_rows", |arg| arg.help("Explicit grouped-INT4 layer-major prompt execution, 1..=64 rows; extra workspace is process-admitted"));
     clap::Command::new("source-int4")
         .about("Run candidate INT4 tasks from pinned sources or a digest-pinned local snapshot")
@@ -801,7 +802,7 @@ impl Int4Args {
             (None, None, Some(path), Some(expected)) if valid_path(path) && self.save_snapshot.is_none() => {
                 // Same exact lowercase 32-byte hex parser as seeds; this value
                 // is a content expectation, never sampling entropy or a file-derived identity.
-                Ok(Some(Int4SnapshotPin { group_width: self.group_width, model_content_sha256: parse_seed(expected)? }))
+                Ok(Some(Int4SnapshotPin { group_width: self.group_width, model_content_sha256: parse_model_digest(expected)? }))
             }
             _ => Err(CandidateError::Arguments),
         }
