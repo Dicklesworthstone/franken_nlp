@@ -54,6 +54,21 @@ impl Expected {
         };
         Ok(DocumentWork { model, mask_node_visits: masks })
     }
+    /// Authenticate the native result before the selected sink can deliver or
+    /// commit it. A reduced NER document owns every contributing occurrence.
+    pub(crate) fn finalize(self, output: Int4SourceDocumentRun, task: &Int4SourceDocumentTask,
+        entities: Option<Int4EntityLimits>, control: &mut impl DecodeStepControl)
+        -> Result<Int4SourceDocumentRun, BatchItemFailure> {
+        if let Some(settings) = entities {
+            let (Self::Map(expected), Int4SourceDocumentRun::Map(map), Int4SourceDocumentTask::Map(SourceMapTask::Ner(_))) =
+                (self, output, task) else { return Err(BatchItemFailure::fatal(BatchCode::Admission)); };
+            expected.reduce_entities_with_control(&map, settings, control).map(Int4SourceDocumentRun::Entities).map_err(map_failure)
+        } else {
+            self.verify(&output, task)?;
+            Ok(output)
+        }
+    }
+
     pub(crate) fn verify(self, run: &Int4SourceDocumentRun, task: &Int4SourceDocumentTask)
         -> Result<(), BatchItemFailure> {
         match (self, run) {

@@ -77,7 +77,7 @@ impl<A: Int4SourceDocumentBatchAdmission> BatchProcessor for Int4SourceDocumentJ
         if admitted != prepared.identities { return Err(BatchItemFailure::fatal(BatchCode::Admission)); }
         self.engine.preflight(&plan, &admitted, control)?;
         let output = self.engine.execute(plan, &admitted, &prepared.operation, self.vocabulary, control)?;
-        prepared.expected.verify(&output, self.planner.task())?;
+        let output = prepared.expected.finalize(output, self.planner.task(), self.planner.entity_reduction_limits(), control)?;
         self.engine.check_capacity(&self.planner.configuration())?;
         poll(control)?;
         self.ledger.failed = false;

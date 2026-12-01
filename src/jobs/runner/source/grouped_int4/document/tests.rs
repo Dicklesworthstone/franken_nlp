@@ -299,3 +299,48 @@ fn real_native_processor_and_owned_factory_satisfy_durable_host_types() {
 }
 
 mod compact;
+
+#[test]
+fn retained_entity_resume_binds_the_union_and_prices_every_possible_attempt() {
+    let settings = Int4EntityLimits { max_proposals: 8, max_evidence_spans: 16,
+        max_scan_work: 256, max_result_bytes: 65_536 };
+    let per = settings.combined_verification(mapping().verification).unwrap();
+    let attempts = limits().max_attempts;
+    let mut cap = lifetime();
+    cap.verification = GroundingBudget { max_fields: per.max_fields * attempts as usize,
+        max_matches: per.max_matches * attempts as usize, max_scan_steps: per.max_scan_steps * attempts };
+    let raw = || build(task(0), mapping(), limits(), cap).unwrap();
+    let raw_manifest = freeze(&raw());
+    assert!(serde_json::to_value(raw().job_recipe()).unwrap().get("entity_reduction").is_none());
+    let original = raw();
+    let prepared = prepare(&original, SOURCE);
+    let reduced = original.with_entity_reduction(settings).unwrap();
+    assert!(reduced.owns(&prepared).is_err());
+    let sealed = freeze(&reduced);
+    assert!(raw_manifest.binding.compare(&sealed.binding).is_err());
+    assert!(sealed.binding.compare(&freeze(&raw().with_entity_reduction(settings).unwrap()).binding).is_ok());
+    let recipe = serde_json::to_value(reduced.job_recipe()).unwrap();
+    assert_eq!(recipe["execution"], INT4_ENTITY_REDUCTION_EXECUTION);
+    assert_eq!(recipe["entity_reduction"]["policy"], ENTITY_REDUCTION_POLICY);
+    for delta in 0..4 {
+        let mut changed = settings;
+        match delta {
+            0 => changed.max_proposals -= 1,
+            1 => changed.max_evidence_spans -= 1,
+            2 => changed.max_scan_work -= 1,
+            _ => changed.max_result_bytes -= 1,
+        }
+        let altered = raw().with_entity_reduction(changed).unwrap();
+        assert!(sealed.binding.compare(&freeze(&altered).binding).is_err());
+    }
+    for axis in 0..3 {
+        let mut short = cap;
+        match axis {
+            0 => short.verification.max_fields -= 1,
+            1 => short.verification.max_matches -= 1,
+            _ => short.verification.max_scan_steps -= 1,
+        }
+        assert!(build(task(0), mapping(), limits(), short).unwrap().with_entity_reduction(settings).is_err());
+    }
+    assert!(factory(1).with_entity_reduction(settings).is_err());
+}

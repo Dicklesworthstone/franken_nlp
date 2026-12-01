@@ -56,7 +56,10 @@ impl Int4SourceDocumentJobPlanner {
     /// output storage before executing any document.
     pub fn workspace_bytes(&self, _native: NativeLimits, reduction_reserve_bytes: u64)
         -> Result<u64, HostedError> {
-        document_bytes(self.task(), self.task_budget(), self.document_limits(), reduction_reserve_bytes)
+        let map = document_bytes(self.task(), self.task_budget(), self.document_limits(), reduction_reserve_bytes)?;
+        let extra = self.entity_reduction_limits().map(|settings| settings.required_workspace_bytes()
+            .ok_or(HostedError::Limits("INT4 retained entity workspace"))).transpose()?.unwrap_or(0);
+        sum(&[map, extra])
     }
 }
 

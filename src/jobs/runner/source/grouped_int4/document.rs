@@ -10,6 +10,7 @@ use crate::{
         source_planning::grouped_int4::long::{Int4SourceMapLimits, SourceMapTask,
             cohort::{Int4SourceMapCohortBudget,
                 Int4SourceMapCohortRequirement, hierarchy::Int4HierarchyCohortSchedule},
+            entity_reduction::{Int4EntityLimits, INT4_ENTITY_REDUCTION_EXECUTION, ENTITY_REDUCTION_POLICY},
             keyphrases::Int4KeyphraseLimits,
             summary::{Int4SummaryLimits, synthesis::{SourceSummarySynthesis, SummarySynthesisLimits,
                 hierarchy::SummaryHierarchyLimits}},
@@ -102,6 +103,19 @@ impl Int4SourceDocumentJobPlanner {
         self.planner = planner; self.identity = identity; self.owner = Arc::new(());
         Ok(self)
     }
+    /// Authenticate the typed-entity union, every reducer ceiling and the
+    /// maximum combined verification charge across all durable attempts.
+    pub fn with_entity_reduction(mut self, limits: Int4EntityLimits) -> Result<Self, BatchFault> {
+        if !matches!(self.task(), Int4SourceDocumentTask::Map(SourceMapTask::Ner(_)))
+            || limits.required_workspace_bytes().is_none() || limits.max_result_bytes as u64 > self.max_result_bytes() {
+            return Err(BatchCode::InvalidLimits.into());
+        }
+        self.recipe.set_entity_reduction(limits)?;
+        self.check_job_limits(self.limits)?;
+        self.owner = Arc::new(());
+        Ok(self)
+    }
+    pub fn entity_reduction_limits(&self) -> Option<Int4EntityLimits> { self.recipe.entity_reduction_limits() }
     pub fn document_encoding(&self) -> &UntrustedEncoding { self.planner.document_encoding() }
     pub fn map_document_encoding_limits(&self) -> Option<SafeBpeWorkLimits> {
         self.planner.map_document_encoding_limits()
@@ -178,6 +192,10 @@ impl Int4SourceDocumentJobPlanner {
     }
     pub fn check_job_limits(&self, limits: JobLimits) -> Result<(), BatchFault> {
         if limits != self.limits { return Err(BatchCode::InvalidLimits.into()); }
+        if let Some(settings) = self.entity_reduction_limits() {
+            let per = settings.combined_verification(self.mapping.verification).ok_or(BatchCode::InvalidLimits)?;
+            return native_document::task::verify_lifetime(per, 0, self.recipe.lifetime, limits.max_attempts);
+        }
         self.task().verify_lifetime(self.mapping, self.recipe.lifetime, limits.max_attempts)
     }
     fn owns(&self, prepared: &PreparedInt4SourceDocument) -> Result<(), BatchItemFailure> {

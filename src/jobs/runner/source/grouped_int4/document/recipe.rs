@@ -24,7 +24,11 @@ pub struct Int4SourceDocumentJobRecipe {
     hierarchy_cohorts: Option<HierarchyCohortsRecipe>,
     #[serde(skip_serializing_if = "Option::is_none")]
     input_encoding: Option<native_document::encoding::EncodingRecipe>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entity_reduction: Option<EntityReductionRecipe>,
 }
+#[derive(Serialize)]
+struct EntityReductionRecipe { policy: &'static str, limits: Int4EntityLimits }
 #[derive(Serialize)]
 struct HierarchyCohortsRecipe { execution: &'static str, max_groups: usize }
 impl Int4SourceDocumentJobRecipe {
@@ -40,11 +44,20 @@ impl Int4SourceDocumentJobRecipe {
             source, mapping: MappingRecipe { chunks, reduction, max_model_work,
                 max_trie_node_visits, checkpoint_interval_nodes, mask_visits_per_chunk,
                 max_mask_visits, verification }, task, lifetime, max_attempts,
-                chunk_cohorts: None, hierarchy_cohorts: None, input_encoding: None };
+                chunk_cohorts: None, hierarchy_cohorts: None, input_encoding: None, entity_reduction: None };
         // Question bytes, options and every nested limit stay in this private
         // projection. Only JobRunner's per-job keyed commitment is persisted.
         bounded_json(&recipe, 1024 * 1024 - 1024).map_err(|_| BatchCode::InvalidLimits)?;
         Ok(recipe)
+    }
+    pub(super) fn set_entity_reduction(&mut self, limits: Int4EntityLimits) -> Result<(), BatchFault> {
+        self.execution = INT4_ENTITY_REDUCTION_EXECUTION;
+        self.entity_reduction = Some(EntityReductionRecipe { policy: ENTITY_REDUCTION_POLICY, limits });
+        bounded_json(self, 1024 * 1024 - 1024).map_err(|_| BatchCode::InvalidLimits)?;
+        Ok(())
+    }
+    pub(super) fn entity_reduction_limits(&self) -> Option<Int4EntityLimits> {
+        self.entity_reduction.as_ref().map(|recipe| recipe.limits)
     }
     pub(super) fn set_document_encoding(&mut self, planner: &SourceTaskPlanner) -> Result<(), BatchFault> {
         self.input_encoding = native_document::encoding::recipe(planner)?;
