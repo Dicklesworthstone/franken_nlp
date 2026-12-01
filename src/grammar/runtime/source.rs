@@ -72,7 +72,9 @@ impl JsonProgram {
                 SourceBuildError::Source(error) => SourceCompileError::Schema(resource(&error.to_string())),
                 SourceBuildError::Cancelled(cause) => SourceCompileError::Cancelled(cause),
             })?;
-        let program = Self::compile_bound(schema, limits, Some(SourceBinding { language, limits: source_limits }));
+        let schema = compile_json_schema(schema, limits).map_err(SourceCompileError::Schema)?;
+        let floors = super::string_floor::prepare(&schema, limits, &language, checkpoint)?;
+        let program = Self::compile_bound(schema, limits, Some(SourceBinding { language, limits: source_limits }), floors);
         if let Some(cause) = checkpoint() { return Err(SourceCompileError::Cancelled(cause)); }
         program.map_err(SourceCompileError::Schema)
     }
@@ -311,5 +313,55 @@ mod tests {
         let p = program(r#"{"type":"string","maxLength":1,"x-fnlp-source":"verbatim"}"#, "é𐀀");
         assert!(accepts(&p, "\"é\"")); assert!(!accepts(&p, "\"é𐀀\""));
         let p = program(STRING, ""); assert!(accepts(&p, "\"\"")); assert!(!accepts(&p, "\"a\""));
+    }
+
+    #[test]
+    fn grounded_string_floors_accept_exactly_the_viable_unicode_and_escape_prefixes() {
+        let schema = r#"{"type":"string","minLength":2,"maxLength":3,"x-fnlp-source":"verbatim"}"#;
+        let document = "a\n🐈a\u{1}b\\";
+        let bounds: Vec<_> = document.char_indices().map(|(i, _)| i).chain([document.len()]).collect();
+        let mut candidates = Vec::new();
+        for &a in &bounds {
+            for &b in bounds.iter().filter(|&&b| b >= a) {
+                let text = &document[a..b];
+                candidates.push((escape_json_string(text), text.chars().count(), text.len()));
+            }
+        }
+        candidates.push((r#""ax""#.to_string(), 0, 0)); // absent from source
+        for cap in 2..=15 {
+            let legal: Vec<_> = candidates.iter().filter(|(json, chars, raw)|
+                (2..=3).contains(chars) && *raw <= 5 && json.len() <= cap).map(|(json, ..)| json).collect();
+            let p = JsonProgram::compile_with_source(schema, document, CompileLimits {
+                max_output_bytes: cap, max_string_bytes: 5, ..CompileLimits::default()
+            }, SourceRuntimeLimits::default());
+            if legal.is_empty() { assert!(p.is_err()); continue; }
+            let p = p.unwrap();
+            let witness = p.sample_json().unwrap();
+            assert!(legal.contains(&&witness));
+            assert_eq!(witness.len(), legal.iter().map(|text| text.len()).min().unwrap());
+            for (text, ..) in &candidates {
+                let mut state = p.initial_state();
+                for (i, byte) in text.bytes().enumerate() {
+                    let viable = legal.iter().any(|json| json.as_bytes().starts_with(&text.as_bytes()[..=i]));
+                    assert_eq!(state.consume(byte), viable, "cap={cap} text={text:?} byte={i}");
+                    if !viable { break; }
+                }
+                assert_eq!(state.is_accepting(), legal.contains(&text));
+                assert_eq!(p.validate_json(text).is_ok(), legal.contains(&text));
+            }
+        }
+    }
+
+    #[test]
+    fn an_uninhabited_grounded_string_preserves_nullable_and_optional_branches() {
+        let value = r#"{"type":["string","null"],"minLength":2,"x-fnlp-source":"verbatim"}"#;
+        let p = program(value, "é");
+        assert_eq!(p.sample_json().unwrap(), "null");
+        assert!(!p.initial_state().consume_bytes(b"\""));
+        let optional = r#"{"type":"object","additionalProperties":false,"properties":{
+            "quote":{"type":"string","minLength":2,"x-fnlp-source":"verbatim"}}}"#;
+        let p = program(optional, "é");
+        assert_eq!(p.sample_json().unwrap(), "{}");
+        assert!(!p.initial_state().consume_bytes(br#"{"q"#));
     }
 }

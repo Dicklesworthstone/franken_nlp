@@ -244,6 +244,10 @@ impl SourceLanguage {
     pub fn cursor(&self) -> SourceCursor<'_> {
         SourceCursor { index: self, lower: 0, upper: self.suffixes.len(), bytes: 0 }
     }
+    pub(super) fn scalar_windows(&self, count: usize) -> impl Iterator<Item = &str> {
+        self.boundaries.iter().zip(self.boundaries.iter().skip(count))
+            .map(|(&start, &end)| &self.source[start..end])
+    }
     pub fn matches(&self, text: &str) -> Result<Vec<SourceMatch>, SourceLanguageError> {
         self.matches_bounded(text, self.limits.max_matches)
     }

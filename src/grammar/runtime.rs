@@ -17,6 +17,8 @@ use super::{
 };
 
 mod source;
+mod string_floor;
+use string_floor::Floors;
 pub use source::{SOURCE_JSON_RUNTIME_VERSION, SourceCompileError, SourceRuntimeLimits};
 pub(crate) use source::SourceValidationError;
 
@@ -60,6 +62,7 @@ pub struct JsonProgram {
     root: usize,
     max_output_bytes: usize,
     source: Option<source::SourceBinding>,
+    floors: Floors,
 }
 
 /// Model-free declaration checks for private, already parsed gold values.
@@ -75,7 +78,7 @@ impl JsonValidationSchema {
         let mut nodes = Vec::new();
         // The declaration may contain verbatim enums without an invented
         // document. Only this non-executable validator permits that state.
-        let root = build(schema.root(), &mut nodes, limits.max_states, 0, None, true)?
+        let root = build(schema.root(), &mut nodes, limits.max_states, 0, None, true, &Floors::new())?
             .ok_or_else(|| invalid("empty schema language"))?;
         if nodes[root].minimum > limits.max_output_bytes { return Err(resource("no JSON value fits output byte limit")); }
         Ok(Self { root: schema.root().clone(), requires_source: schema.requires_verbatim_source() })
@@ -89,13 +92,12 @@ impl JsonValidationSchema {
 
 impl JsonProgram {
     /// Compile the existing supported schema subset with standard code-point
-    /// `maxLength`, separate from the engine's UTF-8 byte cap.
+    /// string-length bounds, separate from the engine's UTF-8 byte cap.
     pub fn compile(source: &str, limits: CompileLimits) -> Result<Self, SchemaError> {
-        Self::compile_bound(source, limits, None)
+        Self::compile_bound(compile_json_schema(source, limits)?, limits, None, Floors::new())
     }
 
-    fn compile_bound(source: &str, limits: CompileLimits, binding: Option<source::SourceBinding>) -> Result<Self, SchemaError> {
-        let schema = compile_json_schema(source, limits)?;
+    fn compile_bound(schema: CompiledSchema, limits: CompileLimits, binding: Option<source::SourceBinding>, floors: Floors) -> Result<Self, SchemaError> {
         if schema.requires_verbatim_source() && binding.is_none() {
             return Err(SchemaError::UnsupportedKeyword {
                 pointer: "$".to_owned(), keyword: "runtime source-product gate".to_owned(),
@@ -103,13 +105,13 @@ impl JsonProgram {
         }
         let mut nodes = Vec::new();
         let root = build(schema.root(), &mut nodes, limits.max_states, 0,
-            binding.as_ref().map(|b| &b.language), false)?
+            binding.as_ref().map(|b| &b.language), false, &floors)?
             .ok_or_else(|| invalid("no schema value satisfies the source constraints"))?;
         if nodes[root].minimum > limits.max_output_bytes {
             return Err(resource("no JSON value fits output byte limit"));
         }
         Ok(Self {
-            schema, nodes, root, max_output_bytes: limits.max_output_bytes, source: binding,
+            schema, nodes, root, max_output_bytes: limits.max_output_bytes, source: binding, floors,
         })
     }
 
@@ -122,7 +124,9 @@ impl JsonProgram {
     pub const fn max_output_bytes(&self) -> usize { self.max_output_bytes }
 
     #[must_use]
-    pub fn node_count(&self) -> usize { self.nodes.len() }
+    pub fn node_count(&self) -> usize {
+        self.nodes.len() + self.floors.values().map(string_floor::GroundedFloor::node_count).sum::<usize>()
+    }
 
     /// Private addressed-sampling authority over the ACTUAL compiled program,
     /// including Unicode rules, source bytes and independent verification
@@ -274,9 +278,10 @@ impl JsonProgram {
                 }
                 bytes.push(b']');
             }
-            Kind::String { min_chars, .. } => {
+            Kind::String { min_chars, verbatim, .. } => {
                 bytes.push(b'"');
-                bytes.extend(std::iter::repeat_n(b'a', *min_chars));
+                if *verbatim && *min_chars > 0 { self.floors[min_chars].sample(bytes); }
+                else { bytes.extend(std::iter::repeat_n(b'a', *min_chars)); }
                 bytes.push(b'"');
             }
             Kind::BoundedInteger { minimum, maximum } =>
@@ -305,7 +310,7 @@ impl JsonProgram {
     /// Complete declarative validation for a composed value whose original
     /// chunk evidence is retained separately. No source-membership authority
     /// is minted here and the originating chunk's output byte cap is not a
-    /// whole-document cap. Includes runtime-owned Unicode maxLength rules.
+    /// whole-document cap. Includes Unicode scalar-length rules.
     pub(crate) fn validate_declarative_value(&self, value: &ValidationValue) -> Result<(), SchemaError> {
         validate_value(self.schema.root(), value).map_err(|_| invalid("independent JSON validation failed"))
     }
@@ -332,7 +337,7 @@ fn invalid(reason: &str) -> SchemaError {
 // A caller may omit such a property or emit an empty array. Resource and
 // malformed-declaration errors remain errors throughout the tree.
 fn build(schema: &SchemaNode, nodes: &mut Vec<Node>,
-    cap: usize, depth: usize, source: Option<&SourceLanguage>, declaration_only: bool) -> Result<Option<usize>, SchemaError> {
+    cap: usize, depth: usize, source: Option<&SourceLanguage>, declaration_only: bool, floors: &Floors) -> Result<Option<usize>, SchemaError> {
     if depth > MAX_DEPTH || nodes.len() >= cap { return Err(resource("runtime schema state limit exceeded")); }
     let literals = |values: &[ScalarValue]| {
         let mut bytes: Vec<_> = values.iter().map(|v| v.canonical_json().into_bytes()).collect();
@@ -340,7 +345,7 @@ fn build(schema: &SchemaNode, nodes: &mut Vec<Node>,
         Kind::Literals(bytes)
     };
     let kind = match schema {
-        SchemaNode::Nullable(inner) => match build(inner, nodes, cap, depth, source, declaration_only)? {
+        SchemaNode::Nullable(inner) => match build(inner, nodes, cap, depth, source, declaration_only, floors)? {
             Some(child) => Kind::Nullable(child),
             None => Kind::Literals(vec![b"null".to_vec()]),
         },
@@ -349,7 +354,7 @@ fn build(schema: &SchemaNode, nodes: &mut Vec<Node>,
             let mut possible = true;
             for (name, child) in properties {
                 let required = required.contains(name);
-                match build(child, nodes, cap, depth + 1, source, declaration_only)? {
+                match build(child, nodes, cap, depth + 1, source, declaration_only, floors)? {
                     Some(child) => fields.push(Property {
                         key: format!("{}:", escape_json_string(name)).into_bytes(),
                         child,
@@ -377,7 +382,7 @@ fn build(schema: &SchemaNode, nodes: &mut Vec<Node>,
         }
         SchemaNode::Array { items, max_items } | SchemaNode::ArrayWithMinimum { items, max_items, .. } => {
             let minimum = schema.minimum_items();
-            match build(items, nodes, cap, depth + 1, source, declaration_only)? {
+            match build(items, nodes, cap, depth + 1, source, declaration_only, floors)? {
                 Some(child) => Kind::Array { child, minimum, maximum: *max_items },
                 None if minimum > 0 => return Ok(None),
                 None => Kind::Literals(vec![b"[]".to_vec()]),
@@ -398,8 +403,8 @@ fn build(schema: &SchemaNode, nodes: &mut Vec<Node>,
                     literals(&filtered)
                 } else { literals(values) }
             } else {
-                if verbatim && *min_chars > 0 && !declaration_only {
-                    return Err(invalid("positive minLength on an open verbatim string requires a bound source prefix"));
+                if verbatim && *min_chars > 0 && !declaration_only && floors[min_chars].tail(0).is_none() {
+                    return Ok(None);
                 }
                 Kind::String { max_bytes: *max_bytes, min_chars: *min_chars, max_chars, verbatim }
             }
@@ -428,7 +433,12 @@ fn build(schema: &SchemaNode, nodes: &mut Vec<Node>,
         Kind::Array { child, minimum, .. } => nodes[*child].minimum.checked_mul(*minimum)
             .and_then(|n| n.checked_add(minimum.saturating_sub(1)))
             .and_then(|n| n.checked_add(2)).ok_or_else(|| resource("minimum array output overflow"))?,
-        Kind::String { min_chars, .. } => min_chars.checked_add(2).ok_or_else(|| resource("minimum string output overflow"))?,
+        Kind::String { min_chars, verbatim, .. } => {
+            let body = if *verbatim && *min_chars > 0 && !declaration_only {
+                floors[min_chars].tail(0).ok_or_else(|| invalid("empty source string floor"))?
+            } else { *min_chars };
+            body.checked_add(2).ok_or_else(|| resource("minimum string output overflow"))?
+        }
         Kind::BoundedInteger { minimum, maximum } => 0_i128.clamp(*minimum, *maximum).to_string().len(),
         Kind::Number { .. } => 1,
         Kind::Literals(values) => values.iter().map(Vec::len).min().ok_or_else(|| invalid("empty scalar language"))?,
@@ -449,7 +459,7 @@ enum Frame<'a> {
     ArrayNext { node: usize, count: usize, close: bool },
     ArrayAfter { node: usize, count: usize },
     Literal { node: usize, choices: std::ops::Range<usize>, position: usize },
-    String { node: usize, bytes: usize, chars: usize, mode: StringMode, source: Option<SourceCursor<'a>> },
+    String { node: usize, bytes: usize, chars: usize, mode: StringMode, source: Option<SourceCursor<'a>>, floor: Option<usize> },
     Number { node: usize, bytes: [u8; NUMBER_BYTES], len: usize, tail: usize },
 }
 
@@ -538,8 +548,11 @@ impl<'a> JsonState<'a> {
             }
             Frame::Literal { node, choices, position } => self.literals(*node)[choices.clone()].iter()
                 .map(|literal| literal.len() - position).min()?,
-            Frame::String { node, chars, mode, source, .. } => {
+            Frame::String { node, chars, mode, source, floor, .. } => {
                 let Kind::String { min_chars, .. } = self.program.nodes[*node].kind else { unreachable!("string frame") };
+                if let Some(prefix) = floor {
+                    return self.program.floors[&min_chars].tail(*prefix)?.checked_add(1);
+                }
                 let pending = usize::from(!matches!(mode, StringMode::Plain));
                 let remaining = min_chars.saturating_sub(chars.checked_add(pending)?);
                 let tail = match mode {
@@ -578,10 +591,11 @@ impl<'a> JsonState<'a> {
                         if byte != b'[' { return false; }
                         self.stack.push(Frame::ArrayNext { node, count: 0, close: true }); return true;
                     }
-                    Kind::String { verbatim, .. } => {
+                    Kind::String { verbatim, min_chars, .. } => {
                         if byte != b'"' { return false; }
                         let source = if *verbatim { self.program.source.as_ref().map(|b| b.language.cursor()) } else { None };
-                        self.stack.push(Frame::String { node, bytes: 0, chars: 0, mode: StringMode::Plain, source }); return true;
+                        let floor = (*verbatim && *min_chars > 0).then_some(0);
+                        self.stack.push(Frame::String { node, bytes: 0, chars: 0, mode: StringMode::Plain, source, floor }); return true;
                     }
                     Kind::Number { .. } | Kind::BoundedInteger { .. } =>
                         self.stack.push(Frame::Number { node, bytes: [0; NUMBER_BYTES], len: 0, tail: 1 }),
@@ -643,9 +657,14 @@ impl<'a> JsonState<'a> {
                     }
                     return true;
                 }
-                Frame::String { node, mut bytes, mut chars, mode, mut source } => {
+                Frame::String { node, mut bytes, mut chars, mode, mut source, mut floor } => {
                     if source.as_mut().is_some_and(|cursor| !source::advance(cursor, mode, byte)) { return false; }
                     let Kind::String { max_bytes, min_chars, max_chars, .. } = self.program.nodes[node].kind else { unreachable!("string frame") };
+                    if let Some(prefix) = floor {
+                        let index = &self.program.floors[&min_chars];
+                        let Some(next) = index.advance(prefix, byte) else { return false; };
+                        floor = (index.tail(next) != Some(0)).then_some(next);
+                    }
                     let room = bytes < max_bytes && chars < max_chars;
                     let next_mode = match mode {
                         StringMode::Plain => match byte {
@@ -690,7 +709,7 @@ impl<'a> JsonState<'a> {
                             else { StringMode::Utf8 { remaining: remaining - 1, width, low: 0x80, high: 0xbf } }
                         }
                     };
-                    self.stack.push(Frame::String { node, bytes, chars, mode: next_mode, source }); return true;
+                    self.stack.push(Frame::String { node, bytes, chars, mode: next_mode, source, floor }); return true;
                 }
                 Frame::Number { node, mut bytes, len, tail } => {
                     if !matches!(byte, b'0'..=b'9' | b'-' | b'.' | b'e') {
@@ -878,6 +897,14 @@ mod tests {
                 assert_eq!(state.is_accepting(), candidate.len() <= cap);
             }
         }
+    }
+
+    #[test]
+    fn string_sampling_authority_keeps_zero_floor_compatible_and_binds_positive_floors() {
+        let plain = program(r#"{"type":"string","const":"xy"}"#).sampling_digest();
+        assert_eq!(plain, program(r#"{"type":"string","const":"xy","minLength":0}"#).sampling_digest());
+        // The canonical literal is identical; addressed sampling still binds its declaration.
+        assert_ne!(plain, program(r#"{"type":"string","const":"xy","minLength":1}"#).sampling_digest());
     }
 
     #[test]

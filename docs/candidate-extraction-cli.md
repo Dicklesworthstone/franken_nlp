@@ -21,7 +21,11 @@ Example schema:
 String fields can set `minLength` and `maxLength` in Unicode scalar values.
 The example requires a nonempty company name. A single emoji counts as one
 scalar, and a letter followed by a combining accent counts as two. The UTF-8
-byte and complete-output ceilings still apply.
+byte and complete-output ceilings still apply. For a verbatim field, the decoder
+keeps only prefixes that can reach the minimum in the original source within
+those ceilings. Repeated fields with the same minimum share the source prefix
+index. Its construction consumes the request's grammar states, transitions,
+and source-index work budget.
 
 The supported language is the existing bounded JSON grammar subset, not all of
 JSON Schema. Duplicate keys, unsupported keywords and remote `$ref` constructs

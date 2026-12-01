@@ -477,24 +477,25 @@ pub(crate) fn pointer_index(parent: &str, index: usize) -> String {
 pub(crate) fn escape_json_string(value: &str) -> String {
     let mut output = String::with_capacity(value.len() + 2);
     output.push('"');
-    for character in value.chars() {
-        match character {
-            '"' => output.push_str(r#"\""#),
-            '\\' => output.push_str(r#"\\"#),
-            '\u{0008}' => output.push_str(r#"\b"#),
-            '\t' => output.push_str(r#"\t"#),
-            '\n' => output.push_str(r#"\n"#),
-            '\u{000C}' => output.push_str(r#"\f"#),
-            '\r' => output.push_str(r#"\r"#),
-            value if value <= '\u{001F}' => {
-                use std::fmt::Write as _;
-                let _ = write!(output, "\\u{:04x}", value as u32);
-            }
-            value => output.push(value),
-        }
-    }
+    let mut scratch = [0; 6];
+    for ch in value.chars() { output.push_str(escaped_scalar(ch, &mut scratch)); }
     output.push('"');
     output
+}
+
+/// Canonical JSON spelling of one decoded scalar, without string delimiters.
+pub(super) fn escaped_scalar(ch: char, scratch: &mut [u8; 6]) -> &str {
+    match ch {
+        '"' => r#"\""#, '\\' => r#"\\"#, '\u{8}' => r#"\b"#, '\t' => r#"\t"#,
+        '\n' => r#"\n"#, '\u{c}' => r#"\f"#, '\r' => r#"\r"#,
+        ch if ch <= '\u{1f}' => {
+            let hex = b"0123456789abcdef";
+            let value = ch as usize;
+            *scratch = [b'\\', b'u', b'0', b'0', hex[value >> 4], hex[value & 15]];
+            std::str::from_utf8(scratch).expect("ASCII control escape")
+        }
+        ch => ch.encode_utf8(scratch),
+    }
 }
 
 struct RawJsonParser<'a> {
