@@ -22,6 +22,18 @@ impl Default for DocumentEntityLimits {
     }
 }
 impl DocumentEntityLimits {
+    /// Both map verification and the subsequent exact union debit the stream's
+    /// original-source verification allowance before native execution.
+    pub fn combined_verification(self, map: crate::validation::grounded_fields::GroundingBudget)
+        -> Option<crate::validation::grounded_fields::GroundingBudget> {
+        use crate::validation::grounded_fields::GroundingBudget;
+        Some(GroundingBudget {
+            max_fields: map.max_fields.checked_add(self.max_proposals)?,
+            max_matches: map.max_matches.checked_add(self.max_evidence_spans)?,
+            max_scan_steps: map.max_scan_steps.checked_add(self.max_scan_work)?,
+        })
+    }
+
     /// Additional modeled storage alongside the already charged complete map.
     pub fn required_workspace_bytes(self) -> Option<u64> {
         if !(1..=65_536).contains(&self.max_proposals)

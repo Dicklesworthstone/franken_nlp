@@ -114,7 +114,7 @@ impl<A: Int4SourceDocumentBatchAdmission> BatchProcessor for NativeInt4SourceDoc
             self.ledger.failed = true;
             return Err(failure);
         }
-        self.ledger.begin(prepared.work, self.planner.task.verification(self.planner.mapping),
+        self.ledger.begin(prepared.work, self.planner.verification_charge().map_err(BatchItemFailure::fatal)?,
             self.planner.task.summary_scan_steps(), self.planner.task.keyphrase_scan_work(),
             self.planner.run_limits, context)?;
         let result = (|| {
@@ -135,7 +135,17 @@ impl<A: Int4SourceDocumentBatchAdmission> BatchProcessor for NativeInt4SourceDoc
             if admitted != prepared.identities { return Err(BatchItemFailure::fatal(BatchCode::Admission)); }
             self.engine.preflight(&plan, &admitted, control)?;
             let output = self.engine.execute(plan, &admitted, config.planner, self.vocabulary, control)?;
-            prepared.expected.verify(&output, config.task)?;
+            let output = match self.planner.entities {
+                Some(settings) => {
+                    let (planning::Expected::Map(expected), Int4SourceDocumentRun::Map(map)) =
+                        (prepared.expected, output) else { return Err(BatchItemFailure::fatal(BatchCode::Admission)); };
+                    // The union authenticates the complete map with the original
+                    // control and owns its result before the map is released.
+                    let union = expected.reduce_entities_with_control(&map, settings, control).map_err(map_failure)?;
+                    Int4SourceDocumentRun::Entities(union)
+                }
+                None => { prepared.expected.verify(&output, config.task)?; output }
+            };
             self.engine.check_capacity(&config)?;
             poll(control)?;
             Ok(GuardedOutput::new(output, guard))

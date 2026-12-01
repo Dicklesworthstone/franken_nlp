@@ -41,6 +41,19 @@ pub struct Int4SourceDocumentCorpusRequirement {
     pub total_bytes: u64,
 }
 
+impl Int4SourceDocumentCorpusRequirement {
+    /// Hold the complete authenticated map and its entity union simultaneously.
+    pub fn with_entity_reduction(mut self, settings: Option<crate::tasks::source_planning::entity_reduction::DocumentEntityLimits>)
+        -> Result<Self, HostedError> {
+        if let Some(limits) = settings {
+            let extra = limits.required_workspace_bytes().ok_or(HostedError::Limits("INT4 corpus entity workspace"))?;
+            self.document_workspace_bytes = sum(&[self.document_workspace_bytes, extra])?;
+            self.total_bytes = sum(&[self.total_bytes, extra])?;
+        }
+        Ok(self)
+    }
+}
+
 /// Quote the full live corpus before model or source IO. No execution identity,
 /// tokenizer, runtime or native allocation is needed. The task's exact retained
 /// private allocation capacities are included, so this can be repeated after
@@ -148,7 +161,10 @@ struct DeferredDocumentStream<R, W> {
 impl Int4SourceDocumentBatchPlanner {
     /// Complete task-specific frontier, shared with one-off and durable hosts.
     pub fn workspace_bytes(&self, reduction_reserve_bytes: u64) -> Result<u64, HostedError> {
-        workspace::document_bytes(self.task(), self.task_budget(), self.document_limits(), reduction_reserve_bytes)
+        let map = workspace::document_bytes(self.task(), self.task_budget(), self.document_limits(), reduction_reserve_bytes)?;
+        let extra = self.entity_reduction_limits().map(|settings| settings.required_workspace_bytes()
+            .ok_or(HostedError::Limits("INT4 corpus entity workspace"))).transpose()?.unwrap_or(0);
+        sum(&[map, extra])
     }
 }
 
@@ -212,7 +228,8 @@ impl NlpEngine {
         }
         let required = int4_source_document_corpus_requirements(planner.group_width(), planner.task(),
             planner.task_budget(), planner.planning_limits(), mapping, planner.run_limits(), limits,
-            reduction_reserve_bytes, planner.uses_chunk_cohorts(), planner.hierarchy_cohort_schedule())?;
+            reduction_reserve_bytes, planner.uses_chunk_cohorts(), planner.hierarchy_cohort_schedule())?
+            .with_entity_reduction(planner.entity_reduction_limits())?;
         let actual_cohort = if planner.uses_native_cohorts() {
             Some(planner.cohort_requirements().map_err(HostedError::BatchSetup)?)
         } else { None };

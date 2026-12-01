@@ -98,3 +98,30 @@ fn reconstruction_checks_the_final_identity_full_work_source_and_factory_schedul
 }
 
 mod compact;
+
+#[test]
+fn ner_union_invalidates_old_preparations_and_debits_every_attempt_in_every_epoch() {
+    let base = factory(0);
+    let prepared = base.prepare_with_control(document(SOURCE), &mut Continue).unwrap();
+    let settings = Int4EntityLimits { max_proposals: 2, max_evidence_spans: 3, max_scan_work: 17,
+        max_result_bytes: base.max_result_bytes() as usize };
+    let map = base.document_limits().verification;
+    let reduced = base.with_entity_reduction(settings).unwrap();
+    assert!(reduced.owns(&prepared).is_err());
+    let per = reduced.verification_charge().unwrap();
+    assert_eq!(per.max_fields, map.max_fields + 2);
+    assert_eq!(per.max_matches, map.max_matches + 3);
+    assert_eq!(per.max_scan_steps, map.max_scan_steps + 17);
+    let mut cap = reduced.run_limits();
+    cap.max_verification = per;
+    let mut ledger = Ledger::default();
+    ledger.begin(work(1), per, 0, 0, cap, context(1, 1)).unwrap();
+    ledger.failed = false;
+    let error = ledger.begin(work(1), per, 0, 0, cap, context(3, 2)).unwrap_err();
+    assert_eq!(error.fault.code, BatchCode::WorkLimit);
+    assert_eq!(ledger.verification, per);
+    assert!(factory(1).with_entity_reduction(settings).is_err());
+    let mut tight = factory(0);
+    tight.run_limits.max_verification = map;
+    assert!(tight.with_entity_reduction(settings).is_err());
+}

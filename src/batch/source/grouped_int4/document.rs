@@ -12,6 +12,7 @@ use crate::{
         PreparedInt4SourceMap, SourceMapTask, INT4_SOURCE_MAP_EXECUTION,
         cohort::{Int4SourceMapCohortBudget, Int4SourceMapCohortMemoryLimits,
             Int4SourceMapCohortRequirement, hierarchy::Int4HierarchyCohortSchedule},
+        entity_reduction::{Int4DocumentEntityRun, Int4EntityLimits},
         keyphrases::{Int4CorpusKeyphraseError, Int4CorpusKeyphraseRun, Int4KeyphraseLimits,
             INT4_CORPUS_KEYPHRASE_EXECUTION},
         summary::{Int4CorpusSummaryError, Int4CorpusSummaryRun, Int4SummaryLimits,
@@ -89,6 +90,7 @@ pub struct Int4SourceDocumentBatchPlanner {
     mapping: Int4SourceMapLimits,
     run_limits: Int4SourceDocumentBatchLimits,
     chunk_cohorts: bool,
+    entities: Option<Int4EntityLimits>,
     hierarchy_groups: Option<usize>,
     owner: Arc<()>,
 }
@@ -127,7 +129,7 @@ impl Int4SourceDocumentBatchPlanner {
             return Err(BatchCode::InvalidLimits.into());
         }
         Ok(Self { planner, identity, group_width, task, budget, planning, mapping, run_limits,
-            chunk_cohorts: false, hierarchy_groups: None, owner: Arc::new(()) })
+            chunk_cohorts: false, entities: None, hierarchy_groups: None, owner: Arc::new(()) })
     }
     pub fn execution_identity(&self) -> &ExecutionIdentity { &self.identity }
     pub fn base_execution_identity(&self) -> &ExecutionIdentity { &self.identity }
@@ -154,6 +156,29 @@ impl Int4SourceDocumentBatchPlanner {
             self.budget, self.planning, None, self.group_width)?;
         self.planner = planner; self.identity = identity; self.owner = Arc::new(());
         Ok(self)
+    }
+    /// Return one authenticated entity union per complete original NER document.
+    /// Every attempted record spends both its map and union verification caps.
+    pub fn with_entity_reduction(mut self, limits: Int4EntityLimits) -> Result<Self, BatchFault> {
+        if !matches!(self.task, Int4SourceDocumentTask::Map(SourceMapTask::Ner(_)))
+            || limits.required_workspace_bytes().is_none()
+            || limits.max_result_bytes as u64 > self.max_result_bytes() {
+            return Err(BatchCode::InvalidLimits.into());
+        }
+        self.entities = Some(limits);
+        if !verification_fits(self.verification_charge()?, self.run_limits.max_verification) {
+            return Err(BatchCode::InvalidLimits.into());
+        }
+        self.owner = Arc::new(());
+        Ok(self)
+    }
+    pub fn entity_reduction_limits(&self) -> Option<Int4EntityLimits> { self.entities }
+    fn verification_charge(&self) -> Result<GroundingBudget, BatchFault> {
+        let map = self.task.verification(self.mapping);
+        match self.entities {
+            Some(entity) => entity.combined_verification(map).ok_or_else(|| BatchCode::InvalidLimits.into()),
+            None => Ok(map),
+        }
     }
     pub fn document_encoding(&self) -> &UntrustedEncoding { self.planner.document_encoding() }
     pub fn map_document_encoding_limits(&self) -> Option<SafeBpeWorkLimits> {
@@ -293,6 +318,8 @@ fn map_failure(error: Int4SourceMapError) -> BatchItemFailure {
     BatchItemFailure::fatal(match error {
         Int4SourceMapError::InvalidLimits => BatchCode::InvalidLimits,
         Int4SourceMapError::EmptySource => BatchCode::DocumentLimit,
+        Int4SourceMapError::Source(crate::tasks::source_planning::grouped_int4::Int4SourceError::Planning(
+            crate::tasks::source_planning::SourcePlanningError::OutputBudget)) => BatchCode::OutputLineLimit,
         Int4SourceMapError::WorkLimit => BatchCode::WorkLimit,
         Int4SourceMapError::Admission => BatchCode::Admission,
         Int4SourceMapError::Allocation => BatchCode::Allocation,

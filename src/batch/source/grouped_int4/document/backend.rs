@@ -25,6 +25,7 @@ pub trait Int4SourceDocumentBatchAdmission {
 #[serde(untagged)]
 pub enum Int4SourceDocumentRun {
     Map(Int4SourceMapRun),
+    Entities(Int4DocumentEntityRun),
     Keyphrases(Int4CorpusKeyphraseRun),
     Summary(Int4CorpusSummaryRun),
     Question(Int4QuestionRun),
