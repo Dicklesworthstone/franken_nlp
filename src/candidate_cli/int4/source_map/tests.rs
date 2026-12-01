@@ -790,7 +790,7 @@ fn document_entities_admit_the_complete_union_alongside_the_native_map_on_every_
         assert!(union.validate(&args).is_err());
     }
     let root = crate::candidate_cli::definition();
-    for route in ["ner-corpus", "keyphrases-map", "answer-map"] {
+    for route in ["keyphrases-map", "keyphrases-corpus", "answer-map"] {
         assert!(root.clone().try_get_matches_from(["candidate", "source-int4", route, "--source-dir", "fixture",
             "--source-manifest", "manifest", "--memory-mib", "8192", "--reduce-entities"]).is_err());
     }

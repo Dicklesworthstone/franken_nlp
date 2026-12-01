@@ -323,3 +323,26 @@ fn compact_source_populations_refuse_invalid_work_before_private_io() {
         }
     }
 }
+
+#[test]
+fn ner_corpus_admits_both_verification_passes_and_one_reusable_union_workspace() {
+    for schedule in [&[][..], &["--cohort-chunks", "2"][..], &["--compute-threads", "2"][..]] {
+        let (raw, args) = arguments("ner-corpus", schedule);
+        let base = raw.validate(&args).unwrap();
+        let mut flags = schedule.to_vec();
+        flags.extend_from_slice(&["--reduce-entities", "--max-entity-proposals", "2",
+            "--max-entity-evidence-spans", "3", "--max-entity-scan-work", "17"]);
+        let (reduced, args) = arguments("ner-corpus", &flags);
+        let limits = reduced.validate(&args).unwrap();
+        assert_eq!(reduced.mode_name(limits.document), "exact_typed_entity_union");
+        let entity = limits.document.entities.unwrap();
+        assert_eq!(limits.execution_bytes, base.execution_bytes + entity.required_workspace_bytes().unwrap());
+        let per = reduced.document.document_verification(limits.document).unwrap();
+        let map = base.document.mapping.verification;
+        assert_eq!((per.max_fields, per.max_matches, per.max_scan_steps),
+            (map.max_fields + 2, map.max_matches + 3, map.max_scan_steps + 17));
+        let mut tight = reduced;
+        tight.stream.max_run_source_fields = per.max_fields - 1;
+        assert!(tight.validate(&args).is_err());
+    }
+}

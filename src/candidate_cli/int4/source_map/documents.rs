@@ -66,10 +66,11 @@ pub(in crate::candidate_cli::int4) fn definitions() -> Vec<clap::Command> {
 fn all_definitions() -> Vec<clap::Command> {
     ["ner-corpus", "keyphrases-corpus", "summarize-corpus", "answer-corpus"]
         .into_iter().zip(super::document_job_definitions()).map(|(name, command)| {
+            let command = if name == "ner-corpus" { EntityReductionArgs::augment_args(command) } else { command };
             let details = command.get_after_long_help().map(|help| help.to_string()).unwrap_or_default();
             StreamArgs::augment_args(command.name(name)
                 .about("Stream complete original documents through one resident source-task pipeline")
-                .long_about("Process strict {id,text,task_args?} NDJSON and exact {\"flush\":true} controls with one resident grouped-INT4 model. text is the COMPLETE original document. --options fixes the per-chunk task options; source-corpus answer also requires one exact --question FILE for the entire stream. task_args must be absent, null or an empty object. Every document is losslessly chunked and fully preflighted before its first native forward. NER and default keyphrases retain independent source-grounded chunk results. --reduce-keyphrases preserves the complete candidate union and applies global ranking once. Summaries default to an exact cited-bullet union; --synthesize-summary and --hierarchical-summary select the existing explicit neural pipelines. Answer defaults to question-aware chunk answers; --synthesize-answer and --hierarchical-answer select their evidence-based synthesis pipelines. Every selected pass belongs to one atomic document result. --cohort-chunks shares native layers within each document. Independently, --cohort-hierarchy-groups shares native layers across independent groups in each explicitly enabled hierarchy level. All five native work flags bound the ENTIRE stream. Separate --max-run-mask-node-visits, --max-run-source-* and reducer scan ceilings remain nonrenewable across documents, failures and flush controls. All allowed synthesis passes are reserved before discovery. Completed events include public candidate provenance and the selected mode/schedules. Require run_complete AND exit 0 for whole-run success; earlier completed documents remain valid after later failure. Source conversion and independently pinned snapshots use the same route. Optional snapshot saving follows fixed task/model/envelope admission and may remain after a later row fails. Hierarchies are explicitly lossy; source membership does not establish semantic entailment. No retained job, input spool, per-row options/question overrides, selected-row projection, prompt prefill, cross-document cohorts, sampling or repair retry. Blocking IO observes one end-to-end deadline cooperatively.")
+                .long_about("Process strict {id,text,task_args?} NDJSON and exact {\"flush\":true} controls with one resident grouped-INT4 model. text is the COMPLETE original document. --options fixes the per-chunk task options; source-corpus answer also requires one exact --question FILE for the entire stream. task_args must be absent, null or an empty object. Every document is losslessly chunked and fully preflighted before its first native forward. NER and default keyphrases retain independent source-grounded chunk results. --reduce-entities groups exact typed NER surfaces separately for each complete document, preserving the verified occurrence spans from every contributing chunk. Each attempted union charges its max proposals, spans and scan work to the stream's --max-run-source-fields, --max-run-source-evidence-spans and --max-run-source-scan-steps alongside map verification. --reduce-keyphrases preserves the complete candidate union and applies global ranking once. Summaries default to an exact cited-bullet union; --synthesize-summary and --hierarchical-summary select the existing explicit neural pipelines. Answer defaults to question-aware chunk answers; --synthesize-answer and --hierarchical-answer select their evidence-based synthesis pipelines. Every selected pass belongs to one atomic document result. --cohort-chunks shares native layers within each document. Independently, --cohort-hierarchy-groups shares native layers across independent groups in each explicitly enabled hierarchy level. All five native work flags bound the ENTIRE stream. Separate --max-run-mask-node-visits, --max-run-source-* and reducer scan ceilings remain nonrenewable across documents, failures and flush controls. All allowed synthesis passes are reserved before discovery. Completed events include public candidate provenance and the selected mode/schedules. Require run_complete AND exit 0 for whole-run success; earlier completed documents remain valid after later failure. Source conversion and independently pinned snapshots use the same route. Optional snapshot saving follows fixed task/model/envelope admission and may remain after a later row fails. Hierarchies are explicitly lossy; source membership does not establish semantic entailment. No retained job, input spool, per-row options/question overrides, selected-row projection, prompt prefill, cross-document cohorts, sampling or repair retry. Blocking IO observes one end-to-end deadline cooperatively.")
                 .mut_arg("input", |arg| arg.help("NDJSON file or '-' for stdin; each text is a complete original document"))
                 .mut_arg("max_input_bytes", |arg| arg.help("Maximum decoded UTF-8 bytes of each COMPLETE original document"))
                 .mut_arg("max_map_result_bytes", |arg| arg.help("Complete semantic document result cap; stream/provenance framing is additional"))
@@ -104,7 +105,11 @@ impl CorpusArgs {
     }
 
     pub(in crate::candidate_cli::int4) fn validate(&self, args: &Int4Args) -> Result<CorpusLimits, CandidateError> {
-        let document = self.document.validate_corpus(args)?;
+        let mut document = self.document.validate_corpus(args)?;
+        if let Some(settings) = document.entities {
+            document.workspace_bytes = sum(&[document.workspace_bytes,
+                settings.required_workspace_bytes().ok_or(CandidateError::Arguments)?])?;
+        }
         let mut common = document.common;
         let s = self.stream;
         let verification = GroundingBudget { max_fields: s.max_run_source_fields,
@@ -189,6 +194,7 @@ impl CorpusArgs {
         else if limits.hierarchy.is_some() { "summary_hierarchy" }
         else if limits.synthesis.is_some() { "summary_synthesis" }
         else if limits.summary.is_some() { "summary_selection" }
+        else if limits.entities.is_some() { "exact_typed_entity_union" }
         else if limits.keyphrases.is_some() { "keyphrase_ranking" }
         else { "source_map" }
     }

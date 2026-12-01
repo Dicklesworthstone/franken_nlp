@@ -67,7 +67,8 @@ pub(super) fn execute<R: Read + Send + 'static, W: Write + Send + 'static>(
     let quote = int4_source_document_corpus_requirements(args.group_width, &task, budget, planning,
         limits.document.mapping, limits.run, host_limits(&args, limits, remaining()?),
         limits.document.reduction_reserve_bytes, limits.document.cohort_chunks.is_some(),
-        limits.document.hierarchy_cohorts).map_err(|error| host_error(error, CandidateError::Planning))?;
+        limits.document.hierarchy_cohorts).and_then(|quote| quote.with_entity_reduction(limits.document.entities))
+        .map_err(|error| host_error(error, CandidateError::Planning))?;
     check_quote(limits, quote)?;
     remaining()?;
     let cancellation = CancellationToken::default();
@@ -78,6 +79,10 @@ pub(super) fn execute<R: Read + Send + 'static, W: Write + Send + 'static>(
     let planner = Int4SourceDocumentBatchPlanner::for_model(model.model_identity(), Arc::new(compiler),
         task, budget, planning, limits.document.mapping, limits.run)
         .map_err(|fault| fault.cancellation.map(stopped).unwrap_or(CandidateError::Planning))?;
+    let planner = if let Some(settings) = limits.document.entities {
+        planner.with_entity_reduction(settings)
+            .map_err(|fault| fault.cancellation.map(stopped).unwrap_or(CandidateError::Planning))?
+    } else { planner };
     let planner = if let Some(encoding) = limits.document.encoding {
         planner.with_map_document_encoding(encoding.policy(), encoding.complete)
             .map_err(|fault| fault.cancellation.map(stopped).unwrap_or(CandidateError::Planning))?

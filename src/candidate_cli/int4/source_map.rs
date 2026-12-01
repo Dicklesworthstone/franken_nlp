@@ -205,6 +205,7 @@ impl MapArgs {
     }
     pub(super) fn validate_document_job(&self, args: &Int4Args, map_only: bool)
         -> Result<MapLimits, CandidateError> {
+        if self.entities.is_some() { return Err(CandidateError::Arguments); }
         if map_only && (self.kind != Kind::Summarize
             || self.summary.is_none_or(|summary| summary.synthesis.synthesize_summary)) {
             return Err(CandidateError::Arguments);
@@ -253,7 +254,6 @@ impl MapArgs {
         let mapping = self.mapping_limits(args)?;
         let entities = self.entities.map(|options| options.limits(self.kind.name(), m.max_map_result_bytes))
             .transpose()?.flatten();
-        if entities.is_some() && document_job { return Err(CandidateError::Arguments); }
         let keyphrases = self.keyphrases.map(|settings| settings.limits(mapping)).transpose()?.flatten();
         if let Some(question) = &self.question { question.validate()?; }
         let synthesis = match self.summary {
@@ -401,6 +401,9 @@ impl MapArgs {
         self.question.as_ref().map(question::QuestionArgs::path)
     }
     pub(super) fn document_verification(&self, limits: MapLimits) -> Result<GroundingBudget, CandidateError> {
+        if let Some(entity) = limits.entities {
+            return entity.combined_verification(limits.mapping.verification).ok_or(CandidateError::Arguments);
+        }
         if let Some(question) = &self.question { question.verification() }
         else { Ok(limits.synthesis.map_or(limits.mapping.verification, |synthesis| synthesis.verification)) }
     }

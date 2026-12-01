@@ -165,6 +165,17 @@ Use `--max-entity-proposals`, `--max-entity-evidence-spans`, and
 original invocation deadline. A limit failure returns no partial entity list.
 `--max-map-result-bytes` also bounds the serialized result.
 
+For NDJSON, `ner-corpus --reduce-entities` (also `source-corpus ner --reduce-entities`)
+applies the union separately to each input document. Each completed record has
+its own original coordinates and reports `exact_typed_entity_union` in the
+candidate provenance. The resident stream holds one reducer workspace and the
+map together. Both stages share the stream checkpoints and deadline. Before
+each admitted document runs, its proposal, span and scan ceilings are added
+to the map's charges against `--max-run-source-fields`,
+`--max-run-source-evidence-spans` and `--max-run-source-scan-steps`.
+A flush preserves the counters. The same output mode supports serial execution,
+chunk cohorts, persistent compute teams and compact safe-BPE input.
+
 For example, add both physical widths to an existing admitted map invocation:
 
 ```sh
