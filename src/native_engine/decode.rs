@@ -637,9 +637,11 @@ pub fn greedy_decode_with_hooks<D: DecodeByteDecoder, S: DecodeEventSink, C: Dec
         if let Some(cause) = control.checkpoint(token_index) { return Ok(cancelled(output, cause)); }
         let decoded = decoded?;
         let delta = decoded.delta(&output.decoded_bytes)?;
-        if !publish_token(&mut output, params.max_output_bytes, selected, selected_logprob, delta, sink)? {
-            output.finish_reason = DecodeFinishReason::Budget;
-            return Ok(output);
+        match publish_token(&mut output, params.max_output_bytes, selected, selected_logprob, delta, sink, control) {
+            Ok(true) => {}
+            Ok(false) => { output.finish_reason = DecodeFinishReason::Budget; return Ok(output); }
+            Err(DecodeError::Engine(HfBf16EagerError::Cancelled(kind))) => return Ok(cancelled(output, kind)),
+            Err(error) => return Err(error),
         }
 
         if let Some(finish_reason) = finish_reason_after_commit(&output, params, selected) {
@@ -665,14 +667,19 @@ fn greedy_decision<C: DecodeStepControl>(engine: &mut HfBf16EagerEngine, token: 
     capture_logprobs: bool, boundary: EagerBoundary, control: &mut C) -> Result<(u32, Option<f32>), DecodeError> {
     let (selected, logits) = engine.advance_greedy_with_control(token, capture_logprobs, boundary, control)?;
     let selected = checked_greedy_token(selected)?;
-    let score = logits.as_deref().map(|rows| full_vocabulary_logprob(rows, selected)).transpose()?;
+    let score = logits.as_deref().map(|rows| full_vocabulary_logprob(rows, selected, || {
+        match boundary {
+            EagerBoundary::Prompt(index) => control.prefill_checkpoint(index),
+            EagerBoundary::Feedback(index) => control.checkpoint(index),
+        }
+    })).transpose()?;
     Ok((selected, score))
 }
 
 /// Returns false only when the proposed bytes do not fit. All three
 /// retained vectors have capacity before the sink reserves or publishes.
-fn publish_token<S: DecodeEventSink>(output: &mut DecodeOutput, max_bytes: usize,
-    selected: u32, logprob: Option<f32>, delta: &[u8], sink: &mut S) -> Result<bool, DecodeError> {
+fn publish_token<S: DecodeEventSink, C: DecodeStepControl>(output: &mut DecodeOutput, max_bytes: usize,
+    selected: u32, logprob: Option<f32>, delta: &[u8], sink: &mut S, control: &mut C) -> Result<bool, DecodeError> {
     let Some(decoded_bytes) = prepare_token_bytes(&mut output.decoded_bytes, delta, max_bytes)
         .map_err(|_| DecodeError::OutputAllocation)? else { return Ok(false); };
     let event = DecodeTokenEvent {
@@ -683,12 +690,15 @@ fn publish_token<S: DecodeEventSink>(output: &mut DecodeOutput, max_bytes: usize
         decoded_bytes,
         logprob,
     };
-    deliver_stream_event(sink, event)?;
+    let stop = deliver_stream_event(sink, event, control)?;
     output.emitted_token_ids.push(selected);
     output.decoded_bytes.extend_from_slice(delta);
     if let Some(scores) = &mut output.token_logprobs {
         scores.push(logprob.expect("capture_logprobs selected this logprob"));
     }
+    // Successful delivery is visible, so the cancelled prefix includes this
+    // token even when the sink raised cancellation while publishing it.
+    if let Some(cause) = stop { return Err(HfBf16EagerError::Cancelled(cause).into()); }
     Ok(true)
 }
 
@@ -789,7 +799,15 @@ fn finish_reason_after_commit(
     None
 }
 
-fn full_vocabulary_logprob(logits: &[f32], selected: u32) -> Result<f32, DecodeError> {
+fn full_vocabulary_logprob(logits: &[f32], selected: u32, mut poll: impl FnMut() -> Option<DecodeCancellationKind>)
+    -> Result<f32, DecodeError> {
+    let mut checkpoint = || -> Result<(), DecodeError> {
+        match poll() {
+            Some(cause) => Err(HfBf16EagerError::Cancelled(cause).into()),
+            None => Ok(()),
+        }
+    };
+    checkpoint()?;
     let selected_index =
         usize::try_from(selected).map_err(|_| DecodeError::LogprobUnavailable {
             detail: "selected token does not fit usize".to_owned(),
@@ -805,17 +823,24 @@ fn full_vocabulary_logprob(logits: &[f32], selected: u32) -> Result<f32, DecodeE
             detail: format!("selected token {selected} has non-finite logit"),
         });
     }
-    if logits.iter().any(|logit| !logit.is_finite()) {
-        return Err(DecodeError::LogprobUnavailable {
-            detail: "full vocabulary contains a non-finite raw logit".to_owned(),
-        });
+    let mut maximum = f64::NEG_INFINITY;
+    for block in logits.chunks(super::sampler::SAMPLING_CHECKPOINT_STRIDE) {
+        checkpoint()?;
+        for &value in block {
+            if !value.is_finite() {
+                return Err(DecodeError::LogprobUnavailable {
+                    detail: "full vocabulary contains a non-finite raw logit".to_owned(),
+                });
+            }
+            maximum = maximum.max(f64::from(value));
+        }
     }
-    let maximum = logits.iter().copied().map(f64::from).fold(f64::NEG_INFINITY, f64::max);
-    let exp_sum = logits
-        .iter()
-        .copied()
-        .map(|logit| (f64::from(logit) - maximum).exp())
-        .sum::<f64>();
+    let mut exp_sum = 0.0_f64;
+    for block in logits.chunks(super::sampler::SAMPLING_CHECKPOINT_STRIDE) {
+        checkpoint()?;
+        for &value in block { exp_sum += (f64::from(value) - maximum).exp(); }
+    }
+    checkpoint()?;
     if !exp_sum.is_finite() || exp_sum <= 0.0 {
         return Err(DecodeError::LogprobUnavailable {
             detail: "full vocabulary log-sum-exp is non-finite".to_owned(),
@@ -830,17 +855,21 @@ fn full_vocabulary_logprob(logits: &[f32], selected: u32) -> Result<f32, DecodeE
     Ok(logprob)
 }
 
-fn deliver_stream_event<S: DecodeEventSink>(
-    sink: &mut S,
-    event: DecodeTokenEvent,
-) -> Result<(), DecodeError> {
-    let permit = sink.reserve(&event).map_err(|error| DecodeError::Stream {
-        detail: error.to_string(),
-    })?;
-    sink.permit(permit, event)
-        .map_err(|error| DecodeError::Stream {
-            detail: error.to_string(),
-        })
+fn deliver_stream_event<S: DecodeEventSink, C: DecodeStepControl>(
+    sink: &mut S, event: DecodeTokenEvent, control: &mut C,
+) -> Result<Option<DecodeCancellationKind>, DecodeError> {
+    let index = event.token_index;
+    if let Some(cause) = control.checkpoint(index) { return Err(HfBf16EagerError::Cancelled(cause).into()); }
+    let permit = sink.reserve(&event);
+    if let Some(cause) = control.checkpoint(index) { return Err(HfBf16EagerError::Cancelled(cause).into()); }
+    let permit = permit.map_err(|error| DecodeError::Stream { detail: error.to_string() })?;
+    let delivered = sink.permit(permit, event);
+    let stop = control.checkpoint(index);
+    match (delivered, stop) {
+        (Ok(()), _) => Ok(stop),
+        (Err(_), Some(cause)) => Err(HfBf16EagerError::Cancelled(cause).into()),
+        (Err(error), None) => Err(DecodeError::Stream { detail: error.to_string() }),
+    }
 }
 
 struct DiscardDecodeEventSink;
@@ -872,6 +901,7 @@ impl DecodeStepControl for NeverCancelled {
 
 #[cfg(test)]
 mod tests {
+    mod cancellation;
     use std::fmt;
 
     use crate::native_engine::{hf_bf16_eager::HfBf16EagerError, kv::KvCacheError};
@@ -1010,7 +1040,7 @@ mod tests {
 
     #[test]
     fn full_vocabulary_logprob_is_named_and_finite() {
-        let observed = full_vocabulary_logprob(&[0.0, 0.0], 0)
+        let observed = full_vocabulary_logprob(&[0.0, 0.0], 0, || None)
             .expect("finite logits must have a full-vocabulary logprob");
         assert!((observed + std::f32::consts::LN_2).abs() < 1.0e-6);
     }
@@ -1058,11 +1088,11 @@ mod tests {
         assert_eq!(output.decoded_bytes.capacity(), 0);
         let mut sink = RefusingReservationSink { reserve_calls: 0, permit_calls: 0 };
 
-        assert!(!super::publish_token(&mut output, 3, 1, Some(-1.0), b"long", &mut sink).unwrap());
+        assert!(!super::publish_token(&mut output, 3, 1, Some(-1.0), b"long", &mut sink, &mut super::NeverCancelled).unwrap());
         assert_eq!(output.decoded_bytes.capacity(), 0);
         assert_eq!(sink.reserve_calls, 0);
 
-        assert!(matches!(super::publish_token(&mut output, 3, 1, Some(-1.0), b"abc", &mut sink),
+        assert!(matches!(super::publish_token(&mut output, 3, 1, Some(-1.0), b"abc", &mut sink, &mut super::NeverCancelled),
             Err(DecodeError::Stream { .. })));
         assert_eq!(sink.reserve_calls, 1);
         assert_eq!(sink.permit_calls, 0);
@@ -1073,7 +1103,7 @@ mod tests {
         let bytes = output.decoded_bytes.as_ptr();
         let ids = output.emitted_token_ids.as_ptr();
         let scores = output.token_logprobs.as_ref().unwrap().as_ptr();
-        assert!(super::publish_token(&mut output, 3, 1, Some(-1.0), b"abc", &mut super::DiscardDecodeEventSink).unwrap());
+        assert!(super::publish_token(&mut output, 3, 1, Some(-1.0), b"abc", &mut super::DiscardDecodeEventSink, &mut super::NeverCancelled).unwrap());
         assert_eq!(output.decoded_bytes, b"abc");
         assert_eq!(output.emitted_token_ids, [1]);
         assert_eq!(output.token_logprobs.as_deref(), Some(&[-1.0][..]));
@@ -1100,7 +1130,7 @@ mod tests {
             logprob: None,
         };
         assert_eq!(
-            deliver_stream_event(&mut sink, event),
+            deliver_stream_event(&mut sink, event, &mut super::NeverCancelled),
             Err(DecodeError::Stream {
                 detail: "test stream unavailable".to_owned(),
             })
