@@ -39,7 +39,7 @@ impl ActionPolicy {
         }
         Ok(())
     }
-    fn action(&self, region: &RedactionRegion) -> Result<RedactionAction, RedactError> {
+    pub(crate) fn action(&self, region: &RedactionRegion) -> Result<RedactionAction, RedactError> {
         if region.kinds.is_empty() { return Err(RedactError::InvalidSpan); }
         let mut actions = region.kinds.iter().map(|k| self.per_type.get(k).copied().unwrap_or(self.default_action));
         let first = actions.next().ok_or(RedactError::InvalidSpan)?;

@@ -15,6 +15,12 @@ use crate::{canonjson, error::ErrorCode, tasks::redact::{
 
 #[derive(Clone, Copy, Eq, PartialEq, ValueEnum)]
 enum Action { Mask, Placeholder, Pseudonymize }
+impl From<Action> for RedactionAction {
+    fn from(action: Action) -> Self {
+        match action { Action::Mask => Self::Mask, Action::Placeholder => Self::Placeholder,
+            Action::Pseudonymize => Self::Pseudonymize }
+    }
+}
 #[derive(Clone, Copy, ValueEnum)]
 enum Rule { Email, Phone, Url, IpAddress, CreditCard, Date, UsSsn }
 impl Rule {
@@ -22,6 +28,15 @@ impl Rule {
         Self::Email => PiiKind::Email, Self::Phone => PiiKind::Phone, Self::Url => PiiKind::Url,
         Self::IpAddress => PiiKind::IpAddress, Self::CreditCard => PiiKind::CreditCard, Self::UsSsn => PiiKind::UsSsn, Self::Date => PiiKind::Date,
     } }
+}
+
+#[derive(Clone, Copy)]
+struct TypeAction { rule: Rule, action: Action }
+
+fn parse_type_action(value: &str) -> Result<TypeAction, String> {
+    let (rule, action) = value.split_once('=').ok_or("expected RULE=ACTION")?;
+    Ok(TypeAction { rule: Rule::from_str(rule, false).map_err(|_| "unknown rule type")?,
+        action: Action::from_str(action, false).map_err(|_| "unknown redaction action")? })
 }
 
 #[derive(Args)]
@@ -34,6 +49,9 @@ pub(crate) struct RedactCommand {
     rules_only: bool,
     #[arg(long, value_enum, default_value = "placeholder")]
     action: Action,
+    /// Override the default action for one enabled rule (repeatable, e.g. --type-action email=pseudonymize).
+    #[arg(long, value_name = "RULE=ACTION", value_parser = parse_type_action)]
+    type_action: Vec<TypeAction>,
     /// Replace the default rule set. Calendar dates are opt-in.
     #[arg(long, value_enum, value_delimiter = ',', default_value = "email,phone,url,ip-address,credit-card")]
     rules: Vec<Rule>,
@@ -89,7 +107,7 @@ pub(crate) struct RedactCommand {
 pub(crate) fn definition() -> clap::Command {
     RedactCommand::augment_args(clap::Command::new("redact"))
         .about("Redact one document with explicitly selected rules; no model required")
-        .after_help("Verification checks only the declared rule set, not all PII. Unicode obfuscations can be missed. Pseudonyms are not anonymization.\nExamples:\n  fnlp redact --rules-only --verify document.txt\n  fnlp redact --rules-only --action mask --json -\n  fnlp redact --rules-only --action pseudonymize --key-stdin --key-id rotation-1 --namespace job-1 document.txt < secret.key\nFile keys, -o and --map-out currently require Linux x86_64/aarch64, procfs and a private 0700 parent. Final paths must not exist. Maps contain coordinates, not original values.\n128-bit mode preflights this complete document before output. Use --full-digest when a larger job cannot be preflighted as a whole.")
+        .after_help("Verification checks only the declared rule set, not all PII. Unicode obfuscations can be missed. Pseudonyms are not anonymization.\nExamples:\n  fnlp redact --rules-only --verify document.txt\n  fnlp redact --rules-only --action mask --json -\n  fnlp redact --rules-only --action mask --type-action url=placeholder document.txt\n  fnlp redact --rules-only --action pseudonymize --key-stdin --key-id rotation-1 --namespace job-1 document.txt < secret.key\nFile keys, -o and --map-out currently require Linux x86_64/aarch64, procfs and a private 0700 parent. Final paths must not exist. Maps contain coordinates, not original values.\n128-bit mode preflights this complete document before output. Use --full-digest when a larger job cannot be preflighted as a whole.")
 }
 
 #[derive(Serialize)]
@@ -162,7 +180,16 @@ impl RedactCommand {
         if !local_io::PROFILE_SUPPORTED && (self.key_file.is_some() || self.map_out.is_some() || self.file_output().is_some()) {
             return Err(LocalIoError::UnsupportedProfile.into());
         }
-        let needs_key = self.action == Action::Pseudonymize;
+        let enabled: BTreeSet<_> = self.rules.iter().map(|rule| rule.kind()).collect();
+        let mut assigned = BTreeSet::new();
+        for entry in &self.type_action {
+            let kind = entry.rule.kind();
+            if !enabled.contains(&kind) || !assigned.insert(kind) {
+                return Err(usage("type_action_requires_unique_enabled_rule"));
+            }
+        }
+        let needs_key = self.action == Action::Pseudonymize
+            || self.type_action.iter().any(|entry| entry.action == Action::Pseudonymize);
         if needs_key {
             if (self.key_stdin == self.key_file.is_some()) || self.key_id.as_ref().is_none_or(|s| s.is_empty() || s.len() > 128
                 || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
@@ -191,10 +218,9 @@ impl RedactCommand {
     fn request(&self) -> RedactionRequest {
         let mut request = RedactionRequest::default();
         request.rules.enabled = self.rules.iter().map(|r| r.kind()).collect::<BTreeSet<_>>();
-        request.actions.default_action = match self.action {
-            Action::Mask => RedactionAction::Mask, Action::Placeholder => RedactionAction::Placeholder,
-            Action::Pseudonymize => RedactionAction::Pseudonymize,
-        };
+        request.actions.default_action = self.action.into();
+        request.actions.per_type = self.type_action.iter()
+            .map(|entry| (entry.rule.kind(), entry.action.into())).collect();
         request.actions.include_map = self.map_out.is_some();
         request.actions.expected_key_commitment = self.expected_key_commitment.clone();
         // Input admission remains separately bounded below. Verification may
@@ -266,7 +292,7 @@ fn execute(options: &RedactCommand, input: &mut impl Read) -> Result<RedactionRe
             // Mixed connected components are masked, not assigned an invented
             // entity type. Only actual pseudonym replacements enter the set.
             for region in document.regions() {
-                if region.kinds.len() == 1 {
+                if request.actions.action(region)? == RedactionAction::Pseudonymize {
                     let value = source.get(region.span.byte_start..region.span.byte_end).ok_or(RedactError::InvalidSpan)?;
                     values.push((*region.kinds.iter().next().ok_or(RedactError::InvalidSpan)?, value));
                 }
@@ -363,6 +389,42 @@ mod tests {
             assert!(execute(&options(&args), &mut NoRead).is_err());
         }
     }
+    #[test]
+    fn mixed_actions_apply_by_type_and_reject_duplicate_or_inactive_policies() {
+        let args = options(&["redact", "--rules-only", "--rules", "email,date", "--action", "mask",
+            "--type-action", "email=placeholder"]);
+        let result = execute(&args, &mut "a@example.org 2024-02-29".as_bytes()).ok().unwrap();
+        assert_eq!(result.text(), "[redacted:email] **********");
+        for argv in [
+            vec!["--rules", "email", "--type-action", "date=mask"],
+            vec!["--type-action", "email=mask", "--type-action", "email=placeholder"],
+            vec!["--type-action", "email=pseudonymize"],
+        ] {
+            let mut command = vec!["redact", "--rules-only"]; command.extend(argv);
+            assert!(options(&command).validate().is_err());
+        }
+    }
+
+    #[test]
+    fn only_effectively_pseudonymized_regions_consume_short_digest_preflight() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("fnlp-mixed-pseudonyms-{}", std::process::id()));
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+        file.write_all(b"a@example.org 2024-02-29 2025-01-01").unwrap();
+        drop(file);
+        let args = options(&["redact", "--rules-only", "--rules", "email,date", "--action", "mask",
+            "--type-action", "email=pseudonymize", "--key-stdin", "--key-id", "r1",
+            "--namespace", "mixed", "--max-preflight-values", "1", path.to_str().unwrap()]);
+        let outcome = execute(&args, &mut &[42_u8; 32][..]);
+        std::fs::remove_file(path).unwrap();
+        let result = outcome.ok().unwrap();
+        let key = PseudonymKey::from_bytes(&[42;32], "r1").unwrap();
+        let ctx = Pseudonyms::preflight128(&key, "mixed", &[(PiiKind::Email, "a@example.org")],
+            PseudonymBudget::default(), None).unwrap();
+        let token = ctx.pseudonym(PiiKind::Email, "a@example.org").unwrap();
+        assert_eq!(result.text(), format!("{token} ********** **********"));
+    }
+
     #[test]
     fn byte_limit_consumes_only_one_overflow_byte() {
         let mut input = std::io::Cursor::new(b"123456789");

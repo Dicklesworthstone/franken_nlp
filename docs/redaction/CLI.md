@@ -36,6 +36,18 @@ emits one canonical result record with a final newline. Pre-output failures
 leave stdout empty; structured, content-free error records go to stderr.
 An output-stream failure can of course occur after a partial OS write.
 
+## Choose the action for each detector
+
+`--action` sets the default. Repeat `--type-action RULE=ACTION` to override it for specific enabled rules. Each rule accepts a single override. For example, this preserves a stable token for each email while masking phone numbers and using placeholders for URLs.
+
+```sh
+fnlp redact --rules-only --rules email,phone,url --action mask \
+  --type-action email=pseudonymize --type-action url=placeholder \
+  --key-file private/secret.key --key-id rotation-1 --namespace support document.txt
+```
+
+Overlapping detections with conflicting actions produce one mask covering the entire overlap. The short-pseudonym preflight counts only values that will actually receive a pseudonym.
+
 ## Keyed pseudonyms
 
 Supply raw, high-entropy binary key material, 32 through 4096 bytes; byte
