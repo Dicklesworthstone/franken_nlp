@@ -161,7 +161,7 @@ fn bpe_transcript_work_is_cumulative_and_controls_remain_data_in_each_role() {
 }
 
 #[test]
-fn bpe_planning_preserves_cancellation_kind_without_publishing_a_plan() {
+fn message_encoding_preserves_cancellation_kind_without_publishing_a_plan() {
     use crate::native_engine::decode::DecodeCancellationKind;
     struct Deadline { remaining: usize }
     impl DecodeStepControl for Deadline {
@@ -170,9 +170,13 @@ fn bpe_planning_preserves_cancellation_kind_without_publishing_a_plan() {
             else { self.remaining -= 1; None }
         }
     }
-    let planner = fixture().with_document_encoding(safe_encoding(8192)).unwrap();
+    let planner = fixture();
     let req = GenerateRequest { item_id: "cancel".to_owned(), sample_index: 0,
-        prompt: "hello world ".repeat(64), generation: GenerationOptions::greedy(4, 1000, planner.eos), budget: budget() };
+        prompt: "hello world ".repeat(256), generation: GenerationOptions::greedy(4, 1000, planner.eos), budget: budget() };
+    // The deadline fires inside the single message, between planner stage boundaries.
     assert!(matches!(planner.plan_generate_with_control(&req, &mut Deadline { remaining: 10 }),
+        Err(ChatError::Native(GenerationError::Cancelled(DecodeCancellationKind::Deadline)))));
+    let compact = planner.with_document_encoding(safe_encoding(8192)).unwrap();
+    assert!(matches!(compact.plan_generate_with_control(&req, &mut Deadline { remaining: 10 }),
         Err(ChatError::Native(GenerationError::Cancelled(DecodeCancellationKind::Deadline)))));
 }

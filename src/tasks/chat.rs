@@ -20,7 +20,7 @@ use crate::{
         PINNED_ADDED_TOKENS_BYTES, PINNED_TOKENIZER_CONFIG_BYTES, PINNED_SPECIAL_TOKENS_MAP_BYTES}, specials::TemplateControlIds,
         untrusted::{SafeBpeWork, UntrustedDocumentEncoder, UntrustedEncoding}},
 };
-use super::{BuiltInTask, extract::SourceDocumentEncoder,
+use super::{BuiltInTask,
     ir::{DecodeBudget, DecodeStrategy, DependencyScope, FinitePostcondition, GrammarReference, PlanContext,
         PromptSegment, PromptSegmentKind, TaskBudget, TaskIR, TaskPlan, TokenSequence}};
 pub mod batched;
@@ -87,7 +87,7 @@ impl From<GenerationError> for ChatError { fn from(error: GenerationError) -> Se
 /// Reused immutable assets and frozen host ceilings. This planner does not
 /// load/activate model weights or invent model/backend identity facts.
 pub struct ChatPlanner {
-    tokenizer: Arc<EmbeddedTokenizer>, encoder: SourceDocumentEncoder, controls: TemplateControlIds,
+    tokenizer: Arc<EmbeddedTokenizer>, controls: TemplateControlIds,
     eos: u32, identity: ExecutionIdentity, ceiling: TaskBudget, limits: ChatLimits,
     byte_template_digest: Sha256Digest, document_encoding: UntrustedEncoding,
 }
@@ -159,10 +159,9 @@ impl ChatPlanner {
         let assets = [PINNED_TOKENIZER_MODEL_BYTES, PINNED_ADDED_TOKENS_BYTES,
             PINNED_TOKENIZER_CONFIG_BYTES, PINNED_SPECIAL_TOKENS_MAP_BYTES].map(Sha256Digest::of_bytes);
         identity.template_digest = hash(&(CHAT_PROMPT_VERSION, exemplar, census, assets, eos))?;
-        identity.tokenizer_digest = Sha256Digest::of_bytes(PINNED_TOKENIZER_MODEL_BYTES);
-        let encoder = SourceDocumentEncoder::pinned(controls).map_err(|_| ChatError::Encoding)?;
+        identity.tokenizer_digest = assets[0];
         let byte_template_digest = identity.template_digest;
-        Ok(Self { tokenizer, encoder, controls: controls.clone(), eos, identity, ceiling, limits,
+        Ok(Self { tokenizer, controls: controls.clone(), eos, identity, ceiling, limits,
             byte_template_digest, document_encoding: UntrustedEncoding::ByteFallback })
     }
     /// Explicitly select the untrusted-message tokenization contract. The
@@ -250,31 +249,26 @@ impl ChatPlanner {
         // The same ledger covers every message in this transcript, including
         // failure; a composed caller additionally owns its enclosing allowance.
         let cap = (budget.max_input_tokens as usize).min(self.limits.generation.max_prompt_tokens);
+        let encoder = UntrustedDocumentEncoder::new(self.tokenizer.tokenizer(), &self.controls);
         for (message, slot) in messages.iter().zip(&placeholders) {
             planning_checkpoint(control)?;
             let (before, rest) = tail.split_once(slot).ok_or(ChatError::Contract("template placeholder"))?;
             let scaffold = self.tokenizer.tokenizer().encode_ids_with_options(before, EncodeOptions { add_bos: false, add_eos: false })
                 .map_err(|_| ChatError::Encoding)?;
             token_total = add_tokens(token_total, scaffold.len(), cap)?;
-            let document_ids = match encoding {
-                UntrustedEncoding::ByteFallback => {
-                    let source = self.encoder.encode(&message.content, self.limits.max_message_bytes,
-                        cap.saturating_sub(token_total)).map_err(|_| ChatError::Encoding)?;
-                    source.token_ids().to_vec()
-                }
-                policy @ UntrustedEncoding::SafeBpeV1(_) => {
-                    let encoder = UntrustedDocumentEncoder::new(self.tokenizer.tokenizer(), &self.controls);
-                    let mut cancelled = None;
-                    let encoded = encoder.encode_with_policy(message.content.as_bytes(), policy,
-                        encoding_work, &mut || {
-                            if cancelled.is_none() { cancelled = control.checkpoint(0); }
-                            cancelled.is_none()
-                        });
-                    if let Some(cause) = cancelled { return Err(GenerationError::Cancelled(cause).into()); }
-                    let source = encoded.map_err(|_| ChatError::Encoding)?;
-                    source.ids().to_vec()
-                }
-            };
+            // Byte fallback needs exactly one token per input byte. Refuse before
+            // allocating IDs when the trusted scaffold leaves too little room.
+            if matches!(encoding, UntrustedEncoding::ByteFallback)
+                && message.content.len() > cap.saturating_sub(token_total) {
+                return Err(ChatError::Encoding);
+            }
+            let mut cancelled = None;
+            let encoded = encoder.encode_with_policy(message.content.as_bytes(), encoding, encoding_work, &mut || {
+                cancelled = control.checkpoint(0);
+                cancelled.is_none()
+            });
+            if let Some(cause) = cancelled { return Err(GenerationError::Cancelled(cause).into()); }
+            let document_ids = encoded.map_err(|_| ChatError::Encoding)?.into_ids();
             token_total = add_tokens(token_total, document_ids.len(), cap)?;
             segments.push(PromptSegment::new(PromptSegmentKind::TaskInstruction, scaffold));
             segments.push(PromptSegment::new(PromptSegmentKind::Document, document_ids));

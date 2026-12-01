@@ -34,6 +34,9 @@ impl SourceDocumentEncoder {
             encoding_work: None,
         })
     }
+    /// Trusted prompt compilation and untrusted document encoding use the same
+    /// immutable vocabulary independently of each document's work allowance.
+    pub(crate) fn pinned_tokenizer(&self) -> &std::sync::Arc<EmbeddedTokenizer> { &self.tokenizer }
     /// Explicit one-request policy. Hosts admit the policy's tokenizer workspace
     /// before input/model IO; selecting it does not admit composed chunk probes.
     pub fn with_document_encoding(mut self, encoding: UntrustedEncoding) -> Result<Self, ExtractError> {

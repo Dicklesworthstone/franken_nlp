@@ -15,8 +15,10 @@ fn policy() -> UntrustedEncoding {
 }
 fn planner(policy: UntrustedEncoding) -> SourceTaskPlanner {
     let tokenizer = EmbeddedTokenizer::pinned().unwrap();
-    SourceTaskPlanner::pinned(pinned_controls::pinned().unwrap().template_controls(),
-        tokenizer.eos_token_id().unwrap()).unwrap().with_document_encoding(policy).unwrap()
+    let planner = SourceTaskPlanner::pinned(pinned_controls::pinned().unwrap().template_controls(),
+        tokenizer.eos_token_id().unwrap()).unwrap().with_document_encoding(policy).unwrap();
+    assert!(Arc::ptr_eq(&planner.tokenizer, planner.source_encoder().pinned_tokenizer()));
+    planner
 }
 fn budget() -> TaskBudget {
     TaskBudget { max_input_tokens: 8192, max_output_tokens: 512, max_output_bytes: 1 << 20,

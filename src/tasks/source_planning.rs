@@ -201,7 +201,11 @@ impl SourceTaskPlanner {
         if controls.ids().iter().any(|&id| id as usize >= NANBEIGE_VOCAB_SIZE)
             || !controls.entry(eos).is_some_and(|e| e.special)
         { return Err(SourcePlanningError::Contract("source task EOS or control census")); }
-        let tokenizer = EmbeddedTokenizer::pinned().map_err(|_| SourcePlanningError::Contract("pinned source tokenizer"))?;
+        let encoder = SourceDocumentEncoder::pinned(controls).map_err(|error| match error {
+            ExtractError::Tokenizer => SourcePlanningError::Contract("pinned source tokenizer"),
+            error => SourcePlanningError::from(error),
+        })?;
+        let tokenizer = Arc::clone(encoder.pinned_tokenizer());
         if tokenizer.eos_token_id() != Some(eos) {
             return Err(SourcePlanningError::Contract("source task EOS differs from tokenizer configuration"));
         }
@@ -221,8 +225,7 @@ impl SourceTaskPlanner {
         let template_digest = Sha256Digest::of_bytes(&canonjson::canonical_bytes(
             &(SOURCE_PROMPT_VERSION, templates, census, eos, assets)
         ).map_err(|_| SourcePlanningError::Serialization)?);
-        let encoder = SourceDocumentEncoder::pinned(controls)?;
-        Ok(Self { tokenizer: Arc::new(tokenizer), encoder, controls: Arc::new(controls.clone()), eos, template_digest,
+        Ok(Self { tokenizer, encoder, controls: Arc::new(controls.clone()), eos, template_digest,
             byte_template_digest: template_digest })
     }
     /// Select one complete source request's untrusted encoding before deriving
