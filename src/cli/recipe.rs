@@ -14,6 +14,7 @@ pub(super) fn definition() -> Command {
             .help("UTF-8 built-in recipe JSON file, or '-' for stdin"));
     Command::new("recipe").about("Compile and inspect reusable built-in NLP task recipes")
         .subcommand_required(true)
+        .subcommand(command("schema", "Emit the native JSON decoding schema for a built-in source task"))
         .subcommand(command("check", "Check the complete definition and identify the built-in task"))
         .subcommand(command("explain", "Describe the required input, decode strategy and declared task budget"))
 }
@@ -37,14 +38,16 @@ struct Report {
     explanation: Option<Explanation>,
 }
 
-fn report(source: &str, explain: bool) -> Result<Report, ErrorCode> {
+fn compile(source: &str) -> Result<CompiledBuiltinRecipe, ErrorCode> {
     // Offline validation allocates no token or model state. Runtime admission
     // compares all five axes with the actual host before lowering any document.
     let ceiling = TaskBudget { max_input_tokens: u32::MAX, max_output_tokens: u32::MAX,
         max_output_bytes: u64::MAX, max_grammar_states: u32::MAX, max_kv_bytes: u64::MAX };
     let limits = BuiltinRecipeLimits::for_cli(64 * 1024 * 1024, ceiling);
-    let recipe = CompiledBuiltinRecipe::from_json(source, limits)
-        .map_err(|_| ErrorCode::SchemaOrRecipeCompile)?;
+    CompiledBuiltinRecipe::from_json(source, limits).map_err(|_| ErrorCode::SchemaOrRecipeCompile)
+}
+
+fn report(recipe: &CompiledBuiltinRecipe, explain: bool) -> Report {
     let definition = recipe.definition();
     let explanation = explain.then(|| {
         let (input, strategy, labels, max_passages) = match &definition.task {
@@ -54,7 +57,7 @@ fn report(source: &str, explain: bool) -> Result<Report, ErrorCode> {
         };
         Explanation { input, decode_strategy: strategy, task_budget: definition.budget, labels, max_passages }
     });
-    Ok(Report { schema_version: 1, valid: true, task_spec: recipe.task().spec().identity(), explanation })
+    Report { schema_version: 1, valid: true, task_spec: recipe.task().spec().identity(), explanation }
 }
 
 pub(super) fn run(matches: &ArgMatches, input: &mut impl Read, output: &mut impl Write,
@@ -70,8 +73,16 @@ pub(super) fn run(matches: &ArgMatches, input: &mut impl Read, output: &mut impl
             TextError::InputBudget | TextError::AllocationRefused => ErrorCode::AdmissionOrResourceLimit,
             _ => ErrorCode::InputDecodeOrParse,
         })?;
-        let value = report(&source, name == "explain")?;
-        let mut bytes = canonjson::canonical_bytes(&value).map_err(|_| ErrorCode::Generic)?;
+        let recipe = compile(&source)?;
+        let mut bytes = match name {
+            "schema" => recipe.source_schema().map_err(|error| match error {
+                crate::tasks::recipe::RecipeError::WrongTask => ErrorCode::Usage,
+                _ => ErrorCode::SchemaOrRecipeCompile,
+            })?.into_bytes(),
+            "check" | "explain" => canonjson::canonical_bytes(&report(&recipe, name == "explain"))
+                .map_err(|_| ErrorCode::Generic)?,
+            _ => return Err(ErrorCode::Usage),
+        };
         bytes.push(b'\n');
         output.write_all(&bytes).and_then(|()| output.flush()).map_err(|_| ErrorCode::Generic)
     })();
@@ -79,6 +90,7 @@ pub(super) fn run(matches: &ArgMatches, input: &mut impl Read, output: &mut impl
         Ok(()) => ExitCode::SUCCESS,
         Err(code) => {
             let reason = match code {
+                ErrorCode::Usage if matches.subcommand_name() == Some("schema") => "classification uses finite label scoring and has no decoding schema",
                 ErrorCode::SchemaOrRecipeCompile => "invalid built-in recipe definition",
                 ErrorCode::AdmissionOrResourceLimit => "recipe size limit exceeded",
                 ErrorCode::InputDecodeOrParse => "recipe input could not be read as UTF-8",
@@ -116,6 +128,18 @@ mod tests {
         let (code, out, _) = call("check", RECIPE.as_bytes());
         assert_eq!(code, ExitCode::SUCCESS);
         assert!(serde_json::from_slice::<serde_json::Value>(&out).unwrap().get("explanation").is_none());
+    }
+
+    #[test]
+    fn schema_exports_the_exact_native_declaration_for_the_checked_recipe() {
+        let recipe = compile(RECIPE).unwrap();
+        let BuiltinRecipeTask::Keyphrases { options } = &recipe.definition().task else { panic!("keyphrases") };
+        let (code, out, err) = call("schema", RECIPE.as_bytes());
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        let expected = options.schema_source().unwrap();
+        assert_eq!(out, format!("{expected}\n").as_bytes());
+        crate::grammar::compile_json_schema(&expected, crate::grammar::CompileLimits::default()).unwrap();
     }
 
     #[test]

@@ -35,6 +35,18 @@ impl CompiledBuiltinRecipe {
         }
     }
 
+    /// Exact JSON declaration used by this source task's native constrained
+    /// decoder. Finite-label classification scores its label space directly.
+    pub fn source_schema(&self) -> Result<String, RecipeError> {
+        match &self.definition.task {
+            BuiltinRecipeTask::Ner { options } => options.schema_source().map_err(|_| RecipeError::InvalidDefinition),
+            BuiltinRecipeTask::Keyphrases { options } => options.schema_source().map_err(|_| RecipeError::InvalidDefinition),
+            BuiltinRecipeTask::Summarize { options } => options.schema_source().map_err(|_| RecipeError::InvalidDefinition),
+            BuiltinRecipeTask::Answer { options, .. } => options.schema_source().map_err(|_| RecipeError::InvalidDefinition),
+            BuiltinRecipeTask::Classify { .. } => Err(RecipeError::WrongTask),
+        }
+    }
+
     /// Produce the exact built-in request, without giving input any trusted
     /// prompt role. This first bounds all copied bytes and passage counts.
     /// QA's additional joined-source/manifest costs are checked by the existing

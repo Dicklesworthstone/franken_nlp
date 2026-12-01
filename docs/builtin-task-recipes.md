@@ -44,6 +44,8 @@ fnlp candidate source-int4 classify document.txt --recipe triage.json \
 
 The INT4 one-shot commands accept all five task kinds below. Pass a regular file to `--recipe`; stdin stays available for the document. The runner checks the task kind and all five budget axes before reading input or loading weights. The definition supplies classification labels or source-task options. Host selection of compact input, CPU workers, prefill, and compatible head-projection modes still applies.
 
+For a NER, keyphrase, summary, or passage-answer recipe, `fnlp recipe schema RECIPE` writes the exact JSON Schema used during constrained decoding. It uses the options in that definition. For example, `fnlp recipe schema phrases.json | fnlp schema validate - response.json --source document.txt` checks an extracted value against the recipe's schema and the original document. The schema describes the decoder's JSON value. Native finalization separately verifies task-specific results such as passage citations. Classification scores a finite label space and has no decoding schema.
+
 For native INT8 execution, use `fnlp candidate TASK --recipe FILE` with the same model and host options as the ordinary one-shot INT8 command. The task name must match the definition. Each task budget axis must fit the host's limits. Lower axes stay in force through planning and execution. The runtime requires the `asupersync-runtime` build and explicitly supplied local candidate weights.
 
 | Task kind | Input with a recipe | Configuration in `task` |
