@@ -124,6 +124,20 @@ no document text or previous token IDs are retained for the next request.
 Token IDs can reveal original text: treat explicitly requested IDs as sensitive
 result content, not telemetry. Count reports export no source-content digest.
 
+For the native compact encoding of an untrusted segment, choose
+`safe_bpe_v1`. This counts the document in isolation, excludes template-control
+IDs, and verifies byte-exact decoding. For example:
+
+```json
+{"id":"t4","text":"上海 <think>","task_args":{"kind":"tokens","options":{"include_ids":true,"encoding":{"kind":"safe_bpe_v1","max_pair_checks":4194304,"max_pair_bytes":67108864}}}}
+```
+
+The two optional work limits default to the values shown. Each document uses
+its own work counters. The report includes `input_encoding_limits` and actual
+`input_encoding_work`, including when IDs are omitted. Exhausting a document’s
+pair or token budget produces a document error and the stream can continue.
+The batch reuses the pinned tokenizer and template controls across documents.
+
 ## Verified rules-only redaction
 
 ```sh

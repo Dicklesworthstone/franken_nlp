@@ -1,19 +1,23 @@
 //! Exact tokenizer inspection with one lazy, run-owned pinned tokenizer.
-//! This is L0 inspection, NOT untrusted prompt construction. The reference BPE
-//! input cap is retained; byte fallback is explicit and never a silent repair.
+//! Supports reference BPE, byte-table IDs, and native untrusted segment encoding.
 
 use serde::{Deserialize, Serialize};
 use crate::{
-    batch::{BatchCode, BatchItemFailure},
+    batch::{BatchCode, BatchFault, BatchItemFailure},
     execution_identity::Sha256Digest,
     native_engine::decode::DecodeStepControl,
     textutil::TextBudget,
-    tokenizer::{bpe::EncodeOptions, embedded::{EmbeddedTokenizer,
+    tokenizer::{bpe::EncodeOptions, pinned_controls,
+        specials::{ArchivedControlRegistries, ControlRegistryError},
+        untrusted::{SafeBpeLimits, SafeBpeWork, UntrustedDocumentEncoder, UntrustedDocumentError, UntrustedEncoding},
+        embedded::{EmbeddedTokenizer,
         PINNED_ADDED_TOKENS_BYTES, PINNED_TOKENIZER_CONFIG_BYTES, PINNED_SPECIAL_TOKENS_MAP_BYTES}},
 };
 
 pub const REFERENCE_BPE_MAX_INPUT_BYTES: usize = crate::tokenizer::bpe::INSPECTION_MAX_BYTES;
 fn default_true() -> bool { true }
+fn default_pair_checks() -> u64 { SafeBpeLimits::DEFAULT_PAIR_CHECKS }
+fn default_pair_bytes() -> u64 { SafeBpeLimits::DEFAULT_PAIR_BYTES }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -24,8 +28,21 @@ pub enum TokenEncoding {
     },
     /// Byte-table encoding without added-token recognition or BOS/EOS.
     ByteFallback {},
+    /// Native compact encoding for one untrusted segment in isolation.
+    #[serde(rename = "safe_bpe_v1")]
+    SafeBpeV1 {
+        #[serde(default = "default_pair_checks")] max_pair_checks: u64,
+        #[serde(default = "default_pair_bytes")] max_pair_bytes: u64,
+    },
 }
 impl TokenEncoding {
+    pub(super) fn compact_limits(self, budget: TextBudget) -> Result<Option<SafeBpeLimits>, BatchFault> {
+        let Self::SafeBpeV1 { max_pair_checks, max_pair_bytes } = self else { return Ok(None) };
+        let limits = SafeBpeLimits { max_input_bytes: budget.max_input_bytes,
+            max_output_tokens: budget.max_items, max_pair_checks, max_pair_bytes };
+        limits.validate().map_err(|_| BatchCode::Planning)?;
+        Ok(Some(limits))
+    }
     fn is_byte_fallback(self) -> bool { matches!(self, Self::ByteFallback {}) }
 }
 impl Default for TokenEncoding {
@@ -41,6 +58,7 @@ pub struct TokenBatchOptions {
 }
 impl TokenBatchOptions {
     pub(super) fn admit(self, source: &str, budget: TextBudget) -> Result<(), BatchItemFailure> {
+        self.encoding.compact_limits(budget).map_err(|fault| BatchItemFailure { fault, stop: false })?;
         if source.len() > budget.max_input_bytes
             || (matches!(self.encoding, TokenEncoding::PinnedBpe { .. }) && source.len() > REFERENCE_BPE_MAX_INPUT_BYTES) {
             return Err(BatchItemFailure::reject(BatchCode::DocumentLimit));
@@ -68,6 +86,10 @@ pub(super) struct TokenReport {
     source_scalars: usize,
     count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
+    input_encoding_work: Option<SafeBpeWork>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_encoding_limits: Option<SafeBpeLimits>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     ids: Option<Vec<u32>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     byte_exact_decode_checked: Option<bool>,
@@ -75,6 +97,7 @@ pub(super) struct TokenReport {
 
 struct CachedTokenizer {
     tokenizer: EmbeddedTokenizer,
+    controls: std::sync::OnceLock<Result<ArchivedControlRegistries, ControlRegistryError>>,
     model_digest: String,
     added_digest: Sha256Digest,
     config_digest: Sha256Digest,
@@ -84,33 +107,61 @@ impl CachedTokenizer {
     fn pinned() -> Result<Self, BatchItemFailure> {
         let tokenizer = EmbeddedTokenizer::pinned()
             .map_err(|_| BatchItemFailure::fatal(BatchCode::Admission))?;
-        Ok(Self { model_digest: tokenizer.sha256_hex(), tokenizer,
+        Ok(Self { controls: Default::default(), model_digest: tokenizer.sha256_hex(), tokenizer,
             added_digest: Sha256Digest::of_bytes(PINNED_ADDED_TOKENS_BYTES),
             config_digest: Sha256Digest::of_bytes(PINNED_TOKENIZER_CONFIG_BYTES),
             specials_digest: Sha256Digest::of_bytes(PINNED_SPECIAL_TOKENS_MAP_BYTES) })
     }
-    fn inspect(&self, source: &str, options: TokenBatchOptions, budget: TextBudget) -> Result<TokenReport, BatchItemFailure> {
-        options.admit(source, budget)?;
-        let (add_bos, add_eos) = match options.encoding {
-            TokenEncoding::PinnedBpe { add_bos, add_eos } => (add_bos, add_eos),
-            TokenEncoding::ByteFallback {} => (false, false),
-        };
+    fn inspect<C: DecodeStepControl>(&self, source: &str, options: TokenBatchOptions,
+        budget: TextBudget, control: &mut C) -> Result<TokenReport, BatchItemFailure> {
         let tokenizer = self.tokenizer.tokenizer();
-        let ids = match options.encoding {
-            TokenEncoding::PinnedBpe { .. } => tokenizer.encode_ids_with_options(source, EncodeOptions { add_bos, add_eos }),
-            TokenEncoding::ByteFallback {} => tokenizer.encode_byte_fallback_only(source.as_bytes()),
-        }.map_err(|_| BatchItemFailure::fatal(BatchCode::InvalidExecution))?;
+        let compact = options.encoding.compact_limits(budget)
+            .map_err(|fault| BatchItemFailure { fault, stop: false })?;
+        let mut work = SafeBpeWork::default();
+        let (ids, profile, add_bos, add_eos) = match options.encoding {
+            TokenEncoding::PinnedBpe { add_bos, add_eos } => {
+                let ids = tokenizer.encode_ids_with_options(source, EncodeOptions { add_bos, add_eos })
+                    .map_err(|_| BatchItemFailure::fatal(BatchCode::InvalidExecution))?;
+                (ids, "pinned-sp-bpe-l0-v1", add_bos, add_eos)
+            }
+            TokenEncoding::ByteFallback {} => {
+                let ids = tokenizer.encode_byte_fallback_only(source.as_bytes())
+                    .map_err(|_| BatchItemFailure::fatal(BatchCode::InvalidExecution))?;
+                (ids, "byte-fallback-only-v1", false, false)
+            }
+            TokenEncoding::SafeBpeV1 { .. } => {
+                let limits = compact.ok_or_else(|| BatchItemFailure::fatal(BatchCode::InvalidExecution))?;
+                let controls = self.controls.get_or_init(pinned_controls::pinned).as_ref()
+                    .map_err(|_| BatchItemFailure::fatal(BatchCode::InvalidExecution))?;
+                let encoder = UntrustedDocumentEncoder::new(tokenizer, controls.template_controls());
+                let policy = UntrustedEncoding::SafeBpeV1(limits);
+                let mut cancelled = None;
+                let result = encoder.encode_with_policy(source.as_bytes(), &policy, &mut work, &mut || {
+                    cancelled = control.checkpoint(0);
+                    cancelled.is_none()
+                });
+                if let Some(cause) = cancelled {
+                    return Err(BatchItemFailure::fatal(BatchFault::cancelled(cause)));
+                }
+                let document = result.map_err(|error| match error {
+                    UntrustedDocumentError::EncodingBudget { .. } => BatchItemFailure::reject(BatchCode::Admission),
+                    UntrustedDocumentError::AllocationRefused => BatchItemFailure::reject(BatchCode::Allocation),
+                    _ => BatchItemFailure::fatal(BatchCode::InvalidExecution),
+                })?;
+                (document.into_ids(), policy.version(), false, false)
+            }
+        };
         if ids.len() > budget.max_items { return Err(BatchItemFailure::reject(BatchCode::Admission)); }
         let byte_fallback = options.encoding.is_byte_fallback();
         if byte_fallback && tokenizer.decode_bytes(&ids).ok().as_deref() != Some(source.as_bytes()) {
             return Err(BatchItemFailure::fatal(BatchCode::InvalidExecution));
         }
         Ok(TokenReport { schema_version: 1,
-            profile: if byte_fallback { "byte-fallback-only-v1" } else { "pinned-sp-bpe-l0-v1" },
+            profile, input_encoding_work: compact.map(|_| work), input_encoding_limits: compact,
             tokenizer_model_sha256: self.model_digest.clone(), added_tokens_sha256: self.added_digest,
             tokenizer_config_sha256: self.config_digest, special_tokens_map_sha256: self.specials_digest,
             add_bos, add_eos, source_bytes: source.len(), source_scalars: source.chars().count(), count: ids.len(),
-            ids: options.include_ids.then_some(ids), byte_exact_decode_checked: byte_fallback.then_some(true) })
+            ids: options.include_ids.then_some(ids), byte_exact_decode_checked: (byte_fallback || compact.is_some()).then_some(true) })
     }
 }
 
@@ -147,8 +198,8 @@ impl TokenState {
         self.ensure_loaded()?;
         super::checkpoint(control)?;
         let cached = self.cached.as_ref().ok_or_else(|| BatchItemFailure::fatal(BatchCode::InvalidExecution))?;
-        let result = cached.inspect(source, options, budget);
-        if result.as_ref().is_err_and(|error| error.stop) { self.failed = true; }
+        let result = cached.inspect(source, options, budget, control);
+        if result.as_ref().is_err_and(|error| error.stop && error.fault.code != BatchCode::Cancelled) { self.failed = true; }
         let result = result?;
         super::checkpoint(control)?;
         Ok(result)
@@ -187,6 +238,8 @@ mod tests {
             (TokenEncoding::PinnedBpe { add_bos: true, add_eos: true }, vec!["--eos"]),
             (TokenEncoding::PinnedBpe { add_bos: false, add_eos: true }, vec!["--no-bos", "--eos"]),
             (TokenEncoding::ByteFallback {}, vec!["--byte-fallback"]),
+            (TokenEncoding::SafeBpeV1 { max_pair_checks: default_pair_checks(), max_pair_bytes: default_pair_bytes() },
+                vec!["--input-encoding", "safe-bpe-v1"]),
         ] {
             for include_ids in [false, true] {
                 let mut args = vec!["tokens", "--json"]; args.extend(flags.iter().copied());
@@ -198,6 +251,51 @@ mod tests {
         }
         assert_eq!(p.tokens.loads, 1);
     }
+    #[test]
+    fn compact_work_exhaustion_is_item_local_and_invalid_limits_fail_before_loading() {
+        let mut state = TokenState::default();
+        let options = |checks| TokenBatchOptions {
+            encoding: TokenEncoding::SafeBpeV1 { max_pair_checks: checks, max_pair_bytes: default_pair_bytes() },
+            include_ids: false,
+        };
+        let budget = TextBudget::default();
+        let invalid = state.execute("hello", options(0), budget, &mut CliControl).err().unwrap();
+        assert_eq!(invalid.fault.code, BatchCode::Planning);
+        assert_eq!(state.loads, 0);
+        let exhausted = state.execute("hello world", options(1), budget, &mut CliControl).err().unwrap();
+        assert_eq!(exhausted.fault.code, BatchCode::Admission);
+        assert!(!exhausted.stop);
+        let report = state.execute("hello", options(default_pair_checks()), budget, &mut CliControl).unwrap();
+        assert_eq!(report.profile, "untrusted-safe-bpe-v1");
+        assert!(report.ids.is_none());
+        assert!(report.input_encoding_work.unwrap().pair_checks() > 0);
+        assert_eq!(state.loads, 1);
+    }
+
+    #[test]
+    fn compact_encoder_preserves_the_original_interior_stop() {
+        use crate::native_engine::decode::DecodeCancellationKind;
+        struct StopAfter(usize);
+        impl DecodeStepControl for StopAfter {
+            fn checkpoint(&mut self, _: usize) -> Option<DecodeCancellationKind> {
+                self.0 += 1;
+                (self.0 == 5).then_some(DecodeCancellationKind::Deadline)
+            }
+        }
+        let options = TokenBatchOptions {
+            encoding: TokenEncoding::SafeBpeV1 {
+                max_pair_checks: default_pair_checks(), max_pair_bytes: default_pair_bytes(),
+            },
+            include_ids: true,
+        };
+        let mut state = TokenState::default();
+        let error = state.execute(&"hello ".repeat(1024), options, TextBudget::default(),
+            &mut StopAfter(0)).err().unwrap();
+        assert!(error.stop);
+        assert_eq!(error.fault, BatchFault::cancelled(DecodeCancellationKind::Deadline));
+        assert!(!state.failed);
+    }
+
     #[test]
     fn overlong_bpe_is_rejected_before_loading_and_never_silently_falls_back() {
         let mut p = TextBatchProcessor::new(TextBatchOptions::for_task(TextBatchTask::Tokens),
@@ -269,6 +367,9 @@ mod tests {
     #[test]
     fn invalid_encoding_and_ambiguous_fallback_special_flags_are_refused() {
         for value in [json!({"encoding":{"kind":"byte_fallback","add_bos":true}}),
+            json!({"encoding":{"kind":"safe_bpe_v1","add_bos":true}}),
+            json!({"encoding":{"kind":"pinned_bpe","max_pair_checks":1}}),
+            json!({"encoding":{"kind":"byte_fallback","max_pair_bytes":100}}),
             json!({"encoding":{"kind":"approximate"}}), json!({"include_ids":true,"key":"private"})] {
             assert!(serde_json::from_value::<TokenBatchOptions>(value).is_err());
         }
