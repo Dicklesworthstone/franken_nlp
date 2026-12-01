@@ -45,6 +45,18 @@ fn tracks_frequencies(p: &GenerationOptions) -> bool {
     p.repetition_penalty_milli != 1000 || p.presence_penalty_milli != 0 || p.frequency_penalty_milli != 0
 }
 
+// Frequency penalties need the exact count. Repetition and presence penalties
+// only distinguish previously seen token IDs, including IDs in the prompt.
+fn history_words(p: &GenerationOptions) -> usize {
+    if p.frequency_penalty_milli != 0 {
+        NANBEIGE_VOCAB_SIZE
+    } else if tracks_frequencies(p) {
+        NANBEIGE_VOCAB_SIZE.div_ceil(u32::BITS as usize)
+    } else {
+        0
+    }
+}
+
 fn wide_top_k(p: &GenerationOptions) -> usize {
     match &p.sampling {
         GenerationSampling::Seeded { top_k: Some(k), .. } if *k > MAX_TOP_K => *k,
@@ -55,31 +67,33 @@ fn wide_top_k(p: &GenerationOptions) -> usize {
 /// Generation binds the complete processor policy before allocating a cursor.
 /// Raw model logits and result storage are accounted for by the native caller.
 pub(super) fn generation_workspace_bytes(p: &GenerationOptions) -> Result<u64, GenerationError> {
-    let mut per_row = if tracks_frequencies(p) { size_of::<u32>() } else { 0 };
-    if let GenerationSampling::Seeded { top_k: None, .. } = &p.sampling {
-        per_row += size_of::<NucleusToken>();
-    }
+    let history_bytes = (history_words(p) * size_of::<u32>()) as u64;
+    let nucleus_bytes = if matches!(p.sampling, GenerationSampling::Seeded { top_k: None, .. }) {
+        (NANBEIGE_VOCAB_SIZE * size_of::<NucleusToken>()) as u64
+    } else { 0 };
     // The fixed allowance covers the bounded top-k heap, ranked copy and
     // at most MAX_TOP_K conditional draw rows on the stack.
-    (NANBEIGE_VOCAB_SIZE as u64).checked_mul(per_row as u64)
+    history_bytes.checked_add(nucleus_bytes)
         .and_then(|bytes| bytes.checked_add(WideTopK::workspace_bytes(wide_top_k(p))?))
         .and_then(|bytes| bytes.checked_add(4096)).ok_or(GenerationError::Limit("sampler accounting"))
 }
 
 pub(in crate::native_engine) struct Workspace {
-    counts: Vec<u32>, nucleus_rows: Vec<NucleusToken>, nucleus_max: f32, last_selected_id: Option<u32>,
+    history: Vec<u32>, membership_only: bool,
+    nucleus_rows: Vec<NucleusToken>, nucleus_max: f32, last_selected_id: Option<u32>,
     greedy_best: Option<(u32, f32)>, bounded_top: TopK, wide_top: WideTopK,
 }
 impl Workspace {
     pub(in crate::native_engine) fn for_generation(prompt: &[u32], p: &GenerationOptions) -> Result<Self, GenerationError> {
-        let frequency_rows = if tracks_frequencies(p) { NANBEIGE_VOCAB_SIZE } else { 0 };
+        let words = history_words(p);
+        let membership_only = p.frequency_penalty_milli == 0 && words > 0;
         let sampled_rows = match &p.sampling {
             GenerationSampling::Seeded { top_k: None, .. } => NANBEIGE_VOCAB_SIZE,
             _ => 0,
         };
-        let mut counts = reserved(frequency_rows)?;
-        counts.resize(frequency_rows, 0_u32);
-        let mut result = Self { counts, nucleus_rows: reserved(sampled_rows)?, nucleus_max: f32::NEG_INFINITY,
+        let mut history = reserved(words)?;
+        history.resize(words, 0_u32);
+        let mut result = Self { history, membership_only, nucleus_rows: reserved(sampled_rows)?, nucleus_max: f32::NEG_INFINITY,
             last_selected_id: None, greedy_best: None, bounded_top: TopK::empty(),
             wide_top: WideTopK::new(wide_top_k(p)).map_err(sampler_error)? };
         for &id in prompt { result.commit(id)?; }
@@ -87,8 +101,20 @@ impl Workspace {
     }
     pub fn commit(&mut self, token: u32) -> Result<(), GenerationError> {
         if token as usize >= NANBEIGE_VOCAB_SIZE { return Err(GenerationError::InvalidLogits); }
-        let Some(count) = self.counts.get_mut(token as usize) else { return Ok(()); };
-        *count = count.checked_add(1).ok_or(GenerationError::Limit("token frequency"))?; Ok(())
+        if self.membership_only {
+            self.history[(token / u32::BITS) as usize] |= 1_u32 << (token % u32::BITS);
+        } else if let Some(count) = self.history.get_mut(token as usize) {
+            *count = count.checked_add(1).ok_or(GenerationError::Limit("token frequency"))?;
+        }
+        Ok(())
+    }
+
+    fn previous_count(&self, id: u32) -> u32 {
+        if self.membership_only {
+            (self.history[(id / u32::BITS) as usize] >> (id % u32::BITS)) & 1
+        } else {
+            self.history.get(id as usize).copied().unwrap_or(0)
+        }
     }
     pub fn select_with_control<C: DecodeStepControl + ?Sized>(&mut self, raw: &[f32],
         p: &GenerationOptions, key: StableRequestKey, sample_index: u64, step: usize,
@@ -205,7 +231,7 @@ impl Workspace {
             || (step < p.min_new_tokens as u64 && p.eos_token_ids.binary_search(&id).is_ok()) {
             return Ok(());
         }
-        let count = self.counts.get(id as usize).copied().unwrap_or(0);
+        let count = self.previous_count(id);
         let mut value = f64::from(raw_logit);
         if count > 0 {
             value = if value > 0.0 { value / repetition } else { value * repetition };
@@ -412,7 +438,7 @@ mod tests {
                 let expected = dense.select_legal(&raw, &p, key, sample, step,
                     |id| rows.binary_search(&id).is_ok()).unwrap();
                 let mut selected = Workspace::for_generation(&[2, 2, 3, 7, 7, 7, 11], &p).unwrap();
-                let capacities = (selected.nucleus_rows.capacity(), selected.counts.capacity());
+                let capacities = (selected.nucleus_rows.capacity(), selected.history.capacity());
                 selected.begin_legal_rows();
                 for ids in rows.chunks(block) {
                     let logits: Vec<_> = ids.iter().map(|&id| raw[id as usize]).collect();
@@ -425,7 +451,7 @@ mod tests {
                     assert_eq!(a.probability().to_bits(), b.probability().to_bits());
                 }
                 assert_eq!(selected.nucleus_rows.len(), dense.nucleus_rows.len());
-                assert_eq!((selected.nucleus_rows.capacity(), selected.counts.capacity()), capacities);
+                assert_eq!((selected.nucleus_rows.capacity(), selected.history.capacity()), capacities);
             } } }
         }
     }
@@ -590,7 +616,7 @@ mod tests {
         p.banned_token_ids = vec![0];
         let key = StableRequestKey::from_canonical_digest([0; 32]);
         let raw = [100.0, 3.0, 3.0, -1.0];
-        for (penalty, expected, count_rows) in [(1000, 1, 0), (2000, 2, NANBEIGE_VOCAB_SIZE)] {
+        for (penalty, expected, count_rows) in [(1000, 1, 0), (2000, 2, NANBEIGE_VOCAB_SIZE.div_ceil(32))] {
             p.repetition_penalty_milli = penalty;
             let mut workspace = Workspace::for_generation(&[1], &p).unwrap();
             let expected_bytes = (count_rows * size_of::<u32>()) as u64 + 4096;
@@ -599,8 +625,31 @@ mod tests {
             assert!(p.validate(GenerationLimits { max_sampler_bytes: expected_bytes - 1, ..Default::default() }).is_err());
             assert_eq!(workspace.select_legal(&raw, &p, key, 0, 0, |_| true).unwrap(), expected);
             assert_eq!(workspace.nucleus_rows.capacity(), 0);
-            assert_eq!(workspace.counts.len(), count_rows);
+            assert_eq!(workspace.history.len(), count_rows);
             assert!(workspace.commit(NANBEIGE_VOCAB_SIZE as u32).is_err());
+        }
+    }
+
+    #[test]
+    fn history_tracks_prompt_and_generated_tokens_at_word_and_vocabulary_boundaries() {
+        let ids = [0, 31, 32, 63, 64, NANBEIGE_VOCAB_SIZE as u32 - 1];
+        for (presence, frequency, words) in [(0, 0, 0), (-250, 0, NANBEIGE_VOCAB_SIZE.div_ceil(32)),
+            (0, 250, NANBEIGE_VOCAB_SIZE), (250, -250, NANBEIGE_VOCAB_SIZE)] {
+            let mut p = GenerationOptions::greedy(16, 100, 1);
+            p.presence_penalty_milli = presence;
+            p.frequency_penalty_milli = frequency;
+            let mut work = Workspace::for_generation(&ids[..3], &p).unwrap();
+            assert_eq!(work.history.len(), words);
+            for &id in &ids { work.commit(id).unwrap(); }
+            for (i, &id) in ids.iter().enumerate() {
+                let expected = if words == 0 { 0 } else if frequency != 0 && i < 3 { 2 } else { 1 };
+                assert_eq!(work.previous_count(id), expected);
+            }
+            for id in [2, 30, 33, 62, 65, NANBEIGE_VOCAB_SIZE as u32 - 2] {
+                assert_eq!(work.previous_count(id), 0);
+            }
+            let bytes = (words * size_of::<u32>()) as u64 + 4096;
+            assert_eq!(generation_workspace_bytes(&p).unwrap(), bytes);
         }
     }
 
