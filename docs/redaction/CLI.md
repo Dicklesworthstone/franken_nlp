@@ -18,6 +18,16 @@ people, organizations or locations. The default rules are email, phone, URL,
 IP address and Luhn-valid credit-card shapes. Dates are opt-in. The versioned
 rules do not normalize or universally catch Unicode obfuscations.
 
+Phone and payment-card rules first test the complete numeric expression. When
+that yields no selected hit, they also recognize adjacent complete fields such
+as `212-555-0199 415-555-0123` or two space-separated compact card numbers.
+An explicit second international dial prefix can separate numbers containing
+internal spaces. The fallback requires the entire expression to partition
+into complete numeric fields. Separating spaces remain in the redacted output.
+The receipt uses a new rule profile whenever phone or card detection is enabled.
+Retained jobs started with the earlier numeric policy require their original
+binary to resume with the same semantics.
+
 Add `us-ssn` to `--rules` to recognize stand-alone ASCII `AAA-GG-SSSS`
 values. For example, `--rules email,us-ssn` selects both detectors. JSON rule
 sets use `us_ssn`. The detector excludes impossible area, group, and serial

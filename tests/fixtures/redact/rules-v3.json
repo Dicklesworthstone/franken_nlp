@@ -1,0 +1,17 @@
+{
+  "profile": "ascii-contact-ip-luhn-iso-date-v3",
+  "cases": [
+    {"id":"two-hyphenated-phones","enabled":["phone"],"source":"連絡 212-555-0199  415-555-0123.","expected":[["phone","212-555-0199"],["phone","415-555-0123"]]},
+    {"id":"two-international-phones","enabled":["phone"],"source":"+1 (212) 555-0199 +44 20 7946 0958","expected":[["phone","+1 (212) 555-0199"],["phone","+44 20 7946 0958"]]},
+    {"id":"two-compact-cards","enabled":["credit_card"],"source":"4111111111111111 5555555555554444","expected":[["credit_card","4111111111111111"],["credit_card","5555555555554444"]]},
+    {"id":"card-and-phone","enabled":["credit_card","phone"],"source":"4111-1111-1111-1111 415-555-0123","expected":[["credit_card","4111-1111-1111-1111"],["phone","415-555-0123"]]},
+    {"id":"phone-only-with-card","enabled":["phone"],"source":"4111-1111-1111-1111 415-555-0123","expected":[["phone","415-555-0123"]]},
+    {"id":"date-and-phone","enabled":["phone"],"source":"2024-02-29 (415) 555-0123","expected":[["phone","(415) 555-0123"]]},
+    {"id":"keep-whole-print-card","enabled":["credit_card"],"source":"4111 1111 1111 1111","expected":[["credit_card","4111 1111 1111 1111"]]},
+    {"id":"keep-whole-international-phone","enabled":["phone"],"source":"+1 (212) 555-0199","expected":[["phone","+1 (212) 555-0199"]]},
+    {"id":"malformed-tail","enabled":["credit_card"],"source":"4111111111111111 77","expected":[]},
+    {"id":"no-substring-of-run","enabled":["credit_card","phone"],"source":"441111111111111115555555555554444","expected":[]},
+    {"id":"malformed-grouped","enabled":["credit_card"],"source":"4111 1111 1111 1112","expected":[]},
+    {"id":"identifier-boundary","enabled":["phone"],"source":"x212-555-0199 415-555-0123","expected":[]}
+  ]
+}

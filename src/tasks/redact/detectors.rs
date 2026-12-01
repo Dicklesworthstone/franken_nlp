@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::{Detection, Detector, PiiKind, RedactError};
 use crate::validation::grounded_fields::VerifiedSourceSpan;
 
-pub const RULE_PROFILE: &str = "ascii-contact-ip-luhn-iso-date-v2";
+pub const RULE_PROFILE: &str = "ascii-contact-ip-luhn-iso-date-v3";
 const MAX_DETECTIONS: usize = 16_384;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -25,12 +25,14 @@ impl Default for RuleSet {
 impl RuleSet {
     /// Keep existing policy digests and retained-job recipes reproducible.
     pub fn profile(&self) -> &'static str {
-        if self.enabled.contains(&PiiKind::Iban) {
-            "ascii-contact-ip-luhn-iso-date-ssn-iban-r103-v1"
-        } else if self.enabled.contains(&PiiKind::UsSsn) {
-            "ascii-contact-ip-luhn-iso-date-us-ssn-v1"
-        } else {
-            RULE_PROFILE
+        let numbers = self.enabled.contains(&PiiKind::Phone) || self.enabled.contains(&PiiKind::CreditCard);
+        match (self.enabled.contains(&PiiKind::Iban), self.enabled.contains(&PiiKind::UsSsn), numbers) {
+            (true, _, true) => "ascii-contact-ip-luhn-iso-date-ssn-iban-r103-v2",
+            (true, _, false) => "ascii-contact-ip-luhn-iso-date-ssn-iban-r103-v1",
+            (false, true, true) => "ascii-contact-ip-luhn-iso-date-us-ssn-v2",
+            (false, true, false) => "ascii-contact-ip-luhn-iso-date-us-ssn-v1",
+            (false, false, true) => RULE_PROFILE,
+            (false, false, false) => "ascii-contact-ip-luhn-iso-date-v2",
         }
     }
 
@@ -67,7 +69,8 @@ pub fn detect(source: &str, rules: &RuleSet, budget: RuleBudget) -> Result<Vec<D
     if source.len() > budget.max_input_bytes { return Err(RedactError::InputBudget); }
     // The opt-in IBAN recognizer can look ahead through a full print form.
     let scan_cost = if rules.enabled.contains(&PiiKind::Iban) { 112 } else { 64 };
-    let work = (source.len() as u64).checked_mul(scan_cost)
+    let numeric_cost = if rules.enabled.contains(&PiiKind::Phone) || rules.enabled.contains(&PiiKind::CreditCard) { 14 } else { 0 };
+    let work = (source.len() as u64).checked_mul(scan_cost + numeric_cost)
         .and_then(|n| n.checked_add((budget.max_detections as u64) * 64))
         .ok_or(RedactError::WorkBudget)?;
     if work > budget.max_work { return Err(RedactError::WorkBudget); }
@@ -178,27 +181,43 @@ impl Scan<'_> {
             if candidate.len() > self.budget.max_candidate_bytes { return Err(RedactError::CandidateBudget); }
             if start > 0 && (b[start-1].is_ascii_alphanumeric() || b[start-1] == b'_') { continue; }
             if end < b.len() && (b[end].is_ascii_alphanumeric() || b[end] == b'_') { continue; }
-            let count = candidate.iter().filter(|b| b.is_ascii_digit()).count();
-            let card_shape = candidate.iter().all(|b| b.is_ascii_digit() || matches!(b, b' ' | b'-'));
-            if rules.enabled.contains(&PiiKind::CreditCard) && card_shape && (13..=19).contains(&count) && luhn(candidate) {
-                self.push(start, end, PiiKind::CreditCard, Detector::CardLuhnV1)?;
-            }
-            let plus_ok = candidate.iter().enumerate().all(|(n, b)| *b != b'+' || n == 0);
-            let mut parens = 0_i32; let mut parens_ok = true;
-            for &b in candidate {
-                if b == b'(' { parens += 1; if parens > 1 { parens_ok = false; } }
-                if b == b')' { parens -= 1; if parens < 0 { parens_ok = false; } }
-            }
-            let shaped = candidate.first() == Some(&b'+') || candidate.iter().any(|b| matches!(b, b' ' | b'-' | b'(' | b')'));
-            if rules.enabled.contains(&PiiKind::Phone) && (7..=15).contains(&count) && plus_ok && parens_ok && parens == 0
-                && (shaped || count >= 10) && !iso_date(candidate) {
-                self.push(start, end, PiiKind::Phone, Detector::PhoneAsciiV1)?;
+            let shape = NumberShape::read(candidate);
+            if shape.selected(rules) {
+                self.push_number(start, end, shape, rules, false)?;
+            } else if candidate.contains(&b' ') {
+                // Try only complete partitions. A valid suffix of a malformed
+                // number is never enough to authorize a partial match.
+                for marked_only in [true, false] {
+                    let mut fields = 0;
+                    let complete = number_fields(candidate, marked_only).all(|(a, z)| {
+                        fields += 1;
+                        let field = &candidate[a..z];
+                        let shape = NumberShape::read(field);
+                        shape.phone || shape.card || iso_date(field)
+                    });
+                    if complete && fields > 1 {
+                        for (a, z) in number_fields(candidate, marked_only) {
+                            self.push_number(start + a, start + z, NumberShape::read(&candidate[a..z]), rules, true)?;
+                        }
+                        break;
+                    }
+                }
             }
         }
         Ok(())
     }
-    /// SSA's structurally possible area, group and serial ranges. Match only
-    /// the conventional hyphenated form, bounded outside ASCII identifiers.
+    fn push_number(&mut self, start: usize, end: usize, shape: NumberShape, rules: &RuleSet,
+        separated: bool) -> Result<(), RedactError> {
+        if shape.card && rules.enabled.contains(&PiiKind::CreditCard) {
+            let detector = if separated { Detector::CardSeparatedLuhnV1 } else { Detector::CardLuhnV1 };
+            self.push(start, end, PiiKind::CreditCard, detector)?;
+        }
+        if shape.phone && rules.enabled.contains(&PiiKind::Phone) {
+            let detector = if separated { Detector::PhoneSeparatedAsciiV1 } else { Detector::PhoneAsciiV1 };
+            self.push(start, end, PiiKind::Phone, detector)?;
+        }
+        Ok(())
+    }
     fn ibans(&mut self) -> Result<(), RedactError> {
         let bytes = self.source.as_bytes();
         let mut start = 0;
@@ -213,6 +232,8 @@ impl Scan<'_> {
         }
         Ok(())
     }
+    /// SSA's structurally possible area, group and serial ranges. Match only
+    /// the conventional hyphenated form, bounded outside ASCII identifiers.
     fn us_ssns(&mut self) -> Result<(), RedactError> {
         let bytes = self.source.as_bytes();
         let attached = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
@@ -268,6 +289,62 @@ impl Scan<'_> {
         Ok(detections)
     }
 }
+#[derive(Clone, Copy)]
+struct NumberShape { phone: bool, card: bool }
+
+impl NumberShape {
+    fn read(candidate: &[u8]) -> Self {
+        let count = candidate.iter().filter(|b| b.is_ascii_digit()).count();
+        if !(7..=19).contains(&count) { return Self { phone: false, card: false }; }
+        let card = (13..=19).contains(&count)
+            && candidate.iter().all(|b| b.is_ascii_digit() || matches!(b, b' ' | b'-'))
+            && luhn(candidate);
+        let mut depth = 0_i32;
+        let mut phone = count <= 15;
+        let mut shaped = candidate.first() == Some(&b'+');
+        for (i, &b) in candidate.iter().enumerate() {
+            match b {
+                b'+' if i != 0 => phone = false,
+                b'(' => { depth += 1; phone &= depth == 1; shaped = true; }
+                b')' => { depth -= 1; phone &= depth == 0; shaped = true; }
+                b' ' | b'-' => shaped = true,
+                _ => {}
+            }
+        }
+        phone &= depth == 0 && (shaped || count >= 10) && !iso_date(candidate);
+        Self { phone, card }
+    }
+
+    fn selected(self, rules: &RuleSet) -> bool {
+        (self.phone && rules.enabled.contains(&PiiKind::Phone))
+            || (self.card && rules.enabled.contains(&PiiKind::CreditCard))
+    }
+}
+
+// Explicit dial starts preserve spacing inside each international number.
+// The second partition tries independently valid whitespace-delimited fields.
+fn number_fields(bytes: &[u8], marked_only: bool) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let mut cursor = 0;
+    std::iter::from_fn(move || {
+        let start = cursor;
+        if start == bytes.len() { return None; }
+        let mut digits = 0_usize;
+        while cursor < bytes.len() {
+            if bytes[cursor] != b' ' {
+                if bytes[cursor].is_ascii_digit() { digits += 1; }
+                cursor += 1;
+                continue;
+            }
+            let end = cursor;
+            while cursor < bytes.len() && bytes[cursor] == b' ' { cursor += 1; }
+            if !marked_only || (digits >= 7 && matches!(bytes.get(cursor), Some(b'+' | b'('))) {
+                return Some((start, end));
+            }
+        }
+        Some((start, cursor))
+    })
+}
+
 fn local(b: u8) -> bool { b.is_ascii_alphanumeric() || b".!#$%&'*+-/=?^_`{|}~".contains(&b) }
 fn domain_byte(b: u8) -> bool { b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-') }
 fn ip_byte(b: u8) -> bool { b.is_ascii_hexdigit() || matches!(b, b'.' | b':') }
