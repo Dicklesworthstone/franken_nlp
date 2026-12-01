@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::tokenizer::bpe::{DecodeBytesError, SpBpeTokenizer};
 
 use super::{
-    hf_bf16_eager::{HF_BF16_EAGER_PROFILE, HfBf16EagerEngine, HfBf16EagerError},
+    hf_bf16_eager::{EagerBoundary, HF_BF16_EAGER_PROFILE, HfBf16EagerEngine, HfBf16EagerError},
     kv::KV_SLOT_COUNT,
     lmhead::NANBEIGE_VOCAB_SIZE,
 };
@@ -609,32 +609,33 @@ pub fn greedy_decode_with_hooks<D: DecodeByteDecoder, S: DecodeEventSink, C: Dec
         return Ok(output);
     }
 
-    let (mut selected, mut selected_logprob) = match prefill_last(prompt_token_ids, control, |token, last| {
+    let selection = prefill_last(prompt_token_ids, control, |token, last, position, control| {
+        let boundary = EagerBoundary::Prompt(position);
         if last {
-            greedy_decision(engine, token, params.capture_logprobs).map(Some)
+            greedy_decision(engine, token, params.capture_logprobs, boundary, control).map(Some)
         } else {
-            let _ = engine.advance_for_selection(token, false)?;
+            let _ = engine.advance_controlled(token, false, boundary, control)?;
             Ok(None)
         }
-    })? {
-        PrefillOutcome::Complete(selection) => selection.ok_or(HfBf16EagerError::EmptyLogits)?,
-        PrefillOutcome::Cancelled(kind) => {
-            output.finish_reason = DecodeFinishReason::Cancelled;
-            output.cancellation = Some(kind);
-            return Ok(output);
+    });
+    let (mut selected, mut selected_logprob) = match selection {
+        Ok(PrefillOutcome::Complete(selection)) => selection.ok_or(HfBf16EagerError::EmptyLogits)?,
+        Ok(PrefillOutcome::Cancelled(kind)) | Err(DecodeError::Engine(HfBf16EagerError::Cancelled(kind))) => {
+            return Ok(cancelled(output, kind));
         }
+        Err(error) => return Err(error),
     };
 
     let mut marker_consumed = false;
     loop {
         let token_index = output.emitted_token_ids.len();
         if let Some(cancellation) = control.checkpoint(token_index) {
-            output.finish_reason = DecodeFinishReason::Cancelled;
-            output.cancellation = Some(cancellation);
-            return Ok(output);
+            return Ok(cancelled(output, cancellation));
         }
 
-        let decoded = DecodedProposal::decode(decoder, &mut output.emitted_token_ids, selected, &mut marker_consumed)?;
+        let decoded = DecodedProposal::decode(decoder, &mut output.emitted_token_ids, selected, &mut marker_consumed);
+        if let Some(cause) = control.checkpoint(token_index) { return Ok(cancelled(output, cause)); }
+        let decoded = decoded?;
         let delta = decoded.delta(&output.decoded_bytes)?;
         if !publish_token(&mut output, params.max_output_bytes, selected, selected_logprob, delta, sink)? {
             output.finish_reason = DecodeFinishReason::Budget;
@@ -646,13 +647,23 @@ pub fn greedy_decode_with_hooks<D: DecodeByteDecoder, S: DecodeEventSink, C: Dec
             return Ok(output);
         }
 
-        (selected, selected_logprob) = greedy_decision(engine, selected, params.capture_logprobs)?;
+        let boundary = EagerBoundary::Feedback(output.emitted_token_ids.len());
+        (selected, selected_logprob) = match greedy_decision(engine, selected, params.capture_logprobs, boundary, control) {
+            Err(DecodeError::Engine(HfBf16EagerError::Cancelled(kind))) => return Ok(cancelled(output, kind)),
+            other => other?,
+        };
     }
 }
 
-fn greedy_decision(engine: &mut HfBf16EagerEngine, token: u32, capture_logprobs: bool)
-    -> Result<(u32, Option<f32>), DecodeError> {
-    let (selected, logits) = engine.advance_greedy(token, capture_logprobs)?;
+fn cancelled(mut output: DecodeOutput, cause: DecodeCancellationKind) -> DecodeOutput {
+    output.finish_reason = DecodeFinishReason::Cancelled;
+    output.cancellation = Some(cause);
+    output
+}
+
+fn greedy_decision<C: DecodeStepControl>(engine: &mut HfBf16EagerEngine, token: u32,
+    capture_logprobs: bool, boundary: EagerBoundary, control: &mut C) -> Result<(u32, Option<f32>), DecodeError> {
+    let (selected, logits) = engine.advance_greedy_with_control(token, capture_logprobs, boundary, control)?;
     let selected = checked_greedy_token(selected)?;
     let score = logits.as_deref().map(|rows| full_vocabulary_logprob(rows, selected)).transpose()?;
     Ok((selected, score))

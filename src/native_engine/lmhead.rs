@@ -30,15 +30,18 @@ pub fn greedy_argmax(logits: &[f32]) -> Option<usize> {
 }
 
 pub(crate) fn greedy_argmax_rows(logits: impl Iterator<Item = f32>) -> Option<usize> {
-    let mut best: Option<(usize, f32)> = None;
-    for (index, logit) in logits.enumerate() {
-        let replaces_best = match best {
-            None => true,
-            Some((_, current)) => logit.total_cmp(&current).is_gt(),
-        };
-        if replaces_best {
-            best = Some((index, logit));
+    let mut best = GreedyMaximum::default();
+    for (index, logit) in logits.enumerate() { best.observe(index, logit); }
+    best.token()
+}
+
+#[derive(Default)]
+pub(crate) struct GreedyMaximum(Option<(usize, f32)>);
+impl GreedyMaximum {
+    pub(crate) fn observe(&mut self, index: usize, logit: f32) {
+        if self.0.is_none_or(|(_, current)| logit.total_cmp(&current).is_gt()) {
+            self.0 = Some((index, logit));
         }
     }
-    best.map(|(index, _)| index)
+    pub(crate) fn token(self) -> Option<usize> { self.0.map(|(id, _)| id) }
 }

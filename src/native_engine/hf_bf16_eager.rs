@@ -601,7 +601,8 @@ impl HfBf16EagerEngine {
 
     /// Advance all 44 cache slots and both loop norms. Only token-selection
     /// positions need logits. Diagnostic taps are collected only by decode.
-    pub(crate) fn advance_for_selection(&mut self, token_id: u32, project: bool)
+    #[cfg(test)]
+    fn advance_for_selection(&mut self, token_id: u32, project: bool)
         -> Result<Option<Vec<f32>>, HfBf16EagerError> {
         let position = self.sequence_len()?;
         let hidden = self.forward_at(token_id, position, None)?;
@@ -617,33 +618,43 @@ impl HfBf16EagerEngine {
     /// polls from counting as new prompt or generated tokens.
     pub(crate) fn advance_controlled<C: DecodeStepControl>(&mut self, token: u32, project: bool,
         boundary: EagerBoundary, control: &mut C) -> Result<Option<Vec<f32>>, HfBf16EagerError> {
-        let position = self.sequence_len()?;
-        let mut control = EagerControl { boundary, inner: control };
-        let hidden = self.forward_at_with_control(token, position, None, &mut control)?;
-        if project {
-            Ok(Some(collect_projection(&self.weights.lm_head, &hidden, &mut control, |row| row.to_f32())?))
-        } else {
-            Ok(None)
-        }
+        self.with_controlled_hidden(token, boundary, control, |hidden, head, control| {
+            if project {
+                Ok(Some(collect_projection(head, hidden, control, |row| row.to_f32())?))
+            } else {
+                Ok(None)
+            }
+        })
     }
 
-    /// Run the raw greedy decision without L2 taps. When raw logprob is
-    /// requested the caller needs every row for the full-vocabulary normalizer.
-    /// Otherwise consume logits directly from the same ordered BF16 projection.
-    pub(crate) fn advance_greedy(&mut self, token: u32, capture_logits: bool)
+    /// Raw greedy selection retains only the maximum unless the caller needs
+    /// every row for the logprob denominator. Both paths poll the same request.
+    pub(crate) fn advance_greedy_with_control<C: DecodeStepControl>(&mut self, token: u32,
+        capture_logits: bool, boundary: EagerBoundary, control: &mut C)
         -> Result<(usize, Option<Vec<f32>>), HfBf16EagerError> {
+        self.with_controlled_hidden(token, boundary, control, |hidden, head, control| {
+            if capture_logits {
+                let logits = collect_projection(head, hidden, control, |row| row.to_f32())?;
+                let selected = greedy_argmax(&logits).ok_or(HfBf16EagerError::EmptyLogits)?;
+                return Ok((selected, Some(logits)));
+            }
+            let mut best = super::lmhead::GreedyMaximum::default();
+            if let Some(cause) = control.checkpoint(0) { return Err(HfBf16EagerError::Cancelled(cause)); }
+            visit_rows(head.projected_rows(hidden)?, control, |index, row| best.observe(index, row.to_f32()))?;
+            Ok((best.token().ok_or(HfBf16EagerError::EmptyLogits)?, None))
+        })
+    }
+
+    fn with_controlled_hidden<C: DecodeStepControl, T>(&mut self, token: u32,
+        boundary: EagerBoundary, control: &mut C,
+        select: impl FnOnce(&[Bf16], &Bf16Matrix, &mut EagerControl<'_, C>) -> Result<T, HfBf16EagerError>,
+    ) -> Result<T, HfBf16EagerError> {
         let position = self.sequence_len()?;
-        let hidden = self.forward_at(token, position, None)?;
-        let head = &self.weights.lm_head;
-        if capture_logits {
-            let logits = export_logits_f32(&hidden, head)?;
-            let token = greedy_argmax(&logits).ok_or(HfBf16EagerError::EmptyLogits)?;
-            Ok((token, Some(logits)))
-        } else {
-            let rows = head.projected_rows(&hidden)?.map(|row| row.to_f32());
-            let token = super::lmhead::greedy_argmax_rows(rows).ok_or(HfBf16EagerError::EmptyLogits)?;
-            Ok((token, None))
-        }
+        let mut control = EagerControl { boundary, inner: control };
+        let result = self.forward_at_with_control(token, position, None, &mut control)
+            .and_then(|hidden| select(&hidden, &self.weights.lm_head, &mut control));
+        if result.is_err() { self.kv_cache.discard_incomplete_forward(position); }
+        result
     }
 
     fn forward_at(&mut self, token_id: u32, position: usize, taps: Option<&mut EagerTaps>)
@@ -801,15 +812,22 @@ impl<C: DecodeStepControl> LayerExecutor<HfBf16EagerLayerWeights> for HfBf16Eage
 /// escapes cancellation. The largest matrix row is the 10,752-wide MLP down row.
 fn collect_projection<C: DecodeStepControl + ?Sized, T>(matrix: &Bf16Matrix, hidden: &[Bf16],
     control: &mut C, mut export: impl FnMut(Bf16) -> T) -> Result<Vec<T>, HfBf16EagerError> {
-    let mut rows = matrix.projected_rows(hidden)?;
-    let mut output = Vec::new();
     if let Some(cause) = control.checkpoint(0) { return Err(HfBf16EagerError::Cancelled(cause)); }
+    let rows = matrix.projected_rows(hidden)?;
+    let mut output = Vec::new();
     output.try_reserve_exact(rows.len()).map_err(|_| HfBf16EagerError::ProjectionAllocation)?;
+    visit_rows(rows, control, |_, row| output.push(export(row)))?;
+    Ok(output)
+}
+
+fn visit_rows<C: DecodeStepControl + ?Sized>(rows: impl ExactSizeIterator<Item = Bf16>,
+    control: &mut C, mut observe: impl FnMut(usize, Bf16)) -> Result<(), HfBf16EagerError> {
+    let mut rows = rows.enumerate();
     while rows.len() != 0 {
-        output.extend(rows.by_ref().take(32).map(&mut export));
+        for (index, row) in rows.by_ref().take(32) { observe(index, row); }
         if let Some(cause) = control.checkpoint(0) { return Err(HfBf16EagerError::Cancelled(cause)); }
     }
-    Ok(output)
+    Ok(())
 }
 
 fn run_hf_bf16_layer<C: DecodeStepControl + ?Sized>(
@@ -1001,6 +1019,40 @@ mod generation_forward_tests {
     }
 
     #[test]
+    fn interrupted_raw_greedy_retains_only_the_previously_completed_cache() {
+        struct Stop { polls: usize, at: usize }
+        impl DecodeStepControl for Stop {
+            fn checkpoint(&mut self, step: usize) -> Option<DecodeCancellationKind> {
+                assert_eq!(step, 1);
+                self.polls += 1;
+                (self.polls == self.at).then_some(DecodeCancellationKind::Deadline)
+            }
+        }
+
+        let mut primed = small_engine();
+        primed.decode(3).unwrap();
+        for capture in [false, true] {
+            let mut reference = primed.clone();
+            let mut count = Stop { polls: 0, at: usize::MAX };
+            let expected = reference.advance_greedy_with_control(4, capture, EagerBoundary::Feedback(1), &mut count).unwrap();
+            for at in [count.polls / 2, count.polls] {
+                let mut engine = primed.clone();
+                let mut stop = Stop { polls: 0, at };
+                assert_eq!(engine.advance_greedy_with_control(4, capture, EagerBoundary::Feedback(1), &mut stop),
+                    Err(HfBf16EagerError::Cancelled(DecodeCancellationKind::Deadline)));
+                assert!(engine.kv_cache.all_slots_have_len(1));
+                for slot in 0..KV_SLOT_COUNT {
+                    assert_eq!(engine.kv_cache.key_at(slot, 0), primed.kv_cache.key_at(slot, 0));
+                    assert_eq!(engine.kv_cache.value_at(slot, 0), primed.kv_cache.value_at(slot, 0));
+                }
+                let resumed = engine.advance_greedy_with_control(4, capture, EagerBoundary::Feedback(1),
+                    &mut candidate_scoring::Continue).unwrap();
+                assert_eq!(resumed, expected);
+            }
+        }
+    }
+
+    #[test]
     fn append_only_selection_matches_forkable_prefix_scoring_and_preserves_rewind() {
         use candidate_scoring::{EagerPrefixSession, PrefixBudget, PrefixScoringError};
         use crate::native_engine::lmhead::scoring::{CandidateLogits, ProjectionRows};
@@ -1073,8 +1125,8 @@ mod generation_forward_tests {
                 assert!(streaming.advance_for_selection(token, false).unwrap().is_none());
                 assert!(capturing.advance_for_selection(token, false).unwrap().is_none());
             } else {
-                assert_eq!(streaming.advance_greedy(token, false), Ok((expected.greedy_token, None)));
-                assert_eq!(capturing.advance_greedy(token, true), Ok((expected.greedy_token, Some(expected.logits))));
+                assert_eq!(streaming.advance_greedy_with_control(token, false, EagerBoundary::Prompt(position), &mut candidate_scoring::Continue), Ok((expected.greedy_token, None)));
+                assert_eq!(capturing.advance_greedy_with_control(token, true, EagerBoundary::Prompt(position), &mut candidate_scoring::Continue), Ok((expected.greedy_token, Some(expected.logits))));
             }
             for slot in 0..KV_SLOT_COUNT {
                 for engine in [&streaming, &capturing] {

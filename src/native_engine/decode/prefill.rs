@@ -18,19 +18,19 @@ pub(super) fn prefill_last<T, C, F>(
 ) -> Result<PrefillOutcome<T>, DecodeError>
 where
     C: DecodeStepControl,
-    F: FnMut(u32, bool) -> Result<T, DecodeError>,
+    F: FnMut(u32, bool, usize, &mut C) -> Result<T, DecodeError>,
 {
     let (&last, prefix) = tokens.split_last().ok_or(DecodeError::EmptyPrompt)?;
     for (index, &token) in prefix.iter().enumerate() {
         if let Some(kind) = control.prefill_checkpoint(index) {
             return Ok(PrefillOutcome::Cancelled(kind));
         }
-        drop(forward(token, false)?);
+        drop(forward(token, false, index, control)?);
     }
     if let Some(kind) = control.prefill_checkpoint(prefix.len()) {
         return Ok(PrefillOutcome::Cancelled(kind));
     }
-    Ok(PrefillOutcome::Complete(forward(last, true)?))
+    Ok(PrefillOutcome::Complete(forward(last, true, prefix.len(), control)?))
 }
 
 #[cfg(test)]
@@ -60,7 +60,7 @@ mod tests {
     fn intermediate_forwards_drop_before_the_next_model_call() {
         let live = Rc::new(Cell::new(0));
         let mut observed = Vec::new();
-        let result = prefill_last(&[7, 8, 9], &mut Continue, |token, last| {
+        let result = prefill_last(&[7, 8, 9], &mut Continue, |token, last, _, _| {
             assert_eq!(last, token == 9);
             assert_eq!(live.get(), 0, "previous trace/logits must already be released");
             observed.push(token);
@@ -84,7 +84,7 @@ mod tests {
                 Some(DecodeCancellationKind::Deadline)
             }
         }
-        let result = prefill_last::<(), _, _>(&[7, 8], &mut Cancel, |_, _| {
+        let result = prefill_last::<(), _, _>(&[7, 8], &mut Cancel, |_, _, _, _| {
             panic!("cancelled request must not execute the model")
         }).unwrap();
         assert!(matches!(result, PrefillOutcome::Cancelled(DecodeCancellationKind::Deadline)));
@@ -102,7 +102,7 @@ mod tests {
             }
         }
         let mut observed = Vec::new();
-        let result = prefill_last(&[7, 8, 9], &mut CancelAfterOne, |token, _| {
+        let result = prefill_last(&[7, 8, 9], &mut CancelAfterOne, |token, _, _, _| {
             observed.push(token);
             Ok(())
         }).unwrap();
@@ -113,7 +113,7 @@ mod tests {
     #[test]
     fn failed_forward_never_runs_the_suffix() {
         let mut observed = Vec::new();
-        let result = prefill_last(&[7, 8, 9], &mut Continue, |token, _| {
+        let result = prefill_last(&[7, 8, 9], &mut Continue, |token, _, _, _| {
             observed.push(token);
             if token == 8 { Err(DecodeError::ContextBudgetOverflow) } else { Ok(()) }
         });
@@ -123,13 +123,13 @@ mod tests {
 
     #[test]
     fn empty_prompt_refuses_without_model_work() {
-        let result = prefill_last::<(), _, _>(&[], &mut Continue, |_, _| panic!("empty prompt"));
+        let result = prefill_last::<(), _, _>(&[], &mut Continue, |_, _, _, _| panic!("empty prompt"));
         assert!(matches!(result, Err(DecodeError::EmptyPrompt)));
     }
 
     #[test]
     fn one_token_prompt_preserves_its_only_forward() {
-        let result = prefill_last(&[42], &mut Continue, |token, last| { assert!(last); Ok(token) }).unwrap();
+        let result = prefill_last(&[42], &mut Continue, |token, last, _, _| { assert!(last); Ok(token) }).unwrap();
         assert!(matches!(result, PrefillOutcome::Complete(42)));
     }
 

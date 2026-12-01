@@ -558,6 +558,18 @@ impl KvCache {
         }
     }
 
+    /// Roll back appends from one failed scalar forward. The sole caller had
+    /// a completed prefix of this length in all 44 slots before starting.
+    /// A cancellation can leave a different subset of slots one row ahead.
+    pub(super) fn discard_incomplete_forward(&mut self, completed_positions: usize) {
+        let keep = completed_positions * KV_ELEMENTS_PER_POSITION;
+        for slot in &mut self.slots {
+            debug_assert!(slot.keys.len() >= keep && slot.values.len() >= keep);
+            slot.keys.truncate(keep);
+            slot.values.truncate(keep);
+        }
+    }
+
     /// Number of positions written to one logical slot.
     pub fn len_for_slot(&self, slot: usize) -> Result<usize, KvCacheError> {
         self.slots
