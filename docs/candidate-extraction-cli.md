@@ -25,6 +25,49 @@ binding and prompting; it is never converted through floating-point JSON values.
 The decoder retains its 38-significant-digit decimal domain. The whole typed
 result includes the extracted JSON as a string, preserving its numeric lexemes.
 
+## Reuse one definition in multiple extracted fields
+
+Put shared schemas in the root `$defs` object. For example, both addresses in
+an invoice can use the same source-grounded city field and exact postal-code
+string.
+
+```json
+{
+  "$defs": {
+    "Address": {
+      "type": "object",
+      "properties": {
+        "city": {"type": "string", "x-fnlp-source": "verbatim"},
+        "postal_code": {"type": "string"}
+      },
+      "required": ["city", "postal_code"],
+      "additionalProperties": false
+    }
+  },
+  "type": "object",
+  "properties": {
+    "billing": {"$ref": "#/$defs/Address"},
+    "shipping": {"$ref": "#/$defs/Address"}
+  },
+  "required": ["billing", "shipping"],
+  "additionalProperties": false
+}
+```
+
+The same file works with `fnlp schema check`, `schema sample`, offline
+validation, and candidate extraction. Source evidence records the actual
+instance paths, such as `/billing/city` and `/shipping/city`. For the example
+above, pass `--source-membership` during extraction and the original document
+to offline validation.
+
+A reference occupies a complete schema node and has the form `#/$defs/NAME`.
+Names consist of ASCII letters, digits, underscores, dots, or hyphens.
+Definitions can reference other definitions. A root reference may sit beside
+the root `$defs`. Cycles, missing targets, and reference siblings fail during
+schema compilation. Resolution stays inside the supplied document. Compilation
+checks unused definitions too. Expanded schema bytes and reference traversal
+each have a cumulative ceiling equal to the schema byte cap.
+
 ## Require a minimum number of extracted items
 
 Use `minItems` and `maxItems` together for a bounded list. For example, a schema

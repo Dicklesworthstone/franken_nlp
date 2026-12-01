@@ -4,6 +4,8 @@
 //! Schema implementation.  Unsupported keywords reject at the schema
 //! boundary, before a model or tokenizer is loaded.
 
+mod local_defs;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::schema::{
@@ -335,7 +337,7 @@ pub fn compile_json_schema(
         });
     }
     let raw = parse_json(input)?;
-    let root = compile_node(&raw, "$", limits)?;
+    let root = local_defs::compile(raw, limits)?;
     let estimate = estimate_node(&root, "$", limits)?;
     preflight(estimate, limits)?;
     let automaton = build_automaton(&root, estimate)?;

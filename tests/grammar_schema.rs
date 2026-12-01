@@ -294,3 +294,71 @@ fn resource_caps_include_the_shared_accept_state_and_root_transition() {
         assert!(matches!(compile_json_schema(schema, limits), Err(SchemaError::Resource { .. })));
     }
 }
+
+#[test]
+fn local_definitions_use_the_same_grammar_and_validator_as_inline_fields() {
+    use franken_nlp::grammar::runtime::JsonProgram;
+    let schema = r##"{
+        "$defs":{
+            "count":{"type":"integer","const":9007199254740993},
+            "record":{"type":"object","properties":{"$ref":{"$ref":"#/$defs/count"}},
+                "required":["$ref"],"additionalProperties":false}
+        },
+        "type":"array","minItems":2,"maxItems":2,"items":{"$ref":"#/$defs/record"}
+    }"##;
+    let inline = r#"{"type":"array","minItems":2,"maxItems":2,"items":{
+        "type":"object","properties":{"$ref":{"type":"integer","const":9007199254740993}},
+        "required":["$ref"],"additionalProperties":false}}"#;
+    let compiled = compile(schema);
+    assert_eq!(compiled.root(), compile(inline).root());
+    assert_eq!(compiled.estimate(), compile(inline).estimate());
+    let program = JsonProgram::compile(schema, CompileLimits::default()).unwrap();
+    let valid = r#"[{"$ref":9007199254740993},{"$ref":9007199254740993}]"#;
+    assert_eq!(program.sample_json().unwrap(), valid);
+    for (value, expected) in [(valid.to_owned(), true),
+        (valid.replacen("9007199254740993", "9007199254740992", 1), false)] {
+        let mut state = program.initial_state();
+        assert_eq!(state.consume_bytes(value.as_bytes()) && state.is_accepting(), expected);
+        assert_eq!(compiled.validate_json(&value).is_ok(), expected);
+        assert_eq!(program.validate_json(&value).is_ok(), expected);
+    }
+}
+
+#[test]
+fn local_source_definitions_bind_each_instance_to_the_actual_document() {
+    use franken_nlp::grammar::runtime::JsonProgram;
+    let schema = r##"{"$defs":{
+        "place":{"type":"string","enum":["Lima","Oslo"],"x-fnlp-source":"verbatim"},
+        "pair":{"type":"array","minItems":2,"maxItems":2,"items":{"$ref":"#/$defs/place"}}
+    },"$ref":"#/$defs/pair"}"##;
+    assert!(JsonProgram::compile(schema, CompileLimits::default()).is_err());
+    let run = JsonProgram::compile_with_source(schema, "Lima", CompileLimits::default(), Default::default()).unwrap();
+    let witness = run.sample_json().unwrap();
+    assert_eq!(witness, r#"["Lima","Lima"]"#);
+    assert_eq!(run.source_fields(&witness).unwrap().len(), 2);
+    assert!(run.validate_json(r#"["Lima","Oslo"]"#).is_err());
+}
+
+#[test]
+fn local_reference_errors_and_expansion_limits_fail_before_execution() {
+    let limits = CompileLimits::default();
+    for schema in [
+        r##"{"$defs":{"a":{"$ref":"#/$defs/b"},"b":{"$ref":"#/$defs/a"}},"$ref":"#/$defs/a"}"##,
+        r##"{"$defs":{"a":{"type":"null"}},"$ref":"#/$defs/missing"}"##,
+        r##"{"$defs":{"a":{"type":"null"}},"$ref":"#/$defs/a","type":"null"}"##,
+        r##"{"$defs":{"a":{"type":"null"}},"$ref":"https://example.invalid/a"}"##,
+        r##"{"$defs":{"a":{"type":"null"}},"$ref":"#/$defs/a/type"}"##,
+        r##"{"$defs":{"unused":{"$ref":"#/$defs/unused"}},"type":"null"}"##,
+        r##"{"$defs":{"unused":{"type":"string","pattern":".*"}},"type":"null"}"##,
+    ] { assert!(compile_json_schema(schema, limits).is_err(), "{schema}"); }
+    let mut defs = serde_json::Map::new();
+    defs.insert("d0".into(), serde_json::json!({"type":"boolean"}));
+    for n in 1..14 {
+        let child = serde_json::json!({"$ref": format!("#/$defs/d{}", n-1)});
+        defs.insert(format!("d{n}"), serde_json::json!({"type":"object","additionalProperties":false,
+            "properties":{"a":child,"b":child}}));
+    }
+    let schema = serde_json::json!({"$defs":defs,"$ref":"#/$defs/d13"}).to_string();
+    let result = compile_json_schema(&schema, CompileLimits { max_schema_bytes: schema.len(), ..limits });
+    assert!(matches!(result, Err(SchemaError::Resource { .. })));
+}
