@@ -308,7 +308,7 @@ fn verify_fields<C: DecodeStepControl>(schema: &SchemaNode, value: &JsonValue, s
     path: &str, budget: &mut GroundingBudget, fields: &mut Vec<SourceFieldEvidence>, control: &mut C)
     -> Result<(), RootObjectError> {
     poll(control)?;
-    match (schema, value) {
+    match (schema.schema_for_value(matches!(value, JsonValue::Null)), value) {
         (SchemaNode::String { source: SourceAnnotation::Verbatim, .. }, JsonValue::String(text)) => {
             budget.max_fields = budget.max_fields.checked_sub(1).ok_or(RootObjectError::Limit)?;
             let spans = scan_occurrences_with_checkpoints(source, text, budget, || poll(control))

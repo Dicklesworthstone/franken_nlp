@@ -59,6 +59,8 @@ pub enum SourceAnnotation {
 /// A type-preserving v1 schema node.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SchemaNode {
+    /// A JSON Schema type pair containing null and one other supported type.
+    Nullable(Box<SchemaNode>),
     Object {
         properties: BTreeMap<String, SchemaNode>,
         required: BTreeSet<String>,
@@ -101,6 +103,19 @@ pub enum SchemaNode {
 }
 
 impl SchemaNode {
+    pub(crate) fn non_null_schema(&self) -> &Self {
+        match self { Self::Nullable(inner) => inner, _ => self }
+    }
+
+    /// Resolve a nullable wrapper without adding a JSON nesting level.
+    pub(crate) fn schema_for_value(&self, is_null: bool) -> &Self {
+        static NULL_VALUE: SchemaNode = SchemaNode::Null { allowed: None };
+        match self {
+            Self::Nullable(_) if is_null => &NULL_VALUE,
+            _ => self.non_null_schema(),
+        }
+    }
+
     pub(crate) const fn minimum_items(&self) -> usize {
         match self { Self::ArrayWithMinimum { min_items, .. } => *min_items, _ => 0 }
     }
@@ -114,6 +129,7 @@ impl SchemaNode {
 
     const fn kind_name(&self) -> &'static str {
         match self {
+            Self::Nullable(_) => "nullable",
             Self::Object { .. } => "object",
             Self::Array { .. } | Self::ArrayWithMinimum { .. } => "array",
             Self::String { .. } => "string",
@@ -131,12 +147,13 @@ impl SchemaNode {
             | Self::BoundedInteger { allowed, .. }
             | Self::Boolean { allowed }
             | Self::Null { allowed } => allowed.as_deref(),
-            Self::Object { .. } | Self::Array { .. } | Self::ArrayWithMinimum { .. } => None,
+            Self::Nullable(_) | Self::Object { .. } | Self::Array { .. } | Self::ArrayWithMinimum { .. } => None,
         }
     }
 
     fn requires_verbatim_source(&self) -> bool {
         match self {
+            Self::Nullable(inner) => inner.requires_verbatim_source(),
             Self::Object { properties, .. } => {
                 properties.values().any(Self::requires_verbatim_source)
             }
@@ -375,9 +392,18 @@ fn compile_node(
         .get("type")
         .ok_or_else(|| SchemaError::InvalidSchema {
             pointer: pointer.to_owned(),
-            reason: "every v1 schema node requires a scalar type keyword".to_owned(),
+            reason: "every schema node requires a type".to_owned(),
         })?;
-    let schema_type = parse_schema_type(type_value, &pointer_key(pointer, "type"))?;
+    let type_pointer = pointer_key(pointer, "type");
+    let (schema_type, nullable) = match type_value.as_array() {
+        None => (parse_schema_type(type_value, &type_pointer)?, false),
+        Some([a, b]) if (a.as_string() == Some("null")) != (b.as_string() == Some("null")) => {
+            let other = if a.as_string() == Some("null") { b } else { a };
+            (parse_schema_type(other, &type_pointer)?, true)
+        }
+        Some(_) => return Err(SchemaError::InvalidSchema { pointer: type_pointer,
+            reason: "type array must contain null and exactly one other supported type".to_owned() }),
+    };
     if schema_type != SchemaType::Integer {
         for key in ["minimum", "maximum"] {
             if object.contains_key(key) {
@@ -387,14 +413,26 @@ fn compile_node(
             }
         }
     }
-    let allowed = parse_scalar_constraint(object, schema_type, pointer)?;
+    let mut allowed = parse_scalar_constraint(object, schema_type, nullable, pointer)?;
+    let null_allowed = nullable && allowed.as_ref().is_none_or(|values| values.contains(&ScalarValue::Null));
+    let only_null = null_allowed && allowed.as_ref().is_some_and(|values| values.len() == 1);
+    if only_null { allowed = None; }
+    else if null_allowed && let Some(values) = &mut allowed { values.retain(|v| *v != ScalarValue::Null); }
 
+    let inner = compile_typed_node(object, pointer, limits, schema_type, allowed, null_allowed)?;
+    if only_null { Ok(SchemaNode::Null { allowed: None }) }
+    else if null_allowed && !matches!(inner, SchemaNode::Null { .. }) { Ok(SchemaNode::Nullable(Box::new(inner))) }
+    else { Ok(inner) }
+}
+
+fn compile_typed_node(object: &BTreeMap<String, JsonValue>, pointer: &str, limits: CompileLimits,
+    schema_type: SchemaType, allowed: Option<Vec<ScalarValue>>, null_allowed: bool) -> Result<SchemaNode, SchemaError> {
     match schema_type {
         SchemaType::Object => {
             reject_irrelevant(
                 object,
                 pointer,
-                &["type", "properties", "required", "additionalProperties"],
+                &["type", "properties", "required", "additionalProperties", "enum", "const"],
             )?;
             let additional_properties = object
                 .get("additionalProperties")
@@ -449,7 +487,7 @@ fn compile_node(
             })
         }
         SchemaType::Array => {
-            reject_irrelevant(object, pointer, &["type", "items", "minItems", "maxItems"])?;
+            reject_irrelevant(object, pointer, &["type", "items", "minItems", "maxItems", "enum", "const"])?;
             let item_value = object
                 .get("items")
                 .ok_or_else(|| SchemaError::InvalidSchema {
@@ -472,6 +510,7 @@ fn compile_node(
                 .map(|value| bounded_count(value, &pointer_key(pointer, "minItems"), "minItems"))
                 .transpose()?.unwrap_or(0);
             if min_items > max_items {
+                if null_allowed { return Ok(SchemaNode::Null { allowed: None }); }
                 return Err(SchemaError::InvalidSchema {
                     pointer: pointer_key(pointer, "minItems"),
                     reason: format!("minItems {min_items} exceeds effective maxItems {max_items}"),
@@ -507,6 +546,12 @@ fn compile_node(
                     });
                 }
             };
+            let mut allowed = allowed;
+            if null_allowed && let Some(values) = &mut allowed {
+                values.retain(|value| matches!(value, ScalarValue::String(s) if s.len() <= max_bytes
+                    && max_chars.is_none_or(|cap| s.chars().count() <= cap)));
+                if values.is_empty() { return Ok(SchemaNode::Null { allowed: None }); }
+            }
             if let Some(values) = &allowed {
                 for value in values {
                     let ScalarValue::String(value) = value else {
@@ -552,6 +597,7 @@ fn compile_node(
                 let minimum = endpoint("minimum", true, i64::MIN as i128)?.max(i64::MIN as i128);
                 let maximum = endpoint("maximum", false, u64::MAX as i128)?.min(u64::MAX as i128);
                 if minimum > maximum {
+                    if null_allowed { return Ok(SchemaNode::Null { allowed: None }); }
                     return Err(SchemaError::InvalidSchema { pointer: pointer.to_owned(),
                         reason: "no representable integer satisfies the declared bounds".to_owned() });
                 }
@@ -561,6 +607,7 @@ fn compile_node(
                         values.retain(|value| matches!(value, ScalarValue::Number(n) if n.integer_value()
                             .is_some_and(|i| (minimum..=maximum).contains(&i.canonical_spelling()))));
                         if values.is_empty() {
+                            if null_allowed { return Ok(SchemaNode::Null { allowed: None }); }
                             return Err(SchemaError::InvalidSchema { pointer: pointer.to_owned(),
                                 reason: "no enum/const value satisfies the integer bounds".to_owned() });
                         }
@@ -610,7 +657,7 @@ fn parse_schema_type(value: &JsonValue, pointer: &str) -> Result<SchemaType, Sch
         }),
         None => Err(SchemaError::InvalidSchema {
             pointer: pointer.to_owned(),
-            reason: "type must be one v1 type string, never a union".to_owned(),
+            reason: "type name must be a supported string".to_owned(),
         }),
     }
 }
@@ -618,6 +665,7 @@ fn parse_schema_type(value: &JsonValue, pointer: &str) -> Result<SchemaType, Sch
 fn parse_scalar_constraint(
     object: &BTreeMap<String, JsonValue>,
     schema_type: SchemaType,
+    nullable: bool,
     pointer: &str,
 ) -> Result<Option<Vec<ScalarValue>>, SchemaError> {
     if object.contains_key("enum") && object.contains_key("const") {
@@ -658,7 +706,7 @@ fn parse_scalar_constraint(
     };
 
     for value in &values {
-        if !scalar_matches_type(value, schema_type) {
+        if !(nullable && matches!(value, ScalarValue::Null)) && !scalar_matches_type(value, schema_type) {
             return Err(SchemaError::InvalidSchema {
                 pointer: pointer.to_owned(),
                 reason: format!(
@@ -840,6 +888,10 @@ fn estimate_node_inner(
         "finish transition estimate",
     )?;
     match node {
+        SchemaNode::Nullable(inner) => {
+            add_checked(&mut raw.transitions, 1, pointer, "nullable branch estimate")?;
+            Ok(4.min(estimate_node_inner(inner, pointer, raw)?))
+        }
         SchemaNode::Object {
             properties,
             required,
@@ -960,7 +1012,7 @@ fn estimate_node_inner(
                         _ => 1,
                     })
                 }
-                SchemaNode::Object { .. } | SchemaNode::Array { .. } | SchemaNode::ArrayWithMinimum { .. } => {
+                SchemaNode::Nullable(_) | SchemaNode::Object { .. } | SchemaNode::Array { .. } | SchemaNode::ArrayWithMinimum { .. } => {
                     Err(SchemaError::InvalidSchema {
                         pointer: pointer.to_owned(),
                         reason: "internal scalar-estimate type mismatch".to_owned(),
@@ -1026,6 +1078,10 @@ fn build_node(
 ) -> Result<usize, SchemaError> {
     let state = push_state(automaton, false, minimum_remaining_bytes);
     match node {
+        SchemaNode::Nullable(inner) => {
+            let child = build_node(automaton, inner, accept, 0)?;
+            automaton.transitions.push(AutomatonTransition { from: state, to: child, label: "non-null".to_owned() });
+        }
         SchemaNode::Object { properties, .. } => {
             for (name, child) in properties {
                 let child_state = build_node(automaton, child, accept, 0)?;
@@ -1098,6 +1154,9 @@ fn push_state(
 
 fn validate_node(node: &SchemaNode, value: &JsonValue, pointer: &str) -> Result<(), SchemaError> {
     match node {
+        SchemaNode::Nullable(inner) => {
+            if !matches!(value, JsonValue::Null) { validate_node(inner, value, pointer)?; }
+        }
         SchemaNode::Object {
             properties,
             required,
@@ -1255,6 +1314,10 @@ fn sample_node(node: &SchemaNode, pointer: &str, extra: &mut usize) -> Result<St
         return Ok(preferred);
     }
     match node {
+        SchemaNode::Nullable(inner) => {
+            let inner_minimum = estimate_node_inner(inner, pointer, &mut RawEstimate::default())?;
+            if inner_minimum >= 4 { Ok("null".to_owned()) } else { sample_node(inner, pointer, extra) }
+        }
         SchemaNode::Object {
             properties,
             required,

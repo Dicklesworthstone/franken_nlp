@@ -63,7 +63,7 @@ fn compile_rules<'a>(schema: &SchemaNode, rules: &'a [ClaimRule], limits: Semant
         }
         let mut node = schema;
         for step in &rule.path {
-            node = match (node, step) {
+            node = match (node.non_null_schema(), step) {
                 (SchemaNode::Object { properties, .. }, ClaimPathStep::Property(key)) => {
                     template_bytes = template_bytes.checked_add(key.len()).ok_or(SemanticError::Limit("claim_templates"))?;
                     properties.get(key).ok_or(SemanticError::Contract("claim path absent from schema"))?
@@ -73,6 +73,7 @@ fn compile_rules<'a>(schema: &SchemaNode, rules: &'a [ClaimRule], limits: Semant
             };
         }
         if template_bytes > limits.max_template_bytes { return Err(SemanticError::Limit("claim_templates")); }
+        let node = node.non_null_schema();
         if is_verbatim(node) || kind(node) != Some(rule.value_kind) {
             return Err(SemanticError::Contract("claim rule requires a matching non-verbatim scalar"));
         }
@@ -106,6 +107,7 @@ impl Walker<'_> {
     fn walk(&mut self, schema: &SchemaNode, value: &JsonValue, pointer: &str, path: &mut Vec<ClaimPathStep>) -> Result<(), SemanticError> {
         self.visited = self.visited.checked_add(1).ok_or(SemanticError::Limit("claim_walk"))?;
         if self.visited > self.limits.max_walk_nodes || path.len() > 64 { return Err(SemanticError::Limit("claim_walk")); }
+        let schema = schema.schema_for_value(matches!(value, JsonValue::Null));
         match (schema, value) {
             (SchemaNode::Object { properties, .. }, JsonValue::Object(values)) if !values.is_empty() => {
                 for (key, value) in values {

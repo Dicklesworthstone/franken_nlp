@@ -107,7 +107,7 @@ impl RootArrayUnionLimits {
 }
 pub(super) fn schema_shape(schema: &SchemaNode, depth: usize) -> Result<(), RootArrayUnionError> {
     if depth > MAX_DEPTH { return Err(RootArrayUnionError::Schema); }
-    match schema {
+    match schema.non_null_schema() {
         SchemaNode::Array { items, .. } | SchemaNode::ArrayWithMinimum { items, .. } => schema_shape(items, depth + 1)?,
         SchemaNode::Object { properties, .. } => for (key, child) in properties {
             if key.len() > MAX_KEY_BYTES { return Err(RootArrayUnionError::Schema); }

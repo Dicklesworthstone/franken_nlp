@@ -37,6 +37,7 @@ struct Property {
 
 #[derive(Clone, Debug)]
 enum Kind {
+    Nullable(usize),
     Object(Vec<Property>),
     Array { child: usize, minimum: usize, maximum: usize },
     String { max_bytes: usize, max_chars: usize, verbatim: bool },
@@ -133,6 +134,9 @@ impl JsonProgram {
         fn bytes(hash: &mut Sha256, value: &[u8]) { number(hash, value.len()); hash.update(value); }
         // Preserve the v1 sampling digest layout using the schema's length rules.
         fn lengths(hash: &mut Sha256, schema: &SchemaNode) {
+            if let SchemaNode::Nullable(inner) = schema {
+                hash.update([2]); lengths(hash, inner); return;
+            }
             let max_chars = match schema {
                 SchemaNode::String { max_chars, .. } => *max_chars,
                 _ => None,
@@ -152,6 +156,7 @@ impl JsonProgram {
         // source annotations that affect independent final validation too.
         fn declaration(hash: &mut Sha256, schema: &SchemaNode) {
             match schema {
+                SchemaNode::Nullable(inner) => { hash.update([8]); declaration(hash, inner); }
                 SchemaNode::Object { properties, required } => {
                     hash.update([0]); number(hash, properties.len()); number(hash, required.len());
                     for (key, child) in properties {
@@ -188,6 +193,7 @@ impl JsonProgram {
         for node in &self.nodes {
             number(&mut hash, node.minimum);
             match &node.kind {
+                Kind::Nullable(child) => { hash.update([7]); number(&mut hash, *child); }
                 Kind::Object(properties) => {
                     hash.update([0]); number(&mut hash, properties.len());
                     for property in properties {
@@ -246,6 +252,10 @@ impl JsonProgram {
 
     fn write_minimum(&self, node: usize, bytes: &mut Vec<u8>) -> Result<(), SchemaError> {
         match &self.nodes[node].kind {
+            Kind::Nullable(child) => {
+                if self.nodes[*child].minimum < 4 { self.write_minimum(*child, bytes)?; }
+                else { bytes.extend_from_slice(b"null"); }
+            }
             Kind::Object(properties) => {
                 bytes.push(b'{');
                 for (i, field) in properties.iter().filter(|field| field.required).enumerate() {
@@ -327,6 +337,10 @@ fn build(schema: &SchemaNode, nodes: &mut Vec<Node>,
         Kind::Literals(bytes)
     };
     let kind = match schema {
+        SchemaNode::Nullable(inner) => match build(inner, nodes, cap, depth, source, declaration_only)? {
+            Some(child) => Kind::Nullable(child),
+            None => Kind::Literals(vec![b"null".to_vec()]),
+        },
         SchemaNode::Object { properties, required } => {
             let mut fields = Vec::new();
             let mut possible = true;
@@ -397,6 +411,7 @@ fn build(schema: &SchemaNode, nodes: &mut Vec<Node>,
         },
     };
     let minimum = match &kind {
+        Kind::Nullable(child) => 4.min(nodes[*child].minimum),
         Kind::Object(fields) => {
             let required = fields.first().map_or(0, |field| field.required_suffix_bytes);
             // The opening brace takes the place of the first comma.
@@ -419,6 +434,7 @@ fn build(schema: &SchemaNode, nodes: &mut Vec<Node>,
 #[derive(Clone, Debug)]
 enum Frame<'a> {
     Value(usize),
+    NullTail(usize),
     ObjectNext { node: usize, next: usize, close: bool },
     ObjectAfter { node: usize, next: usize },
     Key { node: usize, choices: Vec<usize>, position: usize },
@@ -480,6 +496,7 @@ impl<'a> JsonState<'a> {
     fn frame_minimum(&self, frame: &Frame<'_>) -> Option<usize> {
         Some(match frame {
             Frame::Value(node) => self.program.nodes[*node].minimum,
+            Frame::NullTail(position) => 4 - position,
             Frame::ObjectAfter { node, next } => self.object_tail(*node, *next, true),
             Frame::ObjectNext { node, next, close } => {
                 let fields = self.fields(*node);
@@ -528,7 +545,17 @@ impl<'a> JsonState<'a> {
         loop {
             let Some(frame) = self.stack.pop() else { return false; };
             match frame {
+                Frame::NullTail(position) => {
+                    if b"null"[position] != byte { return false; }
+                    if position < 3 { self.stack.push(Frame::NullTail(position + 1)); }
+                    return true;
+                }
                 Frame::Value(node) => match &self.program.nodes[node].kind {
+                    Kind::Nullable(child) => {
+                        // No other JSON type starts with 'n'.
+                        if byte == b'n' { self.stack.push(Frame::NullTail(1)); return true; }
+                        self.stack.push(Frame::Value(*child));
+                    }
                     Kind::Object(_) => {
                         if byte != b'{' { return false; }
                         self.stack.push(Frame::ObjectNext { node, next: 0, close: true }); return true;
@@ -857,6 +884,78 @@ mod tests {
         for text in [r#""éa""#, "\"e\u{301}\""] { assert!(!accepts(&p, text)); assert!(p.validate_json(text).is_err()); }
         let p = JsonProgram::compile(r#"{"type":"string"}"#, CompileLimits { max_string_bytes: 1, ..CompileLimits::default() }).unwrap();
         assert!(!accepts(&p, r#""é""#));
+    }
+
+    #[test]
+    fn nullable_choice_uses_real_source_and_independent_evidence() {
+        let schema = r#"{"type":"object","additionalProperties":false,"required":["city"],"properties":{
+            "city":{"type":["string","null"],"enum":["Lima","NY",null],"x-fnlp-source":"verbatim"}}}"#;
+        let compile = |source: &str| JsonProgram::compile_with_source(schema, source,
+            CompileLimits::default(), SourceRuntimeLimits::default()).unwrap();
+        let both = compile("NY NY");
+        for value in [r#"{"city":"NY"}"#, r#"{"city":null}"#] {
+            assert!(accepts(&both, value)); both.validate_json(value).unwrap();
+        }
+        assert_eq!(both.source_fields(r#"{"city":"NY"}"#).unwrap()[0].spans.len(), 2);
+        assert!(both.source_fields(r#"{"city":null}"#).unwrap().is_empty());
+        let absent = compile("elsewhere");
+        assert_eq!(absent.sample_json().unwrap(), r#"{"city":null}"#);
+        for invalid in [r#"{"city":"NY"}"#, "{}", r#"{"city":"null"}"#] {
+            assert!(!accepts(&absent, invalid)); assert!(absent.validate_json(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn nullable_prefixes_reserve_the_chosen_branch_and_required_siblings() {
+        let schema = r#"{"type":"object","additionalProperties":false,"required":["a","b"],"properties":{
+            "a":{"type":["null","integer"],"maximum":9,"minimum":7},"b":{"type":"boolean","const":true}}}"#;
+        let values = [r#"{"a":7,"b":true}"#,r#"{"a":8,"b":true}"#,r#"{"a":9,"b":true}"#,r#"{"a":null,"b":true}"#];
+        for cap in 15..=20 {
+            let limits = CompileLimits { max_output_bytes: cap, ..CompileLimits::default() };
+            let fitting: Vec<_> = values.iter().copied().filter(|v| v.len() <= cap).collect();
+            let compiled = compile_json_schema(schema, limits);
+            let runtime = JsonProgram::compile(schema, limits);
+            if fitting.is_empty() { assert!(compiled.is_err() && runtime.is_err()); continue; }
+            let runtime = runtime.unwrap();
+            assert!(fitting.contains(&compiled.unwrap().sample_json().unwrap().as_str()));
+            assert!(fitting.contains(&runtime.sample_json().unwrap().as_str()));
+            for value in values {
+                for end in 0..=value.len() {
+                    let prefix = &value[..end];
+                    assert_eq!(runtime.initial_state().consume_bytes(prefix.as_bytes()),
+                        fitting.iter().any(|candidate| candidate.starts_with(prefix)), "{cap} {prefix}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nullable_types_intersect_scalar_constraints_and_preserve_containers() {
+        for (schema, legal, illegal) in [
+            (r#"{"type":["integer","null"],"enum":[2,null]}"#, vec!["2","null"], vec!["1","3"]),
+            (r#"{"type":["null","boolean"],"enum":[true]}"#, vec!["true"], vec!["null","false"]),
+            (r#"{"type":["integer","null"],"minimum":5,"enum":[1,null]}"#, vec!["null"], vec!["1","5"]),
+            (r#"{"type":["integer","null"],"const":null}"#, vec!["null"], vec!["1"]),
+            (r#"{"type":["string","null"],"enum":["xx",null],"maxLength":1}"#, vec!["null"], vec![r#""x""#,r#""xx""#]),
+            (r#"{"type":["string","null"],"maxLength":0}"#, vec![r#""""#,"null"], vec![r#""x""#]),
+            (r#"{"type":["null","array"],"items":{"type":"integer"},"const":null}"#, vec!["null"], vec!["[]"]),
+            (r#"{"type":["object","null"],"additionalProperties":false,"enum":[null]}"#, vec!["null"], vec!["{}"]),
+            (r#"{"type":["null","array"],"items":{"type":"integer"},"minItems":2,"maxItems":2}"#,
+                vec!["null","[1,2]"], vec!["[]","[1]"]),
+            (r#"{"type":["object","null"],"properties":{"p":{"type":"null"}},"required":["p"],"additionalProperties":false}"#,
+                vec!["null",r#"{"p":null}"#], vec!["{}",r#"{"p":2}"#]),
+        ] {
+            let runtime = program(schema);
+            let declaration = compile_json_schema(schema, CompileLimits::default()).unwrap();
+            for value in legal { assert!(accepts(&runtime, value)); runtime.validate_json(value).unwrap(); declaration.validate_json(value).unwrap(); }
+            for value in illegal { assert!(!accepts(&runtime, value)); assert!(runtime.validate_json(value).is_err()); assert!(declaration.validate_json(value).is_err()); }
+        }
+        for bad in ["[]", r#"["null","null"]"#, r#"["string","integer"]"#, r#"["string","boolean","null"]"#] {
+            assert!(JsonProgram::compile(&format!(r#"{{"type":{bad}}}"#), CompileLimits::default()).is_err());
+        }
+        let a = program(r#"{"type":["null","number"]}"#);
+        assert_eq!(a.sampling_digest(), program(r#"{"type":["number","null"]}"#).sampling_digest());
+        assert_ne!(a.sampling_digest(), program(r#"{"type":"number"}"#).sampling_digest());
     }
 
     #[test]

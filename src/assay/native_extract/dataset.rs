@@ -329,7 +329,7 @@ fn grounding_error(error: FieldGroundingError) -> AssayError {
 }
 
 fn source_field_bound(schema: &SchemaNode, cap: usize) -> usize {
-    match schema {
+    match schema.non_null_schema() {
         SchemaNode::String { source: SourceAnnotation::Verbatim, .. } => 1.min(cap),
         SchemaNode::Object { properties, .. } => properties.values().fold(0_usize,
             |count, value| count.saturating_add(source_field_bound(value, cap)).min(cap)),
@@ -344,7 +344,7 @@ fn source_field_bound(schema: &SchemaNode, cap: usize) -> usize {
 fn verify_gold(schema: &SchemaNode, value: &JsonValue, source: &str,
     verification: &mut GroundingBudget, depth: usize) -> Result<(), AssayError> {
     if depth > MAX_JSON_DEPTH { return Err(AssayError::InputLimit); }
-    match (schema, value) {
+    match (schema.schema_for_value(matches!(value, JsonValue::Null)), value) {
         (SchemaNode::String { source: SourceAnnotation::Verbatim, .. }, JsonValue::String(text)) => {
             verification.max_fields = verification.max_fields.checked_sub(1).ok_or(AssayError::InputLimit)?;
             scan_occurrences(source, text, verification).map_err(grounding_error)?;

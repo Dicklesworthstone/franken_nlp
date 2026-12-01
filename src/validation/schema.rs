@@ -201,6 +201,9 @@ fn validate_node(
     pointer: &str,
 ) -> Result<(), ValidationError> {
     match schema {
+        SchemaNode::Nullable(inner) => {
+            if matches!(value, JsonValue::Null) { Ok(()) } else { validate_node(inner, value, pointer) }
+        }
         SchemaNode::Object {
             properties,
             required,
@@ -350,7 +353,7 @@ fn collect_grounded_strings(
     pointer: &str,
     output: &mut BTreeMap<String, String>,
 ) -> Result<(), ValidationError> {
-    match (schema, value) {
+    match (schema.schema_for_value(matches!(value, JsonValue::Null)), value) {
         (SchemaNode::Object { properties, .. }, JsonValue::Object(values)) => {
             for (name, child) in values {
                 if let Some(child_schema) = properties.get(name) {

@@ -129,7 +129,7 @@ impl Verification<'_> {
         checkpoint: &mut impl FnMut() -> Result<(), E>) -> Result<(), GroundingScanError<E>> {
         checkpoint().map_err(GroundingScanError::Checkpoint)?;
         if depth > 128 { return Err(FieldGroundingError::Shape.into()); }
-        match (schema, value) {
+        match (schema.schema_for_value(matches!(value, JsonValue::Null)), value) {
             (SchemaNode::String { source: SourceAnnotation::Verbatim, .. }, JsonValue::String(text)) => {
                 self.budget.max_fields = self.budget.max_fields.checked_sub(1).ok_or(FieldGroundingError::FieldBudget)?;
                 if self.fields.is_some() {

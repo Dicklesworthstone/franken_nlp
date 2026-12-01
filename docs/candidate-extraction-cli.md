@@ -40,6 +40,22 @@ items, the decoder also checks whether the original source permits a valid
 item. Repeated items count separately. Omitting `minItems` allows an empty
 array, as does setting it to zero.
 
+## Represent a missing value explicitly
+
+A required property can use `"type":["string","null"]` when some documents
+lack the requested value. With `"x-fnlp-source":"verbatim"`, a string must occur
+in the document. A JSON `null` carries no source span. The property itself
+still has to appear in every successful result.
+
+```json
+{"type":"object","additionalProperties":false,"required":["city"],"properties":{"city":{"type":["string","null"],"enum":["Paris","Lima",null],"x-fnlp-source":"verbatim"}}}
+```
+
+For a document containing neither city, the only legal result is
+`{"city":null}`. Either order of the two type names is accepted. A nullable
+integer, number, boolean, object or array follows the same rule.
+With `enum` or `const`, only explicitly listed values are permitted.
+
 ## Extract integers within an inclusive range
 
 Use `minimum` and `maximum` on an integer field to constrain counts, ratings,
