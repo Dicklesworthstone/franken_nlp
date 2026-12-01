@@ -6,6 +6,7 @@ use crate::{error::ErrorCode, redaction_cli::RedactCommand};
 
 mod selftest;
 mod schema_validate;
+mod recipe;
 mod existing {
     include!("cli_existing.rs");
 
@@ -23,6 +24,7 @@ fn definition() -> clap::Command {
     let command = existing::definition()
         .mut_subcommand("robot", |robot| robot.subcommand(selftest::definition()))
         .subcommand(crate::redaction_cli::definition())
+        .subcommand(recipe::definition())
         .subcommands(crate::assay_cli::definitions())
         .subcommands(crate::text_cli::definitions()).subcommand(crate::text_batch::definition())
         .subcommand(candidate);
@@ -36,7 +38,7 @@ fn suppress_argument_values(args: &[OsString]) -> bool {
     // Parsing can fail on a private value or option before clap reaches
     // the task name. At that point no resolved subcommand is available.
     args.iter().skip(1).filter_map(|arg| arg.to_str()).any(|name| {
-        matches!(name, "redact" | "batch" | "job" | "candidate" | "schema")
+        matches!(name, "redact" | "batch" | "job" | "candidate" | "schema" | "recipe")
             || crate::text_cli::TextCommand::recognizes(name)
             || crate::assay_cli::AssayCommand::recognizes(name)
     })
@@ -104,6 +106,9 @@ pub fn cli_main() -> ExitCode {
     let stdin = io::stdin();
     let terminal = stdin.is_terminal();
     let mut input = stdin.lock();
+    if let Some(("recipe", matches)) = matches.subcommand() {
+        return recipe::run(matches, &mut input, &mut io::stdout().lock(), &mut io::stderr().lock());
+    }
     if let Some((name, matches)) = matches.subcommand() {
         if crate::assay_cli::AssayCommand::recognizes(name) {
             let options = match crate::assay_cli::AssayCommand::from_matches(name, matches) {
@@ -144,7 +149,7 @@ mod task_dispatch_tests {
     #[test]
     fn task_parse_failures_hide_private_values_even_before_the_task_name() {
         for name in ["eval", "calibrate", "qualify", "redact", "batch", "job", "candidate",
-            "schema", "tokens", "split", "normalize"] {
+            "schema", "recipe", "tokens", "split", "normalize"] {
             for prefix in [vec![], vec!["--private-customer-id"], vec!["private-document.txt"]] {
                 let mut args = vec![OsString::from("fnlp")];
                 args.extend(prefix.into_iter().map(OsString::from));

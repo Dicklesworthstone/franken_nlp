@@ -73,6 +73,15 @@ pub struct BuiltinRecipeLimits {
 }
 
 impl BuiltinRecipeLimits {
+    /// Shared wire limits for the command-line compiler and native one-shot runner.
+    /// Execution additionally supplies its actual host task budget.
+    pub(crate) const CLI_DEFINITION_BYTES: usize = 64 * 1024;
+
+    pub(crate) fn for_cli(max_input_bytes: usize, budget_ceiling: TaskBudget) -> Self {
+        Self { max_definition_bytes: Self::CLI_DEFINITION_BYTES, max_input_bytes,
+            max_labels: 128, max_label_id_bytes: 256, max_label_description_bytes: 4096,
+            budget_ceiling }
+    }
     fn validate(self) -> Result<(), RecipeError> {
         if !(1..=MAX_DEFINITION_BYTES).contains(&self.max_definition_bytes)
             || !(1..=MAX_INPUT_BYTES).contains(&self.max_input_bytes)
@@ -146,6 +155,17 @@ impl CompiledBuiltinRecipe {
         let value = canonjson::parse_str_with_limits(source, canonjson::ParseLimits {
             max_depth: 16, max_string_bytes: limits.max_definition_bytes,
         }).map_err(|_| RecipeError::InvalidDefinition)?;
+        // Serde also decodes positional arrays into ordinary Rust structs.
+        // Recipes declare named JSON objects at every configuration boundary.
+        if !value.is_object() || !value["budget"].is_object() || !value["task"].is_object() {
+            return Err(RecipeError::InvalidDefinition);
+        }
+        let task = &value["task"];
+        if task.get("policy").is_some_and(|v| !v.is_object())
+            || task.get("options").is_some_and(|v| !v.is_object())
+            || task.get("labels").is_some_and(|v| v.as_array().is_none_or(|rows| rows.iter().any(|v| !v.is_object()))) {
+            return Err(RecipeError::InvalidDefinition);
+        }
         let definition = serde_json::from_value(value).map_err(|_| RecipeError::InvalidDefinition)?;
         Self::compile(definition, limits)
     }
@@ -164,15 +184,16 @@ impl CompiledBuiltinRecipe {
         definition.budget.validate().map_err(|_| RecipeError::TaskBudget)?;
         if !budget_fits(definition.budget, limits.budget_ceiling) { return Err(RecipeError::TaskBudget); }
         match &definition.task {
-            BuiltinRecipeTask::Classify { labels, policy, .. } => {
+            BuiltinRecipeTask::Classify { labels, mode, policy } => {
                 if labels.is_empty() || labels.len() > limits.max_labels { return Err(RecipeError::DefinitionBudget); }
+                if *mode == ClassificationMode::Exclusive && labels.len() < 2 { return Err(RecipeError::InvalidDefinition); }
                 if policy.minimum_candidate_weight_ppm > 1_000_000 || policy.minimum_margin_ppm > 1_000_000 {
                     return Err(RecipeError::InvalidDefinition);
                 }
                 let mut ids = BTreeSet::new();
                 let mut total = definition.name.len();
                 for label in labels {
-                    if label.id.is_empty() || label.id.chars().any(char::is_control) || !ids.insert(label.id.as_str()) {
+                    if label.id.trim().is_empty() || label.id.chars().any(char::is_control) || !ids.insert(label.id.as_str()) {
                         return Err(RecipeError::InvalidDefinition);
                     }
                     if label.id.len() > limits.max_label_id_bytes || label.description.len() > limits.max_label_description_bytes {
@@ -328,6 +349,21 @@ mod tests {
         *mode = ClassificationMode::MultiLabel;
         let recipe = CompiledBuiltinRecipe::compile(definition, limits()).unwrap();
         assert_eq!(recipe.classification_request("doc").unwrap().mode, ClassificationMode::MultiLabel);
+    }
+    #[test]
+    fn positional_configurations_and_unusable_exclusive_labels_refuse() {
+        let original = serde_json::to_value(definition()).unwrap();
+        for (path, replacement) in [
+            ("/budget", json!([1024, 32, 65536, 1024, 1048576])),
+            ("/task/policy", json!([0, 0])),
+            ("/task/labels/0", json!(["urgent", "Requires action"])),
+            ("/task/labels", json!([{"id":"only","description":""}])),
+            ("/task/labels/0/id", json!("  ")),
+        ] {
+            let mut value = original.clone();
+            *value.pointer_mut(path).unwrap() = replacement;
+            assert!(CompiledBuiltinRecipe::from_json(&value.to_string(), limits()).is_err());
+        }
     }
     #[test]
     fn duplicate_and_escaped_duplicate_keys_are_refused() {
