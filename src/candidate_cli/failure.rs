@@ -41,11 +41,31 @@ impl From<HostedError> for CandidateError {
             HostedError::Chat(error) => chat(error),
             HostedError::Source(error) => source(error),
             HostedError::Extraction(error) => extraction(error),
+            HostedError::Classification(error) => {
+                use crate::tasks::classify::quantized::Int8ClassificationError as E;
+                if let Some(cause) = error.cancellation() { return Self::cancelled(cause); }
+                match error {
+                    E::Identity => Self::Identity,
+                    E::WorkBudget => Self::classified(ErrorCode::BudgetOrTimeout),
+                    E::Native(error) => native(error),
+                    _ => Self::Execution,
+                }
+            }
+            HostedError::Sentiment(error) => {
+                use crate::tasks::sentiment::quantized::Int8SentimentError as E;
+                if let Some(cause) = error.cancellation() { return Self::cancelled(cause); }
+                match error {
+                    E::Identity => Self::Identity,
+                    E::WorkBudget | E::OutputBudget => Self::classified(ErrorCode::BudgetOrTimeout),
+                    E::Allocation => Self::Memory,
+                    E::Native(error) => native(error),
+                    _ => Self::Execution,
+                }
+            }
             HostedError::Limits(_) | HostedError::Reservation(_) | HostedError::Spawn(_)
                 | HostedError::Reentrant | HostedError::MissingRuntimeContext
                 | HostedError::SingleCoordinatorRequired => Self::Memory,
-            // This adapter serves checked startup, buffered text and source
-            // tasks. Other task families retain their own typed adapters.
+            // Remaining task families retain their own typed adapters.
             _ => Self::Execution,
         }
     }
@@ -195,6 +215,9 @@ mod tests {
             let original = CandidateError::cancelled(cause);
             for error in [stopped(cause, None),
                 HostedError::Native(StrictInt8Error::Cancelled(cause)),
+                HostedError::Classification(crate::tasks::classify::quantized::Int8ClassificationError::Native(
+                    StrictInt8Error::Cancelled(cause))),
+                HostedError::Sentiment(crate::tasks::sentiment::quantized::Int8SentimentError::Cancelled(cause)),
                 HostedError::Model(CurrentCandidateInt8Error::Engine(StrictInt8Error::Cancelled(cause))),
                 HostedError::Model(CurrentCandidateInt8Error::Artifact(ArtifactBridgeError::Cancelled(cause))),
                 HostedError::Chat(Int8ChatError::Native(Int8GenerationError::Generation(GenerationError::Cancelled(cause)))),
@@ -215,6 +238,8 @@ mod tests {
         for cause in [DecodeCancellationKind::FailFast, DecodeCancellationKind::LinkedExit] {
             for (error, expected) in [
                 (HostedError::ModelIdentity, ErrorCode::ArtifactIntegrityOrFormatOrVersion),
+                (HostedError::Classification(crate::tasks::classify::quantized::Int8ClassificationError::WorkBudget), ErrorCode::BudgetOrTimeout),
+                (HostedError::Sentiment(crate::tasks::sentiment::quantized::Int8SentimentError::Allocation), ErrorCode::AdmissionOrResourceLimit),
                 (HostedError::Native(StrictInt8Error::Memory), ErrorCode::AdmissionOrResourceLimit),
                 (HostedError::Native(StrictInt8Error::Work), ErrorCode::BudgetOrTimeout),
                 (HostedError::Chat(Int8ChatError::Chat(ChatError::NoResult("private-detail"))), ErrorCode::StructuredTaskNoResult),

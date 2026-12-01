@@ -57,7 +57,8 @@ fn small_complete_work_ceiling_refuses_the_plan_without_loading_weights() {
 #[test]
 fn cancelled_preparation_never_falls_through_to_native_or_model_loading() {
     let c = command("sentiment", &[]); let request = input(&c, r#"{"document":"x"}"#);
-    assert!(matches!(prepare(&request, &facts(), &c.args, &encoding(&c), &mut Stop), Err(CandidateError::Planning)));
+    assert!(matches!(prepare(&request, &facts(), &c.args, &encoding(&c), &mut Stop),
+            Err(e) if e == CandidateError::cancelled(DecodeCancellationKind::Deadline)));
 }
 #[test]
 fn duplicate_budget_fields_are_not_a_route_around_the_host_ceiling() {
@@ -120,7 +121,7 @@ fn selected_tokenizer_limits_bind_identity_and_exhaustion_never_falls_back() {
                 Err(CandidateError::Planning)));
         }
         assert!(matches!(prepare(&request, &facts(), &first.args, &encoding(&first), &mut Stop),
-            Err(CandidateError::Planning)));
+            Err(e) if e == CandidateError::cancelled(DecodeCancellationKind::Deadline)));
     }
 }
 

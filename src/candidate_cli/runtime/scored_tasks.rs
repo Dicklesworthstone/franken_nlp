@@ -17,7 +17,7 @@ enum Prepared { Classify(PreparedInt8Classification), Sentiment(PreparedInt8Sent
 fn prepare(request: &Request, facts: &ArtifactIdentity, args: &ScoredArgs,
     encoding: &UntrustedEncoding, control: &mut impl DecodeStepControl)
     -> Result<Prepared, CandidateError> {
-    if control.prefill_checkpoint(0).is_some() { return Err(CandidateError::Planning); }
+    if let Some(cause) = control.prefill_checkpoint(0) { return Err(CandidateError::cancelled(cause)); }
     let mut identity = candidate_identity(facts)?;
     let registry = pinned_controls::pinned().map_err(|_| CandidateError::Identity)?;
     let controls = registry.template_controls();
@@ -33,7 +33,7 @@ fn prepare(request: &Request, facts: &ArtifactIdentity, args: &ScoredArgs,
             identity.tokenizer_digest = planner.tokenizer_digest();
             let context = PlanContext::new(&identity, request.budget).map_err(|_| CandidateError::Planning)?;
             let plan = planner.plan_int8_with_control(request, &context, args.classification_limits(), control)
-                .map_err(|_| CandidateError::Planning)?;
+                .map_err(|e| e.cancellation().map_or(CandidateError::Planning, CandidateError::cancelled))?;
             args.admit_plan(plan.required_context(), plan.planned_work())?;
             Prepared::Classify(plan)
         }
@@ -47,12 +47,12 @@ fn prepare(request: &Request, facts: &ArtifactIdentity, args: &ScoredArgs,
             identity.tokenizer_digest = planner.tokenizer_digest();
             let context = PlanContext::new(&identity, request.budget).map_err(|_| CandidateError::Planning)?;
             let plan = planner.plan_int8_with_control(request, &context, args.sentiment_limits(), control)
-                .map_err(|_| CandidateError::Planning)?;
+                .map_err(|e| e.cancellation().map_or(CandidateError::Planning, CandidateError::cancelled))?;
             args.admit_plan(plan.required_context(), plan.planned_work())?;
             Prepared::Sentiment(plan)
         }
     };
-    if control.prefill_checkpoint(0).is_some() { return Err(CandidateError::Planning); }
+    if let Some(cause) = control.prefill_checkpoint(0) { return Err(CandidateError::cancelled(cause)); }
     Ok(prepared)
 }
 
@@ -91,7 +91,7 @@ pub(in crate::candidate_cli) fn execute(command: ScoredCommand, common: Candidat
                 compute::Completion::Serial(match prefill {
                     Some(prefill) => session.engine.execute_int8_classify_layer_major(&model, plan, native, prefill, cancellation),
                     None => session.engine.execute_int8_classify(&model, plan, native, cancellation),
-                }.map_err(|_| CandidateError::Execution)?)
+                }.map_err(CandidateError::from)?)
             } else {
                 let kernel = crate::native_engine::simd::config::process_kernel();
                 compute::Completion::Team(match prefill {
@@ -99,7 +99,7 @@ pub(in crate::candidate_cli) fn execute(command: ScoredCommand, common: Candidat
                         &model, plan, native, kernel, limits.compute.threads, prefill, cancellation),
                     None => session.engine.execute_int8_classify_with_threads(
                         &model, plan, native, kernel, limits.compute.threads, cancellation),
-                }.map_err(|_| CandidateError::Execution)?)
+                }.map_err(CandidateError::from)?)
             };
             deliver(&session, &facts, &result, &encoding, cap, output)
         }
@@ -112,7 +112,7 @@ pub(in crate::candidate_cli) fn execute(command: ScoredCommand, common: Candidat
                 compute::Completion::Serial(match prefill {
                     Some(prefill) => session.engine.execute_int8_sentiment_layer_major(&model, plan, host, prefill, cancellation),
                     None => session.engine.execute_int8_sentiment(&model, plan, host, cancellation),
-                }.map_err(|_| CandidateError::Execution)?)
+                }.map_err(CandidateError::from)?)
             } else {
                 let kernel = crate::native_engine::simd::config::process_kernel();
                 compute::Completion::Team(match prefill {
@@ -120,7 +120,7 @@ pub(in crate::candidate_cli) fn execute(command: ScoredCommand, common: Candidat
                         &model, plan, host, kernel, limits.compute.threads, prefill, cancellation),
                     None => session.engine.execute_int8_sentiment_with_threads(
                         &model, plan, host, kernel, limits.compute.threads, cancellation),
-                }.map_err(|_| CandidateError::Execution)?)
+                }.map_err(CandidateError::from)?)
             };
             deliver(&session, &facts, &result, &encoding, cap, output)
         }
