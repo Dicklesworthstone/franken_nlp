@@ -57,6 +57,12 @@ fn history_words(p: &GenerationOptions) -> usize {
     }
 }
 
+/// No policy transformation can affect the raw greedy winner at this step.
+pub(super) fn neutral_greedy(p: &GenerationOptions, step: usize) -> bool {
+    matches!(p.sampling, GenerationSampling::Greedy) && step >= p.min_new_tokens
+        && p.banned_token_ids.is_empty() && p.logit_bias_milli.is_empty() && !tracks_frequencies(p)
+}
+
 fn wide_top_k(p: &GenerationOptions) -> usize {
     match &p.sampling {
         GenerationSampling::Seeded { top_k: Some(k), .. } if *k > MAX_TOP_K => *k,
@@ -122,9 +128,7 @@ impl Workspace {
         if raw.len() != NANBEIGE_VOCAB_SIZE { return Err(GenerationError::InvalidLogits); }
         // At a neutral greedy step the raw maximum is already the full decision,
         // including the first-ID tie policy for +0.0 and -0.0.
-        let (selected, maximum) = if matches!(p.sampling, GenerationSampling::Greedy)
-            && step >= p.min_new_tokens && p.banned_token_ids.is_empty()
-            && p.logit_bias_milli.is_empty() && !tracks_frequencies(p) {
+        let (selected, maximum) = if neutral_greedy(p, step) {
             let mut best = (0_u32, f32::NEG_INFINITY);
             for (block, rows) in raw.chunks(SAMPLING_CHECKPOINT_STRIDE).enumerate() {
                 checkpoint(control, step)?;

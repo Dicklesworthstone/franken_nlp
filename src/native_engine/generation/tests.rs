@@ -9,7 +9,7 @@ impl GenerationPlan {
         &self, decoder: &D, request_seq: u64, sink: &mut S, control: &mut C, mut forward: F,
     ) -> Result<GeneratedSequence, GenerationError> {
         self.run_with_projection(decoder, request_seq, sink, control, |token, project, _, _| {
-            Ok(project.then_some(forward(token)?))
+            Ok(project.then_some(GenerationProjection::Dense(forward(token)?)))
         })
     }
 }
@@ -98,6 +98,49 @@ fn eos_is_scored_but_not_decoded_or_fed_back() {
     assert_eq!(out.native_work.forward_positions, 3); assert_eq!(sink.0[1].decoded_bytes, b"");
     assert_eq!(sink.0.iter().flat_map(|e| e.decoded_bytes.iter().copied()).collect::<Vec<_>>(), out.content_bytes);
 }
+#[test]
+fn a_projected_winner_cannot_skip_scores_minimum_eos_or_processors() {
+    let mut options = GenerationOptions::greedy(3, 16, 0);
+    for variant in 0..6 {
+        match variant {
+            0 => options.capture_logprobs = true,
+            1 => options.min_new_tokens = 1,
+            2 => options.banned_token_ids.push(1),
+            3 => { options.logit_bias_milli.insert(1, 100); }
+            4 => options.presence_penalty_milli = 10,
+            _ => options.sampling = GenerationSampling::Seeded { effective_seed: [3; 32],
+                temperature_milli: 1000, top_k: Some(20), top_p_ppm: 950_000 },
+        }
+        let p = plan(options);
+        let mut sink = Sink::default();
+        let result = p.run_with_projection(&Decoder, 1, &mut sink, &mut Continue, |_, project, _, _| {
+            Ok(project.then_some(GenerationProjection::Greedy(0)))
+        });
+        assert!(matches!(result, Err(GenerationError::Contract(_))));
+        assert!(sink.0.is_empty());
+        options = GenerationOptions::greedy(3, 16, 0);
+    }
+}
+
+#[test]
+fn fused_and_dense_greedy_publish_identical_stops_events_and_work() {
+    for (byte_cap, ids) in [(1, [2, 3, 0]), (16, [2, 0, 0]), (16, [2, 3, 1])] {
+        let p = plan(GenerationOptions::greedy(3, byte_cap, 0));
+        let run = |streamed, sink: &mut Sink| {
+            let mut ids = ids.into_iter();
+            p.run_with_projection(&Decoder, 9, sink, &mut Continue, |_, project, _, _| {
+                Ok(project.then(|| {
+                    let id = ids.next().unwrap();
+                    if streamed { GenerationProjection::Greedy(id) } else { GenerationProjection::Dense(row(id as usize)) }
+                }))
+            }).unwrap()
+        };
+        let (mut dense, mut fused) = (Sink::default(), Sink::default());
+        assert!(run(false, &mut dense) == run(true, &mut fused));
+        assert_eq!(dense.0, fused.0);
+    }
+}
+
 #[test]
 fn byte_limit_refuses_pending_token_and_does_not_deliver_it() {
     let p = plan(GenerationOptions::greedy(4, 1, 0)); let mut sink = Sink::default(); let mut calls = 0;
@@ -481,7 +524,7 @@ fn eager_generation_charges_and_requests_only_selection_heads() {
         let mut calls = Vec::new();
         let output = plan.run_with_projection(&Decoder, 1, &mut Discard, &mut Continue, |token, project, _, _| {
             calls.push((token, project));
-            Ok(project.then(|| row(1)))
+            Ok(project.then(|| GenerationProjection::Dense(row(1))))
         }).unwrap();
         let mut expected: Vec<_> = prompt.iter().enumerate()
             .map(|(index, &token)| (token, index + 1 == prompt.len())).collect();

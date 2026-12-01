@@ -66,6 +66,25 @@ impl<'a> Cursor<'a> {
         checkpoint(control, index)?;
         let (selected, score) = self.workspace.select_with_control(logits, p, self.plan.key,
             self.plan.sample_index, index, control)?;
+        self.emit_selected(selected, score, decoder, sink, control)
+    }
+
+    pub(super) fn emit_projected_greedy<D: DecodeByteDecoder, S: DecodeEventSink, C: DecodeStepControl>(
+        &mut self, selected: u32, decoder: &D, sink: &mut S, control: &mut C) -> Result<(), GenerationError> {
+        let index = self.output.token_ids.len();
+        let p = &self.plan.options;
+        if self.done || !self.awaiting_selection || selected as usize >= NANBEIGE_VOCAB_SIZE
+            || p.capture_logprobs || !policy::neutral_greedy(p, index) {
+            return Err(GenerationError::Contract("ineligible projected greedy decision"));
+        }
+        checkpoint(control, index)?;
+        self.emit_selected(selected, None, decoder, sink, control)
+    }
+
+    fn emit_selected<D: DecodeByteDecoder, S: DecodeEventSink, C: DecodeStepControl>(&mut self,
+        selected: u32, score: Option<f32>, decoder: &D, sink: &mut S, control: &mut C) -> Result<(), GenerationError> {
+        let p = &self.plan.options;
+        let index = self.output.token_ids.len();
         if matches!(&p.sampling, GenerationSampling::Seeded { .. }) { self.output.native_work.sampled_steps += 1; }
         let eos = p.eos_token_ids.binary_search(&selected).is_ok();
         let mut marker_consumed = self.marker_consumed;

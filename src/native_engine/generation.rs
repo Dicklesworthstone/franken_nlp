@@ -291,16 +291,21 @@ impl GenerationPlan {
         self.preflight_eager(admitted, engine, budget)?;
         let guard = ClearCache(engine);
         self.run_with_projection(decoder, request_seq, sink, control, |token, project, boundary, control| {
-            guard.0.advance_controlled(token, project, boundary, control).map_err(|error| match error {
-                HfBf16EagerError::Cancelled(cause) => GenerationError::Cancelled(cause),
-                other => GenerationError::Engine(other),
-            })
+            let step = match boundary { EagerBoundary::Prompt(_) => 0, EagerBoundary::Feedback(step) => step };
+            if project && !self.options.capture_logprobs && policy::neutral_greedy(&self.options, step) {
+                let selected = guard.0.advance_finite_greedy(token, NANBEIGE_VOCAB_SIZE, boundary, control)
+                    .map_err(eager_error)?.ok_or(GenerationError::InvalidLogits)?;
+                Ok(Some(GenerationProjection::Greedy(selected)))
+            } else {
+                let logits = guard.0.advance_controlled(token, project, boundary, control).map_err(eager_error)?;
+                Ok(logits.map(GenerationProjection::Dense))
+            }
         })
     }
 
-    /// Every position advances KV. Request a full head only at selection.
+    /// Every position advances KV. Only selection positions project the vocabulary.
     fn run_with_projection<D: DecodeByteDecoder, S: DecodeEventSink, C: DecodeStepControl,
-        F: FnMut(u32, bool, EagerBoundary, &mut C) -> Result<Option<Vec<f32>>, GenerationError>>(
+        F: FnMut(u32, bool, EagerBoundary, &mut C) -> Result<Option<GenerationProjection>, GenerationError>>(
         &self, decoder: &D, request_seq: u64, sink: &mut S, control: &mut C, mut forward: F,
     ) -> Result<GeneratedSequence, GenerationError> {
         let mut row = cursor::Cursor::new(self, request_seq, GENERATION_VERSION)?;
@@ -317,13 +322,27 @@ impl GenerationPlan {
                 return Err(GenerationError::Contract("unexpected projection at cursor position"));
             }
             row.record_forward(needs_selection)?;
-            if let Some(logits) = logits {
-                row.emit_next(&logits, decoder, sink, control)?;
+            match logits {
+                Some(GenerationProjection::Dense(logits)) => row.emit_next(&logits, decoder, sink, control)?,
+                Some(GenerationProjection::Greedy(id)) => row.emit_projected_greedy(id, decoder, sink, control)?,
+                None => {}
             }
         }
         row.finish()
     }
 }
+enum GenerationProjection {
+    Dense(Vec<f32>),
+    Greedy(u32),
+}
+
+fn eager_error(error: HfBf16EagerError) -> GenerationError {
+    match error {
+        HfBf16EagerError::Cancelled(cause) => GenerationError::Cancelled(cause),
+        other => GenerationError::Engine(other),
+    }
+}
+
 fn checkpoint<C: DecodeStepControl + ?Sized>(control: &mut C, index: usize) -> Result<(), GenerationError> {
     match control.checkpoint(index) { Some(cause) => Err(GenerationError::Cancelled(cause)), None => Ok(()) }
 }

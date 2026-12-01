@@ -627,6 +627,16 @@ impl HfBf16EagerEngine {
         })
     }
 
+    /// Ordered-generation greedy projection. A non-finite row or unexpected
+    /// vocabulary width rejects the whole head. Equal signed zeros retain
+    /// the first token ID just like the ordered generation processors.
+    pub(crate) fn advance_finite_greedy<C: DecodeStepControl>(&mut self, token: u32, width: usize,
+        boundary: EagerBoundary, control: &mut C) -> Result<Option<u32>, HfBf16EagerError> {
+        self.with_controlled_hidden(token, boundary, control, |hidden, head, control| {
+            finite_greedy_rows(head.projected_rows(hidden)?, width, control)
+        })
+    }
+
     /// Raw greedy selection retains only the maximum unless the caller needs
     /// every row for the logprob denominator. Both paths poll the same request.
     pub(crate) fn advance_greedy_with_control<C: DecodeStepControl>(&mut self, token: u32,
@@ -818,6 +828,21 @@ fn collect_projection<C: DecodeStepControl + ?Sized, T>(matrix: &Bf16Matrix, hid
     output.try_reserve_exact(rows.len()).map_err(|_| HfBf16EagerError::ProjectionAllocation)?;
     visit_rows(rows, control, |_, row| output.push(export(row)))?;
     Ok(output)
+}
+
+fn finite_greedy_rows<C: DecodeStepControl + ?Sized>(rows: impl ExactSizeIterator<Item = Bf16>,
+    width: usize, control: &mut C) -> Result<Option<u32>, HfBf16EagerError> {
+    if let Some(cause) = control.checkpoint(0) { return Err(HfBf16EagerError::Cancelled(cause)); }
+    if rows.len() != width || width == 0 || u32::try_from(width - 1).is_err() { return Ok(None); }
+    let mut valid = true;
+    let mut selected = 0;
+    let mut maximum = f32::NEG_INFINITY;
+    visit_rows(rows, control, |index, row| {
+        let value = row.to_f32();
+        valid &= value.is_finite();
+        if value > maximum { maximum = value; selected = index as u32; }
+    })?;
+    Ok(valid.then_some(selected))
 }
 
 fn visit_rows<C: DecodeStepControl + ?Sized>(rows: impl ExactSizeIterator<Item = Bf16>,
@@ -1110,6 +1135,63 @@ mod generation_forward_tests {
             for slot in 0..KV_SLOT_COUNT {
                 assert_eq!(engine.kv_cache.key_at(slot, position), reference.kv_cache.key_at(slot, position));
                 assert_eq!(engine.kv_cache.value_at(slot, position), reference.kv_cache.value_at(slot, position));
+            }
+        }
+    }
+
+    #[test]
+    fn finite_generation_head_rejects_a_bad_tail_and_keeps_first_equal_zero() {
+        let score = |values: &[f32], width| {
+            finite_greedy_rows(values.iter().copied().map(Bf16::from_f32), width, &mut candidate_scoring::Continue).unwrap()
+        };
+        assert_eq!(score(&[-1.0, -0.0, 0.0], 3), Some(1));
+        assert_eq!(score(&[1.0, 2.0], 3), None);
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(score(&[3.0, 2.0, value], 3), None);
+        }
+    }
+
+    #[test]
+    fn finite_generation_head_preserves_prefill_kv_and_rolls_back_interrupted_feedback() {
+        struct Stop { at: usize, polls: usize }
+        impl DecodeStepControl for Stop {
+            fn checkpoint(&mut self, step: usize) -> Option<DecodeCancellationKind> {
+                assert_eq!(step, 1);
+                self.polls += 1;
+                (self.polls == self.at).then_some(DecodeCancellationKind::User)
+            }
+        }
+        let mut dense = small_engine();
+        let mut streamed = dense.clone();
+        let mut feedback_start = None;
+        let mut polls = 0;
+        for (position, token) in [2, 4, 3].into_iter().enumerate() {
+            let logits = dense.decode(token).unwrap().logits;
+            let expected = logits.iter().enumerate().fold((0, f32::NEG_INFINITY), |best, (id, &x)| {
+                if x > best.1 { (id as u32, x) } else { best }
+            }).0;
+            if position < 2 {
+                assert_eq!(streamed.advance_finite_greedy(token, 7, EagerBoundary::Prompt(position),
+                    &mut candidate_scoring::Continue), Ok(Some(expected)));
+            } else {
+                feedback_start = Some(streamed.clone());
+                let mut count = Stop { at: usize::MAX, polls: 0 };
+                assert_eq!(streamed.advance_finite_greedy(token, 7, EagerBoundary::Feedback(1), &mut count), Ok(Some(expected)));
+                polls = count.polls;
+            }
+            for slot in 0..KV_SLOT_COUNT {
+                assert_eq!(dense.kv_cache.key_at(slot, position), streamed.kv_cache.key_at(slot, position));
+                assert_eq!(dense.kv_cache.value_at(slot, position), streamed.kv_cache.value_at(slot, position));
+            }
+        }
+        let mut interrupted = feedback_start.unwrap();
+        assert_eq!(interrupted.advance_finite_greedy(3, 7, EagerBoundary::Feedback(1), &mut Stop { at: polls, polls: 0 }),
+            Err(HfBf16EagerError::Cancelled(DecodeCancellationKind::User)));
+        assert!(interrupted.kv_cache.all_slots_have_len(2));
+        for slot in 0..KV_SLOT_COUNT {
+            for position in 0..2 {
+                assert_eq!(interrupted.kv_cache.key_at(slot, position), dense.kv_cache.key_at(slot, position));
+                assert_eq!(interrupted.kv_cache.value_at(slot, position), dense.kv_cache.value_at(slot, position));
             }
         }
     }
