@@ -137,6 +137,10 @@ its own work counters. The report includes `input_encoding_limits` and actual
 `input_encoding_work`, including when IDs are omitted. Exhausting a document’s
 pair or token budget produces a document error and the stream can continue.
 The batch reuses the pinned tokenizer and template controls across documents.
+When comparing complete JSON reports, match the input byte and output token
+ceilings as well as the pair-work limits. The standalone `tokens` command uses
+a 65,536-byte input ceiling by default. Two successful runs with different
+ceilings can return identical token IDs and different limit metadata.
 
 ## Verified rules-only redaction
 

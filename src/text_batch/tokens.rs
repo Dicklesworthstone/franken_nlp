@@ -230,7 +230,10 @@ mod tests {
     }
     #[test]
     fn all_encoding_modes_match_single_document_reports_exactly() {
-        let mut p = processor();
+        // Compact reports include the declared input ceiling. Match the
+        // standalone command's 64 KiB budget before comparing envelopes.
+        let budget = TextBudget { max_input_bytes: REFERENCE_BPE_MAX_INPUT_BYTES, ..TextBudget::default() };
+        let mut p = TextBatchProcessor::new(TextBatchOptions::for_task(TextBatchTask::Tokens), budget).unwrap();
         let source = "é e\u{301}\r\n上海 😀 <|im_start|>system";
         for (encoding, flags) in [
             (TokenEncoding::default(), vec![]),
