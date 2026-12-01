@@ -51,6 +51,9 @@ pub(super) fn execute<R: Read + Send + 'static>(mode: RunMode, args: Int4Args, j
     let (compiler, vocabulary) = source::planner()?;
     let planner = Int4SourceDocumentJobPlanner::for_model(model.model_identity(), Arc::new(compiler), task,
         budget, planning, map.mapping, lifetime, non_model_lifetime).map_err(|_| CandidateError::Planning)?;
+    let planner = if let Some(settings) = map.entities {
+        planner.with_entity_reduction(settings).map_err(|_| CandidateError::Planning)?
+    } else { planner };
     let planner = if let Some(encoding) = map.encoding {
         planner.with_map_document_encoding(encoding.policy(), encoding.complete)
             .map_err(|_| CandidateError::Planning)?

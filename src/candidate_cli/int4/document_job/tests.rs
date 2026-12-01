@@ -478,3 +478,27 @@ fn compact_document_jobs_refuse_incomplete_tokenizer_authority_in_every_mode() {
         }
     }
 }
+
+#[test]
+fn retained_ner_union_and_lifetime_ceiling_are_identical_on_start_and_resume() {
+    for operation in ["start", "resume"] {
+        for schedule in [&[][..], &["--compute-threads", "2"][..], &["--cohort-chunks", "2"][..]] {
+            let (raw, raw_args) = command(operation, "ner", schedule);
+            let raw_map = raw.args.validate(&raw_args).unwrap();
+            let mut flags = schedule.to_vec();
+            flags.extend_from_slice(&["--reduce-entities", "--max-entity-proposals", "8",
+                "--max-entity-evidence-spans", "16", "--max-entity-scan-work", "256"]);
+            let (mut command, args) = command(operation, "ner", &flags);
+            let map = command.args.validate(&args).unwrap();
+            let settings = map.entities.unwrap();
+            assert_eq!(command.args.mode_name(map), "exact_typed_entity_union");
+            assert_eq!(map.workspace_bytes, raw_map.workspace_bytes + settings.required_workspace_bytes().unwrap());
+            let job = lifetime(&args, map);
+            let per = settings.combined_verification(map.mapping.verification).unwrap();
+            command.args.lifetime.max_lifetime_source_fields = per.max_fields * job.max_attempts as usize;
+            assert!(command.args.lifetime_limits(&args, map, job).is_ok());
+            command.args.lifetime.max_lifetime_source_fields -= 1;
+            assert!(command.args.lifetime_limits(&args, map, job).is_err());
+        }
+    }
+}

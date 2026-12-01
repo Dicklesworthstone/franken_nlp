@@ -176,6 +176,14 @@ to the map's charges against `--max-run-source-fields`,
 A flush preserves the counters. The same output mode supports serial execution,
 chunk cohorts, persistent compute teams and compact safe-BPE input.
 
+For retained populations, select `document-job start ner --reduce-entities`
+and repeat the selection on `document-job resume ner`. The keyed job recipe
+binds the union policy and each entity limit. A change to the mode or any
+limit refuses resume. The original lifetime source fields, matches and scan
+steps must cover the map and union for every allowed attempt, including failed
+attempts. Each verified entity list commits as one complete document. Use the
+job's `--materialize` option to publish completed results.
+
 For example, add both physical widths to an existing admitted map invocation:
 
 ```sh

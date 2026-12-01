@@ -66,7 +66,6 @@ pub(in crate::candidate_cli::int4) fn definitions() -> Vec<clap::Command> {
 fn all_definitions() -> Vec<clap::Command> {
     ["ner-corpus", "keyphrases-corpus", "summarize-corpus", "answer-corpus"]
         .into_iter().zip(super::document_job_definitions()).map(|(name, command)| {
-            let command = if name == "ner-corpus" { EntityReductionArgs::augment_args(command) } else { command };
             let details = command.get_after_long_help().map(|help| help.to_string()).unwrap_or_default();
             StreamArgs::augment_args(command.name(name)
                 .about("Stream complete original documents through one resident source-task pipeline")
@@ -105,11 +104,7 @@ impl CorpusArgs {
     }
 
     pub(in crate::candidate_cli::int4) fn validate(&self, args: &Int4Args) -> Result<CorpusLimits, CandidateError> {
-        let mut document = self.document.validate_corpus(args)?;
-        if let Some(settings) = document.entities {
-            document.workspace_bytes = sum(&[document.workspace_bytes,
-                settings.required_workspace_bytes().ok_or(CandidateError::Arguments)?])?;
-        }
+        let document = self.document.validate_corpus(args)?;
         let mut common = document.common;
         let s = self.stream;
         let verification = GroundingBudget { max_fields: s.max_run_source_fields,

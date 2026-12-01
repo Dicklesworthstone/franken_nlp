@@ -121,7 +121,9 @@ pub(super) fn definitions() -> Vec<clap::Command> {
     }).collect()
 }
 pub(super) fn document_job_definitions() -> Vec<clap::Command> {
-    definitions_with_cohorts(true).into_iter().map(encoding::population_definition)
+    definitions_with_cohorts(true).into_iter().map(|command| {
+        if command.get_name() == "ner-map" { EntityReductionArgs::augment_args(command) } else { command }
+    }).map(encoding::population_definition)
         .map(compute::definition).collect()
 }
 fn definitions_with_cohorts(cohorts: bool) -> Vec<clap::Command> {
@@ -205,17 +207,26 @@ impl MapArgs {
     }
     pub(super) fn validate_document_job(&self, args: &Int4Args, map_only: bool)
         -> Result<MapLimits, CandidateError> {
-        if self.entities.is_some() { return Err(CandidateError::Arguments); }
         if map_only && (self.kind != Kind::Summarize
             || self.summary.is_none_or(|summary| summary.synthesis.synthesize_summary)) {
             return Err(CandidateError::Arguments);
         }
-        self.validate_mode(args, map_only, true)
+        self.validate_population(args, map_only)
     }
     pub(super) fn validate_corpus(&self, args: &Int4Args) -> Result<MapLimits, CandidateError> {
         // Ordered streams publish the same semantic document as retained jobs;
         // the declared schedule lives in public stream provenance.
-        self.validate_mode(args, false, true)
+        self.validate_population(args, false)
+    }
+    fn validate_population(&self, args: &Int4Args, map_only: bool) -> Result<MapLimits, CandidateError> {
+        let mut document = self.validate_mode(args, map_only, true)?;
+        if let Some(settings) = document.entities {
+            // validate_mode already prices this simultaneous owner into the
+            // memory floor. The population host takes one combined frontier.
+            document.workspace_bytes = sum(&[document.workspace_bytes,
+                settings.required_workspace_bytes().ok_or(CandidateError::Arguments)?])?;
+        }
+        Ok(document)
     }
     fn validate_mode(&self, args: &Int4Args, map_only: bool, document_job: bool) -> Result<MapLimits, CandidateError> {
         let m = self.mapping;
