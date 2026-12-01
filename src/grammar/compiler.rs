@@ -366,6 +366,8 @@ const SUPPORTED_KEYWORDS: &[&str] = &[
     "maxLength",
     "minimum",
     "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
     "x-fnlp-source",
 ];
 
@@ -405,7 +407,7 @@ fn compile_node(
             reason: "type array must contain null and exactly one other supported type".to_owned() }),
     };
     if schema_type != SchemaType::Integer {
-        for key in ["minimum", "maximum"] {
+        for key in ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"] {
             if object.contains_key(key) {
                 return Err(SchemaError::UnsupportedKeyword {
                     pointer: pointer_key(pointer, key), keyword: key.to_owned(),
@@ -585,17 +587,11 @@ fn compile_typed_node(object: &BTreeMap<String, JsonValue>, pointer: &str, limit
             })
         }
         SchemaType::Number | SchemaType::Integer => {
-            reject_irrelevant(object, pointer, &["type", "enum", "const", "minimum", "maximum"])?;
-            if object.contains_key("minimum") || object.contains_key("maximum") {
-                let endpoint = |name: &str, lower: bool, default: i128| {
-                    object.get(name).map_or(Ok(default), |value| {
-                        value.as_number().map(|n| n.integer_endpoint(lower)).ok_or_else(||
-                            SchemaError::InvalidSchema { pointer: pointer_key(pointer, name),
-                                reason: format!("{name} must be a bounded JSON number") })
-                    })
-                };
-                let minimum = endpoint("minimum", true, i64::MIN as i128)?.max(i64::MIN as i128);
-                let maximum = endpoint("maximum", false, u64::MAX as i128)?.min(u64::MAX as i128);
+            reject_irrelevant(object, pointer, &[
+                "type", "enum", "const", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
+            ])?;
+            if schema_type == SchemaType::Integer {
+                let (minimum, maximum) = integer_interval(object, pointer)?;
                 if minimum > maximum {
                     if null_allowed { return Ok(SchemaNode::Null { allowed: None }); }
                     return Err(SchemaError::InvalidSchema { pointer: pointer.to_owned(),
@@ -629,6 +625,32 @@ fn compile_typed_node(object: &BTreeMap<String, JsonValue>, pointer: &str, limit
             Ok(SchemaNode::Null { allowed })
         }
     }
+}
+
+/// Intersect all declared bounds in the representable integer domain. Strict
+/// lower/upper bounds use floor(x) + 1 and ceil(x) - 1, including when the
+/// schema spells an exact integer as a decimal or in exponential notation.
+fn integer_interval(
+    object: &BTreeMap<String, JsonValue>,
+    pointer: &str,
+) -> Result<(i128, i128), SchemaError> {
+    let mut minimum = i128::from(i64::MIN);
+    let mut maximum = i128::from(u64::MAX);
+    for keyword in ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"] {
+        let Some(value) = object.get(keyword) else { continue };
+        let number = value.as_number().ok_or_else(|| SchemaError::InvalidSchema {
+            pointer: pointer_key(pointer, keyword),
+            reason: format!("{keyword} must be a bounded JSON number"),
+        })?;
+        match keyword {
+            "minimum" => minimum = minimum.max(number.integer_endpoint(true)),
+            "maximum" => maximum = maximum.min(number.integer_endpoint(false)),
+            "exclusiveMinimum" => minimum = minimum.max(number.integer_endpoint(false).saturating_add(1)),
+            "exclusiveMaximum" => maximum = maximum.min(number.integer_endpoint(true).saturating_sub(1)),
+            _ => unreachable!(),
+        }
+    }
+    Ok((minimum, maximum))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

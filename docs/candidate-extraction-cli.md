@@ -56,7 +56,7 @@ For a document containing neither city, the only legal result is
 integer, number, boolean, object or array follows the same rule.
 With `enum` or `const`, only explicitly listed values are permitted.
 
-## Extract integers within an inclusive range
+## Extract integers within a range
 
 Use `minimum` and `maximum` on an integer field to constrain counts, ratings,
 or years. Either endpoint may be omitted. For example, a five-point rating uses
@@ -67,7 +67,12 @@ checks the complete value using exact integer arithmetic.
 Decimal endpoints select the integers between them. The interval from `2.1`
 through `4.9` permits `3` and `4`. The compiler intersects the range with
 the signed/unsigned 64-bit output domain and any declared `enum` or `const`.
-An empty intersection fails schema compilation.
+Use `exclusiveMinimum` or `exclusiveMaximum` to exclude an endpoint.
+For example, `{"type":"integer","exclusiveMinimum":0,"maximum":10}`
+admits integers 1 through 10. If both strict and inclusive bounds are present,
+the stricter constraint applies. Decimal bounds and values above 2⁵³ retain
+their exact meaning. An empty integer interval fails schema compilation unless
+the declaration also permits `null`, in which case only `null` is possible.
 
 ## Verify an extracted JSON value offline
 

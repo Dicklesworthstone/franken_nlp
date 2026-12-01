@@ -994,6 +994,53 @@ mod tests {
     }
 
     #[test]
+    fn strict_integer_bounds_agree_in_decoding_sampling_and_independent_validation() {
+        for (bounds, legal, illegal) in [
+            (r#""exclusiveMinimum":-2.00,"exclusiveMaximum":2e0"#, "-1", "-2"),
+            (r#""exclusiveMinimum":-2.00,"exclusiveMaximum":2e0"#, "1", "2"),
+            (r#""exclusiveMinimum":-2.1,"exclusiveMaximum":-1.9"#, "-2", "-1"),
+            (r#""exclusiveMinimum":-1e-308,"exclusiveMaximum":1e-308"#, "0", "-1"),
+            (r#""minimum":12,"exclusiveMinimum":9,"exclusiveMaximum":20,"maximum":12"#, "12", "11"),
+            (r#""exclusiveMinimum":9007199254740992,"exclusiveMaximum":9007199254740994"#,
+                "9007199254740993", "9007199254740992"),
+            (r#""exclusiveMinimum":18446744073709551614,"exclusiveMaximum":1e308"#,
+                "18446744073709551615", "18446744073709551614"),
+            (r#""exclusiveMinimum":-1e308,"exclusiveMaximum":-9223372036854775807"#,
+                "-9223372036854775808", "-9223372036854775807"),
+            (r#""exclusiveMinimum":2,"exclusiveMaximum":4,"enum":[2,3,4]"#, "3", "4"),
+        ] {
+            let schema = format!(r#"{{"type":"integer",{bounds}}}"#);
+            let runtime = program(&schema);
+            let declaration = compile_json_schema(&schema, CompileLimits::default()).unwrap();
+            for (instance, expected) in [(legal, true), (illegal, false)] {
+                assert_eq!(accepts(&runtime, instance), expected, "{schema} {instance}");
+                assert_eq!(runtime.validate_json(instance).is_ok(), expected);
+                assert_eq!(declaration.validate_json(instance).is_ok(), expected);
+            }
+            for sample in [runtime.sample_json().unwrap(), declaration.sample_json().unwrap()] {
+                assert!(accepts(&runtime, &sample));
+                runtime.validate_json(&sample).unwrap();
+            }
+        }
+        for bounds in [
+            r#""exclusiveMinimum":1,"exclusiveMaximum":2"#,
+            r#""exclusiveMinimum":18446744073709551615"#,
+            r#""exclusiveMaximum":-9223372036854775808"#,
+        ] {
+            let schema = format!(r#"{{"type":"integer",{bounds}}}"#);
+            assert!(JsonProgram::compile(&schema, CompileLimits::default()).is_err());
+            let nullable = program(&format!(r#"{{"type":["integer","null"],{bounds}}}"#));
+            assert_eq!(nullable.sample_json().unwrap(), "null");
+            assert!(!accepts(&nullable, "0"));
+        }
+        for keyword in ["exclusiveMinimum", "exclusiveMaximum"] {
+            let schema = format!(r#"{{"type":"integer","{keyword}":true}}"#);
+            let error = JsonProgram::compile(&schema, CompileLimits::default()).unwrap_err();
+            assert_eq!(error.pointer(), format!("/{keyword}"));
+        }
+    }
+
+    #[test]
     fn integer_bounds_preserve_precision_through_schema_and_output_parsing() {
         for (minimum, maximum, accepted) in [
             ("9007199254740992.1", "9007199254740993.9", "9007199254740993"),
