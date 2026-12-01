@@ -1477,7 +1477,7 @@ mod direct_acquisition {
     }
 
     #[test]
-    fn direct_corrupt_complete_part_and_existing_final_are_never_repaired_or_replaced() {
+    fn direct_verification_only_preserves_corrupt_complete_staging_and_existing_final() {
         let fixture = Fixture::new("direct-corrupt");
         let request = request(&fixture, "corrupt");
         let mut corrupt = fixture.artifact.clone();
@@ -1491,6 +1491,38 @@ mod direct_acquisition {
             Err(NetworkPullError::Manifest(PullError::ArtifactLength { .. }))));
         assert_eq!(fs::read(&request.output).unwrap(), b"existing-output-must-survive");
         assert_eq!(fs::read(&request.staging_output).unwrap(), corrupt);
+    }
+
+    #[test]
+    fn direct_acquisition_quarantines_a_bad_complete_stage_before_another_request() {
+        struct StopAfterReset(PathBuf);
+        impl DecodeStepControl for StopAfterReset {
+            fn checkpoint(&mut self, _: usize) -> Option<DecodeCancellationKind> {
+                fs::metadata(&self.0).ok().filter(|metadata| metadata.len() == 0)
+                    .map(|_| DecodeCancellationKind::User)
+            }
+        }
+        let fixture = Fixture::new("direct-quarantined-complete-part");
+        let request = request(&fixture, "retry");
+        let mut original = fixture.artifact.clone();
+        original[100] ^= 1;
+        fs::write(&request.staging_output, &original).unwrap();
+        let mut control = StopAfterReset(request.staging_output.clone());
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread().build().unwrap();
+        let error = runtime.block_on(async {
+            let cx = asupersync::cx::Cx::current().unwrap();
+            acquire_release_artifact(&cx, &request, NetworkPartsOptions {
+                resume: true, max_new_bytes: Some(1), ..NetworkPartsOptions::default()
+            }, &mut control).await
+        }).unwrap_err();
+        assert!(matches!(error, NetworkPullError::Cancelled { cause: Some(asupersync::CancelKind::User), .. }));
+        let stage_hash = digest(request.staging_output.as_os_str().as_encoded_bytes());
+        let copy = request.staging_output.with_file_name(format!(
+            "fnlp-rejected-resume-{stage_hash}-00-{}-00", digest(&original)
+        ));
+        assert_eq!(fs::read(copy).unwrap(), original);
+        assert_eq!(fs::metadata(&request.staging_output).unwrap().len(), 0);
+        assert!(!request.output.exists());
     }
 
     #[test]

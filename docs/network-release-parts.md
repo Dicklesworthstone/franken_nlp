@@ -142,8 +142,9 @@ state are restored. Earlier complete parts remain untouched. A mirror that
 inherited windows from an interrupted earlier mirror gets at most one fresh
 suffix attempt from that original prefix, so corrupt inherited windows do not
 prevent a later good mirror from completing. Other digest failures advance to
-the next mirror. A corrupt prefix supplied by the caller remains an error; it
-is never silently repaired.
+the next mirror. If no suffix mirror succeeds and at least one complete
+part digest fails, the downloader preserves it in a synced, independently rehashed quarantine
+file before restarting the part from byte zero.
 
 The part report's `mirror_index` identifies the mirror that completed and
 authenticated the part. Earlier windows may have come from previous mirrors;
@@ -283,11 +284,18 @@ recovery described above.
 
 An existing regular staging file is resumed by default. Before any request,
 the command rehashes every retained complete part and compares it with the
-pinned manifest. It also rehashes a retained incomplete part, but that tail is
-not authenticated until its complete part digest passes. A corrupt retained
-tail therefore cannot produce a successful artifact; failed completion keeps
-the retained input for inspection rather than silently repairing it. Use a
-new staging pathname to restart from fresh bytes. `--no-resume` refuses any
+pinned manifest. If it finds a complete part with a bad digest, it keeps every
+earlier verified part in staging. It writes the rest of the original staging
+file, starting at the bad part, to a new file in the same directory. After
+syncing and rehashing that copy, it truncates staging to the verified boundary
+and resumes downloading there under the original byte allowance. Quarantine
+can require extra disk space equal to the rejected suffix. An unavailable
+mirror list, a zero download allowance, or a failed quarantine copy leaves
+the original staging bytes in place.
+
+An incomplete trailing part is rehashed and authenticated when the complete
+part digest becomes available. If suffix retries reveal a bad retained tail,
+it is likewise preserved before the part restarts. `--no-resume` refuses any
 existing staging file. Oversized staging, symlinks, and observed pathname
 replacement are refused.
 

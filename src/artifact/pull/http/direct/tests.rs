@@ -65,8 +65,8 @@ fn every_multipart_resume_boundary_authenticates_complete_parts_and_hashes_the_t
     for (retained, complete, verified) in [(0, 0, 0), (1, 0, 0), (3, 1, 3),
         (4, 1, 3), (7, 2, 7), (8, 2, 7), (12, 3, 12)] {
         let (path, mut file) = stage(&bytes[..retained]);
-        let prefix = authenticate_prefix(&mut file, &manifest, retained as u64,
-            &mut [0_u8; 2], &mut |_| Ok(())).unwrap();
+        let prefix = authenticate_prefix(&mut file, (&path, &path.with_extension("final")), &manifest, retained as u64, Some(0), &mut |_| Ok(())).unwrap();
+        assert_eq!(prefix.retained_bytes, retained as u64);
         assert_eq!(prefix.complete_parts, complete);
         assert_eq!(prefix.verified_bytes, verified as u64);
         assert_eq!(hex_lower(&prefix.partial_hasher.finalize()),
@@ -77,15 +77,13 @@ fn every_multipart_resume_boundary_authenticates_complete_parts_and_hashes_the_t
 }
 
 #[test]
-fn corrupt_complete_prefix_and_oversized_staging_refuse_without_modification() {
+fn verification_only_preserves_corrupt_complete_prefix_and_oversized_staging() {
     let manifest = manifest();
     let (path, mut file) = stage(b"abXDE");
-    assert!(matches!(authenticate_prefix(&mut file, &manifest, 5,
-        &mut [0_u8; 2], &mut |_| Ok(())), Err(NetworkPullError::Digest { part: 0, .. })));
+    assert!(matches!(authenticate_prefix(&mut file, (&path, &path.with_extension("final")), &manifest, 5, Some(0), &mut |_| Ok(())), Err(NetworkPullError::Digest { part: 0, .. })));
     assert_eq!(fs::read(&path).unwrap(), b"abXDE");
     let (path, mut file) = stage(b"abcDEFGhijkl!");
-    assert!(matches!(authenticate_prefix(&mut file, &manifest, 13,
-        &mut [0_u8; 2], &mut |_| Ok(())), Err(NetworkPullError::Manifest(PullError::ResumeLength {
+    assert!(matches!(authenticate_prefix(&mut file, (&path, &path.with_extension("final")), &manifest, 13, Some(0), &mut |_| Ok(())), Err(NetworkPullError::Manifest(PullError::ResumeLength {
             expected_max: 12, observed: 13,
         }))));
     assert_eq!(fs::read(path).unwrap(), b"abcDEFGhijkl!");
@@ -105,7 +103,7 @@ fn direct_digest_rollback_cannot_shorten_a_published_alias() {
         })));
     assert!(matches!(restore_window_prefix(1, &mut file, 3, 2),
         Err(NetworkPullError::Staging { operation: "mutable-stage-ownership", .. })));
-    assert!(matches!(quarantine_resumed_prefix(1, &mut file, &path, 3, 4,
+    assert!(matches!(quarantine_resumed_prefix(1, &mut file, (&path, &path.with_extension("final")), 3, 4,
         &hasher, || Ok(())), Err(NetworkPullError::Staging {
             operation: "mutable-stage-ownership", ..
         })));
@@ -189,12 +187,82 @@ fn direct_acquisition_observes_a_stop_after_failed_manifest_verification() {
 }
 
 #[test]
-fn corruption_in_a_later_complete_part_is_found_before_any_append() {
+fn verification_only_reports_the_first_bad_part_after_an_authenticated_prefix() {
     let manifest = manifest();
     let (path, mut file) = stage(b"abcDEXGh");
-    assert!(matches!(authenticate_prefix(&mut file, &manifest, 8,
-        &mut [0_u8; 2], &mut |_| Ok(())), Err(NetworkPullError::Digest { part: 1, .. })));
+    assert!(matches!(authenticate_prefix(&mut file, (&path, &path.with_extension("final")), &manifest, 8, Some(0), &mut |_| Ok(())), Err(NetworkPullError::Digest { part: 1, .. })));
     assert_eq!(fs::read(path).unwrap(), b"abcDEXGh");
+}
+
+#[test]
+fn a_bad_complete_part_preserves_the_entire_suffix_and_resumes_at_the_verified_boundary() {
+    let manifest = manifest();
+    let canonical = b"abcDEFGhijkl";
+    // First, middle and final part, including later partial or complete bytes.
+    for (bad, retained, verified, part) in [(0, 3, 0, 0), (3, 9, 3, 1), (6, 12, 3, 1), (11, 12, 7, 2)] {
+        let mut bytes = canonical[..retained].to_vec();
+        bytes[bad] ^= 1;
+        let (path, mut file) = stage(&bytes);
+        let source = hex_lower(&Sha256::digest(path.as_os_str().as_encoded_bytes()));
+        let digest = hex_lower(&Sha256::digest(&bytes[verified..]));
+        // This would be the default quarantine name, including on case-insensitive filesystems.
+        let final_path = path.with_file_name(format!("fnlp-rejected-resume-{source}-{part:02}-{digest}-00"));
+        let copy = path.with_file_name(format!("rejected-fnlp-resume-{source}-{part:02}-{digest}-00"));
+        let prefix = authenticate_prefix(&mut file, (&path, &final_path), &manifest,
+            retained as u64, Some(1), &mut |_| Ok(())).unwrap();
+        assert_eq!(prefix.complete_parts, part);
+        assert_eq!(prefix.verified_bytes, verified as u64);
+        assert_eq!(prefix.retained_bytes, verified as u64);
+        assert_eq!(hex_lower(&prefix.partial_hasher.finalize()), hex_lower(&Sha256::digest([])));
+        assert_eq!(fs::read(&path).unwrap(), &canonical[..verified]);
+        assert_eq!(fs::read(&copy).unwrap(), &bytes[verified..]);
+        assert!(!final_path.exists());
+        let end = artifact_range_end(part, verified as u64, 0, manifest.parts[part].bytes,
+            12, Some(1), 0).unwrap();
+        assert_eq!(end, 0, "fresh ranges still obey the download limit");
+        file.write_all(&canonical[verified..]).unwrap();
+        let resumed = authenticate_prefix(&mut file, (&path, &final_path), &manifest,
+            12, Some(0), &mut |_| Ok(())).unwrap();
+        assert_eq!(resumed.verified_bytes, 12);
+        assert_eq!(resumed.complete_parts, manifest.parts.len());
+        assert_eq!(fs::read(copy).unwrap(), &bytes[verified..]);
+    }
+}
+
+#[test]
+fn cancellation_at_each_prefix_recovery_checkpoint_preserves_the_original_stage() {
+    let manifest = manifest();
+    let original = b"abcDXFGhi";
+    let (path, mut file) = stage(original);
+    let mut checkpoints = 0;
+    authenticate_prefix(&mut file, (&path, &path.with_extension("final")), &manifest, 9, None,
+        &mut |_| { checkpoints += 1; Ok(()) }).unwrap();
+    for stop in 1..=checkpoints {
+        let (path, mut file) = stage(original);
+        let output = path.with_extension("final");
+        let mut calls = 0;
+        let result = authenticate_prefix(&mut file, (&path, &output), &manifest, 9, None, &mut |part| {
+            calls += 1;
+            if calls == stop {
+                Err(NetworkPullError::Cancelled { cause: Some(CancelKind::Deadline), part })
+            } else { Ok(()) }
+        });
+        assert!(matches!(result, Err(NetworkPullError::Cancelled { cause: Some(CancelKind::Deadline), .. })));
+        assert_eq!(fs::read(path).unwrap(), original);
+        assert!(!output.exists());
+    }
+}
+
+#[test]
+fn rejected_complete_part_keeps_original_staging_when_recovery_cannot_proceed() {
+    let mut manifest = manifest();
+    manifest.parts[1].mirrors.clear();
+    let (path, mut file) = stage(b"abcXEFGhi");
+    let output = path.with_extension("final");
+    let result = authenticate_prefix(&mut file, (&path, &output), &manifest, 9, None, &mut |_| Ok(()));
+    assert!(matches!(result, Err(NetworkPullError::Digest { part: 1, .. })));
+    assert_eq!(fs::read(&path).unwrap(), b"abcXEFGhi");
+    assert!(!output.exists());
 }
 
 #[test]
@@ -202,8 +270,7 @@ fn mirror_digest_failure_restores_absolute_offset_and_next_mirror_can_finish() {
     let manifest = manifest();
     let part = &manifest.parts[1];
     let (path, mut file) = stage(b"abcDE");
-    let prefix = authenticate_prefix(&mut file, &manifest, 5,
-        &mut [0_u8; 2], &mut |_| Ok(())).unwrap();
+    let prefix = authenticate_prefix(&mut file, (&path, &path.with_extension("final")), &manifest, 5, Some(0), &mut |_| Ok(())).unwrap();
     let mut downloaded = 0;
     let mut hasher = prefix.partial_hasher.clone();
     file.write_all(b"XX").unwrap(); hasher.update(b"XX");
@@ -228,8 +295,7 @@ fn failed_mirror_bytes_reduce_the_next_range_and_budget_reports_absolute_retaine
     let manifest = manifest();
     let part = &manifest.parts[1];
     let (path, mut file) = stage(b"abcD");
-    let prefix = authenticate_prefix(&mut file, &manifest, 4,
-        &mut [0_u8; 2], &mut |_| Ok(())).unwrap();
+    let prefix = authenticate_prefix(&mut file, (&path, &path.with_extension("final")), &manifest, 4, Some(0), &mut |_| Ok(())).unwrap();
     let mut downloaded = 0;
     let mut bad = prefix.partial_hasher.clone();
     file.write_all(b"XXX").unwrap(); bad.update(b"XXX");
@@ -254,8 +320,7 @@ fn failed_mirror_bytes_reduce_the_next_range_and_budget_reports_absolute_retaine
 fn corrupt_unverified_tail_cannot_pass_when_the_part_completes() {
     let manifest = manifest();
     let (path, mut file) = stage(b"abcDX");
-    let prefix = authenticate_prefix(&mut file, &manifest, 5,
-        &mut [0_u8; 2], &mut |_| Ok(())).unwrap();
+    let prefix = authenticate_prefix(&mut file, (&path, &path.with_extension("final")), &manifest, 5, Some(0), &mut |_| Ok(())).unwrap();
     assert_eq!(prefix.verified_bytes, 3, "the partial tail is not authenticated");
     let mut hasher = prefix.partial_hasher;
     file.write_all(b"FG").unwrap(); hasher.update(b"FG");
@@ -269,7 +334,7 @@ fn prefix_cancellation_keeps_its_exact_cause_and_retained_bytes() {
     let manifest = manifest();
     let (path, mut file) = stage(b"abcDEFGh");
     let mut reads = 0;
-    let result = authenticate_prefix(&mut file, &manifest, 8, &mut [0_u8; 1], &mut |part| {
+    let result = authenticate_prefix(&mut file, (&path, &path.with_extension("final")), &manifest, 8, Some(0), &mut |part| {
         if part == Some(1) { reads += 1; }
         if reads == 3 {
             Err(NetworkPullError::Cancelled { cause: Some(CancelKind::CostBudget), part })
@@ -387,8 +452,7 @@ fn multiwindow_digest_failure_preserves_the_original_absolute_prefix() {
     let manifest = manifest();
     let part = &manifest.parts[2];
     let (path, mut file) = stage(b"abcDEFGh");
-    let prefix = authenticate_prefix(&mut file, &manifest, 8,
-        &mut [0_u8; 2], &mut |_| Ok(())).unwrap();
+    let prefix = authenticate_prefix(&mut file, (&path, &path.with_extension("final")), &manifest, 8, Some(0), &mut |_| Ok(())).unwrap();
     let mut downloaded = 0;
     let mut hasher = prefix.partial_hasher.clone();
     file.write_all(b"XX").unwrap(); hasher.update(b"XX");
@@ -418,8 +482,7 @@ fn later_window_timeout_retains_synced_artifact_progress_and_absolute_budget() {
     let manifest = manifest();
     let part = &manifest.parts[2];
     let (path, mut file) = stage(b"abcDEFGh");
-    let prefix = authenticate_prefix(&mut file, &manifest, 8,
-        &mut [0_u8; 2], &mut |_| Ok(())).unwrap();
+    let prefix = authenticate_prefix(&mut file, (&path, &path.with_extension("final")), &manifest, 8, Some(0), &mut |_| Ok(())).unwrap();
     let mut downloaded = 0;
     let mut hasher = prefix.partial_hasher.clone();
     file.write_all(b"ij").unwrap(); hasher.update(b"ij");
@@ -446,8 +509,7 @@ fn rejected_resume_tail_is_quarantined_and_only_its_part_restarts() {
     let manifest = manifest();
     let part = &manifest.parts[1];
     let (path, mut file) = stage(b"abcDX");
-    let prefix = authenticate_prefix(&mut file, &manifest, 5,
-        &mut [0_u8; 2], &mut |_| Ok(())).unwrap();
+    let prefix = authenticate_prefix(&mut file, (&path, &path.with_extension("final")), &manifest, 5, Some(0), &mut |_| Ok(())).unwrap();
     let mut downloaded = 0;
     let mut failed = prefix.partial_hasher.clone();
     file.write_all(b"FG").unwrap(); failed.update(b"FG");
@@ -455,7 +517,7 @@ fn rejected_resume_tail_is_quarantined_and_only_its_part_restarts() {
     assert!(matches!(finish_artifact_attempt(1, 0, part, 3, 2, 3,
         &mut file, &failed, Ok(2)), Err(NetworkPullError::Digest { part: 1, .. })));
     restore_window_prefix(1, &mut file, 3, 2).unwrap();
-    let retained = quarantine_resumed_prefix(1, &mut file, &path, 3, 2,
+    let retained = quarantine_resumed_prefix(1, &mut file, (&path, &path.with_extension("final")), 3, 2,
         &prefix.partial_hasher, || Ok(())).unwrap();
     assert_eq!(fs::read(retained).unwrap(), b"DX", "preserve the caller's exact rejected tail");
     assert_eq!(fs::read(&path).unwrap(), b"abc", "the authenticated first part stays in place");
@@ -483,7 +545,7 @@ fn cancelling_rejected_tail_quarantine_never_changes_authenticated_or_retained_b
     let (path, mut file) = stage(b"abcDX");
     let mut prefix = Sha256::new(); prefix.update(b"DX");
     let mut checks = 0;
-    let result = quarantine_resumed_prefix(1, &mut file, &path, 3, 2, &prefix, || {
+    let result = quarantine_resumed_prefix(1, &mut file, (&path, &path.with_extension("final")), 3, 2, &prefix, || {
         checks += 1;
         if checks == 5 {
             Err(NetworkPullError::Cancelled { cause: Some(CancelKind::Deadline), part: Some(1) })

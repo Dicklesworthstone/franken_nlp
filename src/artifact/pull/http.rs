@@ -352,7 +352,7 @@ async fn download_release_parts_inner(
                 });
                 continue;
             }
-            quarantine_resumed_prefix(index, &mut staging, &staging_path, 0, start,
+            quarantine_resumed_prefix(index, &mut staging, (&staging_path, &final_path), 0, start,
                 &prefix_hasher, || checkpoint(cx, Some(index)))?;
             start = 0;
             resumed = 0;
@@ -427,7 +427,7 @@ async fn download_release_parts_inner(
             // rejected the resumed prefix. Preserve it before one fresh pass.
             // Setting start to zero bounds this recovery to once per part.
             restore_window_prefix(index, &mut staging, 0, start)?;
-            quarantine_resumed_prefix(index, &mut staging, &staging_path,
+            quarantine_resumed_prefix(index, &mut staging, (&staging_path, &final_path),
                 0, start, &prefix_hasher, || checkpoint(cx, Some(index)))?;
             start = 0;
             resumed = 0;
@@ -626,8 +626,9 @@ fn restore_window_prefix(
 /// Preserve a rejected caller-provided prefix before restarting its part.
 ///
 /// Call only after a complete-part digest mismatch, after rolling back new
-/// windows to the exact original prefix. The source range is at most one
-/// manifest-bounded part. A same-directory create-new copy is independently
+/// windows to the exact original prefix. A parts workspace retains at most one
+/// part. Direct acquisition can retain the suffix from its first bad part to
+/// the original end of staging. A same-directory create-new copy is independently
 /// rehashed and synced before the active file is shortened. Copy/verification
 /// failures and their cancellation checkpoints leave the active prefix
 /// unchanged; after reset starts, its original bytes remain in the verified
@@ -637,7 +638,7 @@ fn restore_window_prefix(
 /// and does not protect against concurrent same-user mutation or promise
 /// directory-entry durability across a crash.
 fn quarantine_resumed_prefix(
-    part: usize, file: &mut File, path: &Path, artifact_offset: u64,
+    part: usize, file: &mut File, (path, final_path): (&Path, &Path), artifact_offset: u64,
     length: u64, expected: &Sha256,
     mut check: impl FnMut() -> Result<(), NetworkPullError>,
 ) -> Result<PathBuf, NetworkPullError> {
@@ -653,11 +654,19 @@ fn quarantine_resumed_prefix(
     // Fixed-size names avoid exceeding component limits for a long original
     // basename. The source-path digest separates unrelated staging files.
     let source_id = hex_lower(&Sha256::digest(path.as_os_str().as_encoded_bytes()));
+    // Direct callers choose their final basename. Keep even a deliberately
+    // chosen quarantine-like name outside the copy namespace before opening it.
+    const COPY_PREFIX: &str = "fnlp-rejected-resume";
+    let collides = final_path.file_name().is_some_and(|name| {
+        name.as_encoded_bytes().get(..COPY_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(COPY_PREFIX.as_bytes()))
+    });
+    let copy_prefix = if collides { "rejected-fnlp-resume" } else { COPY_PREFIX };
     let mut created = None;
     for slot in 0..32_u8 {
         check()?;
         let retained_path = path.with_file_name(format!(
-            "fnlp-rejected-resume-{source_id}-{part:02}-{expected_digest}-{slot:02}",
+            "{copy_prefix}-{source_id}-{part:02}-{expected_digest}-{slot:02}",
         ));
         let mut options = OpenOptions::new();
         options.read(true).write(true).create_new(true);
@@ -1305,7 +1314,7 @@ mod tests {
             Err(NetworkPullError::Staging { operation: "mutable-stage-ownership", .. })));
         assert!(matches!(restore_window_prefix(0, &mut file, 0, 2),
             Err(NetworkPullError::Staging { operation: "mutable-stage-ownership", .. })));
-        assert!(matches!(quarantine_resumed_prefix(0, &mut file, &path, 0, 4, &hasher, || Ok(())),
+        assert!(matches!(quarantine_resumed_prefix(0, &mut file, (&path, &path.with_extension("final")), 0, 4, &hasher, || Ok(())),
             Err(NetworkPullError::Staging { operation: "mutable-stage-ownership", .. })));
         assert_eq!(fs::read(&path).unwrap(), b"abcd");
         assert_eq!(fs::read(&alias).unwrap(), b"abcd");
@@ -2172,7 +2181,7 @@ mod tests {
         charge_body_bytes(&mut downloaded, 4).unwrap();
         assert!(matches!(finish_attempt(0, 0, &part, 2, 5, &mut file, &bad, Ok(4)),
             Err(NetworkPullError::Digest { .. })));
-        let retained = quarantine_resumed_prefix(0, &mut file, &path, 0, 2,
+        let retained = quarantine_resumed_prefix(0, &mut file, (&path, &path.with_extension("final")), 0, 2,
             &prefix, || Ok(())).unwrap();
         assert_eq!(fs::read(retained).unwrap(), b"aX");
         assert_eq!(fs::read(&path).unwrap(), b"");
@@ -2192,7 +2201,7 @@ mod tests {
         let mut file = open_partial(0, &path, true).unwrap();
         file.write_all(b"wrong!").unwrap();
         let mut prefix = Sha256::new(); prefix.update(b"wrong!");
-        let retained = quarantine_resumed_prefix(0, &mut file, &path, 0, 6,
+        let retained = quarantine_resumed_prefix(0, &mut file, (&path, &path.with_extension("final")), 0, 6,
             &prefix, || Ok(())).unwrap();
         assert_eq!(fs::read(retained).unwrap(), b"wrong!");
         assert_eq!(file.metadata().unwrap().len(), 0);
@@ -2213,7 +2222,7 @@ mod tests {
             file.write_all(&bytes).unwrap();
             let mut prefix = Sha256::new(); prefix.update(&bytes);
             let mut calls = 0;
-            let result = quarantine_resumed_prefix(0, &mut file, &path, 0, bytes.len() as u64,
+            let result = quarantine_resumed_prefix(0, &mut file, (&path, &path.with_extension("final")), 0, bytes.len() as u64,
                 &prefix, || {
                     calls += 1;
                     if calls == stop {
@@ -2234,7 +2243,7 @@ mod tests {
         let mut file = open_partial(0, &path, true).unwrap();
         file.write_all(b"new").unwrap();
         let mut original = Sha256::new(); original.update(b"old");
-        assert!(matches!(quarantine_resumed_prefix(0, &mut file, &path, 0, 3,
+        assert!(matches!(quarantine_resumed_prefix(0, &mut file, (&path, &path.with_extension("final")), 0, 3,
             &original, || Ok(())),
             Err(NetworkPullError::Staging { operation: "verify-resume-quarantine", .. })));
         assert_eq!(fs::read(path).unwrap(), b"new");
@@ -2248,13 +2257,13 @@ mod tests {
         let mut retained = Vec::new();
         for _ in 0..32 {
             file.write_all(b"bad").unwrap();
-            let copy = quarantine_resumed_prefix(0, &mut file, &path, 0, 3,
+            let copy = quarantine_resumed_prefix(0, &mut file, (&path, &path.with_extension("final")), 0, 3,
                 &prefix, || Ok(())).unwrap();
             assert!(!retained.contains(&copy));
             retained.push(copy);
         }
         file.write_all(b"bad").unwrap();
-        assert!(matches!(quarantine_resumed_prefix(0, &mut file, &path, 0, 3,
+        assert!(matches!(quarantine_resumed_prefix(0, &mut file, (&path, &path.with_extension("final")), 0, 3,
             &prefix, || Ok(())),
             Err(NetworkPullError::Staging { operation: "create-resume-quarantine", .. })));
         assert_eq!(fs::read(path).unwrap(), b"bad");
@@ -2268,11 +2277,11 @@ mod tests {
         let mut file = open_partial(0, &path, true).unwrap();
         file.write_all(b"bad").unwrap();
         let mut prefix = Sha256::new(); prefix.update(b"bad");
-        assert!(quarantine_resumed_prefix(0, &mut file, &path, u64::MAX, 3,
+        assert!(quarantine_resumed_prefix(0, &mut file, (&path, &path.with_extension("final")), u64::MAX, 3,
             &prefix, || Ok(())).is_err());
-        assert!(quarantine_resumed_prefix(0, &mut file, &path, 0, 4,
+        assert!(quarantine_resumed_prefix(0, &mut file, (&path, &path.with_extension("final")), 0, 4,
             &prefix, || Ok(())).is_err());
-        assert!(quarantine_resumed_prefix(0, &mut file, &other, 0, 3,
+        assert!(quarantine_resumed_prefix(0, &mut file, (&other, &path.with_extension("final")), 0, 3,
             &prefix, || Ok(())).is_err());
         assert_eq!(fs::read(path).unwrap(), b"bad");
         assert!(!other.exists());

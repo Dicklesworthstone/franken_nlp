@@ -8,8 +8,9 @@
 //! bytes are never refunded. A successful bounded partial remains resumable.
 //! If completing a resumed partial reveals a digest mismatch, its original
 //! unverified tail is quarantined before one fresh retry of that part. Earlier
-//! authenticated parts remain in place; corrupt complete retained parts still
-//! fail closed during prefix verification.
+//! authenticated parts remain in place. A bad complete staged part and all
+//! following bytes are preserved in quarantine before downloading from that
+//! part again. A verification-only call preserves the original staging file.
 //!
 //! This is the same stable-path candidate workspace contract as local
 //! reconstruction, not a hostile model-root transaction or activation journal.
@@ -19,7 +20,7 @@
 use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use asupersync::{CancelKind, cx::Cx, http::HttpClient};
@@ -146,19 +147,17 @@ async fn acquire_release_artifact_inner(
         }.into()),
     };
     let mut staging = open_staging(&request.staging_output, retained)?;
-    let mut resumed_bytes = staging.metadata().map_err(|error| PullError::Publish {
+    let staging_len = staging.metadata().map_err(|error| PullError::Publish {
         operation: "inspect direct acquisition staging length", detail: error.to_string(),
     })?.len();
-    check_staging_path(&staging, &request.staging_output, resumed_bytes)?;
-    let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
+    check_staging_path(&staging, &request.staging_output, staging_len)?;
     let prefix = authenticate_prefix(
-        &mut staging, &manifest, resumed_bytes, &mut buffer,
+        &mut staging, (&request.staging_output, &request.output), &manifest, staging_len,
+        options.max_new_bytes,
         &mut |part| checkpoint(cx, part),
     )?;
+    let mut resumed_bytes = prefix.retained_bytes;
     check_staging_path(&staging, &request.staging_output, resumed_bytes)?;
-    // Release prefix-verification scratch before recovery may allocate its
-    // quarantine buffer. The admitted workspace prices one copy/hash buffer.
-    drop(buffer);
     let mut downloaded_bytes = 0_u64;
     if prefix.complete_parts < manifest.parts.len() {
         let max_part = manifest.parts.iter().map(|part| part.bytes).max().unwrap_or(1);
@@ -241,7 +240,7 @@ async fn acquire_release_artifact_inner(
                 if !passes.restart_after_pass(success) { break; }
                 restore_window_prefix(index, &mut staging, artifact_offset, start)?;
                 quarantine_resumed_prefix(index, &mut staging,
-                    &request.staging_output, artifact_offset, start,
+                    (&request.staging_output, &request.output), artifact_offset, start,
                     &prefix_hasher, || checkpoint(cx, Some(index)))?;
                 resumed_bytes = artifact_offset;
                 start = 0;
@@ -310,13 +309,15 @@ fn validate_request(request: &NetworkArtifactRequest) -> Result<(), NetworkPullE
 }
 
 struct RetainedPrefix {
+    retained_bytes: u64,
     complete_parts: usize,
     verified_bytes: u64,
     partial_hasher: Sha256,
 }
 
 fn authenticate_prefix(
-    staging: &mut File, manifest: &ReleaseManifest, length: u64, buffer: &mut [u8],
+    staging: &mut File, paths: (&Path, &Path), manifest: &ReleaseManifest, length: u64,
+    max_new_bytes: Option<u64>,
     check: &mut impl FnMut(Option<usize>) -> Result<(), NetworkPullError>,
 ) -> Result<RetainedPrefix, NetworkPullError> {
     check(None)?;
@@ -325,8 +326,9 @@ fn authenticate_prefix(
             expected_max: manifest.artifact.bytes, observed: length,
         }.into());
     }
+    let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
     let mut prefix = RetainedPrefix {
-        complete_parts: 0, verified_bytes: 0, partial_hasher: Sha256::new(),
+        retained_bytes: length, complete_parts: 0, verified_bytes: 0, partial_hasher: Sha256::new(),
     };
     staging.seek(SeekFrom::Start(0))
         .map_err(|error| staging_error(0, "seek-artifact-prefix", error))?;
@@ -334,28 +336,28 @@ fn authenticate_prefix(
         if prefix.verified_bytes == length { break; }
         check(Some(index))?;
         let retained = (length - prefix.verified_bytes).min(part.bytes);
-        let mut remaining = retained;
         let mut hasher = Sha256::new();
-        while remaining != 0 {
-            check(Some(index))?;
-            let want = usize::try_from(remaining.min(buffer.len() as u64)).unwrap_or(buffer.len());
-            let read = staging.read(&mut buffer[..want])
-                .map_err(|error| staging_error(index, "read-artifact-prefix", error))?;
-            if read == 0 {
-                return Err(NetworkPullError::Staging { part: index, operation: "read-artifact-prefix",
-                    detail: "retained artifact ended before its metadata length".to_owned() });
-            }
-            hasher.update(&buffer[..read]);
-            remaining -= read as u64;
-        }
+        hash_staged_bytes(staging, index, retained, &mut hasher, &mut buffer, check)?;
         if retained < part.bytes {
             prefix.partial_hasher = hasher;
             break;
         }
         check(Some(index))?;
-        let observed = hex_lower(&hasher.finalize());
+        let observed = hex_lower(&hasher.clone().finalize());
         if observed != part.sha256 {
-            return Err(NetworkPullError::Digest { part: index, expected: part.sha256.clone(), observed });
+            if max_new_bytes == Some(0) || part.mirrors.is_empty() {
+                return Err(NetworkPullError::Digest { part: index, expected: part.sha256.clone(), observed });
+            }
+            // A crash can leave a full-length part before its digest gate runs.
+            // The append-only writer must preserve the entire rejected suffix,
+            // including bytes from later parts, before rewinding to this part.
+            let suffix_bytes = length - prefix.verified_bytes;
+            hash_staged_bytes(staging, index, suffix_bytes - retained, &mut hasher, &mut buffer, check)?;
+            drop(buffer); // Quarantine owns the one admitted copy buffer.
+            quarantine_resumed_prefix(index, staging, paths, prefix.verified_bytes, suffix_bytes,
+                &hasher, || check(Some(index)))?;
+            prefix.retained_bytes = prefix.verified_bytes;
+            return Ok(prefix);
         }
         prefix.verified_bytes += part.bytes;
         prefix.complete_parts += 1;
@@ -364,6 +366,25 @@ fn authenticate_prefix(
     staging.seek(SeekFrom::Start(length))
         .map_err(|error| staging_error(prefix.complete_parts, "seek-retained-artifact-end", error))?;
     Ok(prefix)
+}
+
+fn hash_staged_bytes(
+    staging: &mut File, index: usize, mut remaining: u64, hasher: &mut Sha256, buffer: &mut [u8],
+    check: &mut impl FnMut(Option<usize>) -> Result<(), NetworkPullError>,
+) -> Result<(), NetworkPullError> {
+    while remaining != 0 {
+        check(Some(index))?;
+        let want = usize::try_from(remaining.min(buffer.len() as u64)).unwrap_or(buffer.len());
+        let read = staging.read(&mut buffer[..want])
+            .map_err(|error| staging_error(index, "read-artifact-prefix", error))?;
+        if read == 0 {
+            return Err(NetworkPullError::Staging { part: index, operation: "read-artifact-prefix",
+                detail: "retained artifact ended before its metadata length".to_owned() });
+        }
+        hasher.update(&buffer[..read]);
+        remaining -= read as u64;
+    }
+    Ok(())
 }
 
 fn artifact_range_end(
