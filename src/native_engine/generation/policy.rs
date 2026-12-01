@@ -1,7 +1,7 @@
 //! Ordered processor stack and the existing pinned top-k/nucleus sampler.
 use super::*;
 use crate::native_engine::sampler::{DrawAddress, MAX_TOP_K, Nucleus, NucleusToken, TopK, WideTopK,
-    SamplerError, SamplingCheckpoints, addressed_uniform};
+    SamplerError, SamplingCheckpoints, addressed_uniform, sample_nucleus_rows};
 
 pub(super) fn validate(p: &GenerationOptions, limits: GenerationLimits) -> Result<(), GenerationError> {
     if p.max_new_tokens == 0 || p.max_new_tokens > limits.max_new_tokens || p.min_new_tokens > p.max_new_tokens
@@ -31,13 +31,12 @@ pub(super) fn validate(p: &GenerationOptions, limits: GenerationLimits) -> Resul
     Ok(())
 }
 
-/// Counts + compact legal IDs/logits + the largest pinned Nucleus allocation.
-/// Stack top-k arrays have an additional conservative allowance. This is a
-/// payload bound, not allocator/RSS measurement or a no-hot-allocation claim.
+/// Worst-case counts plus the larger of the two admitted ranked workspaces.
 pub(in crate::native_engine) fn workspace_bytes() -> Result<u64, GenerationError> {
-    let per_row = 2 * size_of::<u32>() + size_of::<f32>() + size_of::<NucleusToken>();
-    (NANBEIGE_VOCAB_SIZE as u64).checked_mul(per_row as u64)
-        .and_then(|n| n.checked_add(4096)).ok_or(GenerationError::Limit("sampler accounting"))
+    let rows = NANBEIGE_VOCAB_SIZE as u64;
+    let widest = WideTopK::workspace_bytes(NANBEIGE_VOCAB_SIZE)
+        .ok_or(GenerationError::Limit("sampler accounting"))?;
+    Ok(rows * size_of::<u32>() as u64 + widest.max(rows * size_of::<NucleusToken>() as u64) + 4096)
 }
 fn tracks_frequencies(p: &GenerationOptions) -> bool {
     p.repetition_penalty_milli != 1000 || p.presence_penalty_milli != 0 || p.frequency_penalty_milli != 0
@@ -55,7 +54,7 @@ fn wide_top_k(p: &GenerationOptions) -> usize {
 pub(super) fn generation_workspace_bytes(p: &GenerationOptions) -> Result<u64, GenerationError> {
     let mut per_row = if tracks_frequencies(p) { size_of::<u32>() } else { 0 };
     if let GenerationSampling::Seeded { top_k: None, .. } = &p.sampling {
-        per_row += size_of::<u32>() + size_of::<f32>() + size_of::<NucleusToken>();
+        per_row += size_of::<NucleusToken>();
     }
     // The fixed allowance covers the bounded top-k heap, ranked copy and
     // at most MAX_TOP_K restricted nucleus entries on the stack-heap path.
@@ -65,7 +64,7 @@ pub(super) fn generation_workspace_bytes(p: &GenerationOptions) -> Result<u64, G
 }
 
 pub(in crate::native_engine) struct Workspace {
-    counts: Vec<u32>, ids: Vec<u32>, logits: Vec<f32>, last_selected_id: Option<u32>,
+    counts: Vec<u32>, nucleus_rows: Vec<NucleusToken>, nucleus_max: f32, last_selected_id: Option<u32>,
     greedy_best: Option<(u32, f32)>, bounded_top: TopK, wide_top: WideTopK,
 }
 impl Workspace {
@@ -77,8 +76,8 @@ impl Workspace {
         };
         let mut counts = reserved(frequency_rows)?;
         counts.resize(frequency_rows, 0_u32);
-        let mut result = Self { counts, ids: reserved(sampled_rows)?,
-            logits: reserved(sampled_rows)?, last_selected_id: None, greedy_best: None, bounded_top: TopK::empty(),
+        let mut result = Self { counts, nucleus_rows: reserved(sampled_rows)?, nucleus_max: f32::NEG_INFINITY,
+            last_selected_id: None, greedy_best: None, bounded_top: TopK::empty(),
             wide_top: WideTopK::new(wide_top_k(p)).map_err(sampler_error)? };
         for &id in prompt { result.commit(id)?; }
         Ok(result)
@@ -142,7 +141,8 @@ impl Workspace {
     /// buffers. The caller must supply EVERY legal row, in original ID order,
     /// before finishing; this private seam never invents absent logits.
     pub(in crate::native_engine) fn begin_legal_rows(&mut self) {
-        self.ids.clear(); self.logits.clear(); self.last_selected_id = None; self.greedy_best = None;
+        self.nucleus_rows.clear(); self.nucleus_max = f32::NEG_INFINITY;
+        self.last_selected_id = None; self.greedy_best = None;
         self.bounded_top.clear(); self.wide_top.clear();
     }
 
@@ -197,9 +197,9 @@ impl Workspace {
             }
             return self.bounded_top.offer(id as usize, processed, *k).map_err(sampler_error);
         }
-        // Compact IDs remain increasing, preserving the pinned sampler's
-        // lowest-original-ID tie break without feeding artificial -Inf.
-        self.ids.push(id); self.logits.push(processed);
+        // Keep the original ID on the row through normalization, ranking and drawing.
+        self.nucleus_max = self.nucleus_max.max(processed);
+        self.nucleus_rows.push(NucleusToken::unweighted(id as usize, processed));
         Ok(())
     }
 
@@ -229,12 +229,12 @@ impl Workspace {
                     let id = select_from_top(&ranked, p, uniform, control, step)?;
                     return u32::try_from(id).map_err(|_| GenerationError::InvalidLogits);
                 }
-                if self.ids.is_empty() { return Err(GenerationError::NoLegalToken); }
-                Nucleus::exact_top_p_with_control(&self.logits, p, control, step)
-                    .and_then(|n| n.select_uniform_with_control(uniform, control, step)).map_err(sampler_error)?
+                if self.nucleus_rows.is_empty() { return Err(GenerationError::NoLegalToken); }
+                sample_nucleus_rows(&mut self.nucleus_rows, self.nucleus_max, p, uniform, control, step)
+                    .map_err(sampler_error)?
             }
         };
-        self.ids.get(selected).copied().ok_or(GenerationError::InvalidLogits)
+        u32::try_from(selected).map_err(|_| GenerationError::InvalidLogits)
     }
     #[cfg(test)]
     fn finish_legal_rows(&mut self, p: &GenerationOptions, key: StableRequestKey,
@@ -360,17 +360,20 @@ mod tests {
                 let expected = dense.select_legal(&raw, &p, key, sample, step,
                     |id| rows.binary_search(&id).is_ok()).unwrap();
                 let mut selected = Workspace::for_generation(&[2, 2, 3, 7, 7, 7, 11], &p).unwrap();
-                let capacities = (selected.ids.capacity(), selected.logits.capacity(), selected.counts.capacity());
+                let capacities = (selected.nucleus_rows.capacity(), selected.counts.capacity());
                 selected.begin_legal_rows();
                 for ids in rows.chunks(block) {
                     let logits: Vec<_> = ids.iter().map(|&id| raw[id as usize]).collect();
                     selected.extend_legal_rows(ids, &logits, &p, step).unwrap();
                 }
-                assert_eq!(selected.ids, dense.ids);
-                assert_eq!(selected.logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
-                    dense.logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
                 assert_eq!(selected.finish_legal_rows(&p, key, sample, step).unwrap(), expected);
-                assert_eq!((selected.ids.capacity(), selected.logits.capacity(), selected.counts.capacity()), capacities);
+                for (a, b) in selected.nucleus_rows.iter().zip(&dense.nucleus_rows) {
+                    assert_eq!(a.token().token_id(), b.token().token_id());
+                    assert_eq!(a.token().logit().to_bits(), b.token().logit().to_bits());
+                    assert_eq!(a.probability().to_bits(), b.probability().to_bits());
+                }
+                assert_eq!(selected.nucleus_rows.len(), dense.nucleus_rows.len());
+                assert_eq!((selected.nucleus_rows.capacity(), selected.counts.capacity()), capacities);
             } } }
         }
     }
@@ -419,7 +422,47 @@ mod tests {
                 |_| { visits.set(visits.get() + 1); false }, &mut control);
             assert!(matches!(result, Err(GenerationError::Cancelled(actual)) if actual == cause));
             assert_eq!(visits.get(), SAMPLING_CHECKPOINT_STRIDE);
-            assert!(workspace.ids.is_empty());
+            assert!(workspace.nucleus_rows.is_empty());
+        }
+    }
+
+    #[test]
+    fn full_nucleus_reuses_its_reservation_across_sparse_rows_and_cancelled_draws() {
+        let seed = [37; 32];
+        let key = StableRequestKey::from_canonical_digest([91; 32]);
+        let mut p = GenerationOptions::greedy(2, 100, 0);
+        p.sampling = GenerationSampling::Seeded { effective_seed: seed, temperature_milli: 1000,
+            top_k: None, top_p_ppm: 830_000 };
+        let bytes = (NANBEIGE_VOCAB_SIZE * size_of::<NucleusToken>()) as u64 + 4096;
+        assert_eq!(generation_workspace_bytes(&p).unwrap(), bytes);
+        assert!(p.validate(GenerationLimits { max_sampler_bytes: bytes - 1, ..Default::default() }).is_err());
+        let mut ws = Workspace::for_generation(&[], &p).unwrap();
+        let allocation = ws.nucleus_rows.as_ptr();
+        let ids: Vec<u32> = (0..1025).map(|i| 2 * i + 7).collect();
+        let raw: Vec<_> = ids.iter().map(|id| ((*id * 7) % 13) as f32 - 6.0).collect();
+
+        struct Deadline(usize);
+        impl DecodeStepControl for Deadline {
+            fn checkpoint(&mut self, _: usize) -> Option<DecodeCancellationKind> {
+                self.0 -= 1;
+                (self.0 == 0).then_some(DecodeCancellationKind::Deadline)
+            }
+        }
+        ws.begin_legal_rows();
+        ws.extend_legal_rows(&ids, &raw, &p, 0).unwrap();
+        assert!(matches!(ws.finish_legal_rows_with_control(&p, key, 0, 0, &mut Deadline(4)),
+            Err(GenerationError::Cancelled(DecodeCancellationKind::Deadline))));
+
+        for length in [3, ids.len(), 1, 257] {
+            let reference = Nucleus::exact_top_p(&raw[..length], 0.83).unwrap();
+            for sample in 0..12 {
+                ws.begin_legal_rows();
+                ws.extend_legal_rows(&ids[..length], &raw[..length], &p, 0).unwrap();
+                let uniform = addressed_uniform(Seed256::from(seed), key, DrawAddress::new(sample, 0, 0));
+                assert_eq!(ws.finish_legal_rows(&p, key, sample, 0).unwrap(),
+                    ids[reference.select_uniform(uniform).unwrap()]);
+                assert_eq!(ws.nucleus_rows.as_ptr(), allocation);
+            }
         }
     }
 
@@ -443,7 +486,7 @@ mod tests {
                 let winner = workspace.select_legal(&raw, &p, key, sample, 0, |id| id % 3 != 0).unwrap();
                 assert_eq!(winner as usize, allowed[index]);
             }
-            assert_eq!((workspace.ids.capacity(), workspace.logits.capacity()), (0, 0));
+            assert_eq!(workspace.nucleus_rows.capacity(), 0);
         } }
     }
 
@@ -503,7 +546,7 @@ mod tests {
             assert!(p.validate(GenerationLimits { max_sampler_bytes: expected_bytes, ..Default::default() }).is_ok());
             assert!(p.validate(GenerationLimits { max_sampler_bytes: expected_bytes - 1, ..Default::default() }).is_err());
             assert_eq!(workspace.select_legal(&raw, &p, key, 0, 0, |_| true).unwrap(), expected);
-            assert_eq!((workspace.ids.capacity(), workspace.logits.capacity()), (0, 0));
+            assert_eq!(workspace.nucleus_rows.capacity(), 0);
             assert_eq!(workspace.counts.len(), count_rows);
             assert!(workspace.commit(NANBEIGE_VOCAB_SIZE as u32).is_err());
         }

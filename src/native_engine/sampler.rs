@@ -496,29 +496,15 @@ impl Nucleus {
         if !(top_p.is_finite() && top_p > 0.0 && top_p <= 1.0) {
             return Err(SamplerError::InvalidTopP);
         }
-        let mut maximum = logits[0];
-        for &logit in &logits[1..] {
-            checkpoints.visit()?;
-            maximum = maximum.max(logit);
-        }
-        checkpoints.checkpoint()?;
         let mut ranked = Vec::new();
         ranked.try_reserve_exact(logits.len()).map_err(|_| SamplerError::Allocation)?;
-        let mut normalizer = 0.0_f64;
-        for (token_id, logit) in logits.iter().copied().enumerate() {
+        let mut maximum = f32::NEG_INFINITY;
+        for (token_id, &logit) in logits.iter().enumerate() {
             checkpoints.visit()?;
-            let weight = (f64::from(logit) - f64::from(maximum)).exp();
-            normalizer += weight;
-            // Store the numerator until extraction so each row needs one exp.
-            ranked.push(NucleusToken {
-                token: RankedToken { token_id, logit },
-                probability: weight,
-            });
+            maximum = maximum.max(logit);
+            ranked.push(NucleusToken::unweighted(token_id, logit));
         }
-        debug_assert!(normalizer.is_finite() && normalizer > 0.0);
-        checkpoints.checkpoint()?;
-        let cutoff_mass = retain_nucleus(&mut ranked, normalizer, top_p, &mut checkpoints)?;
-        checkpoints.checkpoint()?;
+        let cutoff_mass = normalize_and_rank(&mut ranked, maximum, top_p, &mut checkpoints)?;
         Ok(Self { entries: ranked, cutoff_mass })
     }
 
@@ -556,19 +542,48 @@ impl Nucleus {
     pub fn select_uniform_with_control<C: DecodeStepControl + ?Sized>(&self, uniform: f64,
         control: &mut C, step: usize) -> Result<usize, SamplerError> {
         let mut checkpoints = SamplingCheckpoints::new(control, step);
-        checkpoints.checkpoint()?;
-        validate_uniform(uniform)?;
-        let last = self.entries.last().ok_or(SamplerError::EmptyLogits)?;
-        let mut cumulative = 0.0;
-        let mut selected = last.token.token_id;
-        for candidate in &self.entries {
-            checkpoints.visit()?;
-            cumulative += candidate.probability / self.cutoff_mass;
-            if uniform < cumulative { selected = candidate.token.token_id; break; }
-        }
-        checkpoints.checkpoint()?;
-        Ok(selected)
+        draw_nucleus(&self.entries, self.cutoff_mass, uniform, &mut checkpoints)
     }
+}
+
+/// The caller refills this admitted buffer in original token-ID order each step.
+pub(super) fn sample_nucleus_rows<C: DecodeStepControl + ?Sized>(rows: &mut Vec<NucleusToken>,
+    maximum: f32, top_p: f64, uniform: f64, control: &mut C, step: usize) -> Result<usize, SamplerError> {
+    let mut checkpoints = SamplingCheckpoints::new(control, step);
+    let mass = normalize_and_rank(rows, maximum, top_p, &mut checkpoints)?;
+    draw_nucleus(rows, mass, uniform, &mut checkpoints)
+}
+
+fn normalize_and_rank<C: DecodeStepControl + ?Sized>(rows: &mut Vec<NucleusToken>, maximum: f32, top_p: f64,
+    checkpoints: &mut SamplingCheckpoints<'_, C>) -> Result<f64, SamplerError> {
+    checkpoints.checkpoint()?;
+    if rows.is_empty() { return Err(SamplerError::EmptyLogits); }
+    let mut normalizer = 0.0;
+    for row in rows.iter_mut() {
+        checkpoints.visit()?;
+        row.probability = (f64::from(row.token.logit) - f64::from(maximum)).exp();
+        normalizer += row.probability;
+    }
+    checkpoints.checkpoint()?;
+    let mass = retain_nucleus(rows, normalizer, top_p, checkpoints)?;
+    checkpoints.checkpoint()?;
+    Ok(mass)
+}
+
+fn draw_nucleus<C: DecodeStepControl + ?Sized>(entries: &[NucleusToken], cutoff_mass: f64,
+    uniform: f64, checkpoints: &mut SamplingCheckpoints<'_, C>) -> Result<usize, SamplerError> {
+    checkpoints.checkpoint()?;
+    validate_uniform(uniform)?;
+    let last = entries.last().ok_or(SamplerError::EmptyLogits)?;
+    let mut cumulative = 0.0;
+    let mut selected = last.token.token_id;
+    for candidate in entries {
+        checkpoints.visit()?;
+        cumulative += candidate.probability / cutoff_mass;
+        if uniform < cumulative { selected = candidate.token.token_id; break; }
+    }
+    checkpoints.checkpoint()?;
+    Ok(selected)
 }
 
 fn retain_nucleus<C: DecodeStepControl + ?Sized>(
@@ -634,6 +649,10 @@ pub struct NucleusToken {
 }
 
 impl NucleusToken {
+    pub(super) fn unweighted(token_id: usize, logit: f32) -> Self {
+        Self { token: RankedToken { token_id, logit }, probability: 0.0 }
+    }
+
     /// Candidate identity and original pre-softmax logit.
     #[must_use]
     pub const fn token(self) -> RankedToken {
