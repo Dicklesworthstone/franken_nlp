@@ -122,6 +122,9 @@ struct Int4Args {
     /// Populated only by explicit request parsers supporting this policy.
     #[arg(skip)]
     input_encoding: input_encoding::InputEncodingArgs,
+    /// Supplied by the classify/classify-map CLI when the input is plain document text.
+    #[arg(skip)]
+    inline_labels: Option<scored::inline_labels::InlineLabels>,
     /// Parsed only by routes owning a complete request or resident batch team.
     #[arg(skip)]
     compute: compute::Args,
@@ -227,8 +230,8 @@ pub(super) fn definition() -> clap::Command {
         .subcommand(compute::definition(input_encoding::definition(task("generate", "Generate from a bounded UTF-8 prompt using the pinned template"))))
         .subcommand(compute::definition(input_encoding::definition(task("chat", "Complete a bounded JSON system/user/assistant transcript"))))
         .subcommand(stream::definition())
-        .subcommand(compute::definition(input_encoding::definition(classify::prefill_definition(classify::definition()))))
-        .subcommand(classify_map::threaded_definition())
+        .subcommand(scored::inline_labels::definition(compute::definition(input_encoding::definition(classify::prefill_definition(classify::definition())))))
+        .subcommand(scored::inline_labels::definition(classify_map::threaded_definition()))
         .subcommand(classify_map::corpus::definition())
         .subcommand(compute::definition(input_encoding::definition(sentiment::definition())))
         .subcommand(compute::definition(input_encoding::definition(sampled_sentiment::definition())))
@@ -453,6 +456,9 @@ impl Int4Command {
             _ => return Err(clap::Error::raw(clap::error::ErrorKind::InvalidSubcommand, "source-int4 task refused")),
         };
         let mut args = Int4Args::from_arg_matches(matches)?;
+        if matches!(name, "classify" | "classify-map") {
+            args.inline_labels = scored::inline_labels::parse(matches)?;
+        }
         if matches!(name, "generate" | "chat" | "classify" | "classify-map" | "classify-corpus" | "sentiment" | "sentiment-sampled" | "sentiment-sampled-map" | "sentiment-sampled-corpus" | "sentiment-sampled-batch" | "sentiment-map" | "sentiment-corpus" | "judge" | "faithfulness-map" | "faithfulness-corpus" | "extract" | "ner" | "keyphrases" | "summarize" | "answer" | "score-batch"
             | "redact" | "redact-document" | "redact-corpus" | "resolve" | "resolve-corpus"
             | "extract-batch" | "ner-batch" | "keyphrases-batch" | "summarize-batch" | "answer-batch"

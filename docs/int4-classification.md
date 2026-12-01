@@ -7,6 +7,19 @@ candidate, not a calibrated classifier or canonical FNLPQ format.
 
 ## Command-line execution
 
+To score a plain UTF-8 document against label IDs, pass `--labels`. Use
+`--multi` when a document may have several independent labels.
+
+```sh
+fnlp candidate source-int4 classify --source-dir model --source-manifest manifest.json \
+  --memory-mib 8192 --labels billing,shipping,returns ticket.txt
+```
+
+The same flags work with `classify-map` for documents that span multiple
+contexts, and with the snapshot input options. Both paths use the existing
+classification planner, scoring policy and resource limits. For labels with
+descriptions, custom thresholds or commas in the label text, use JSON.
+
 A classification request uses the same JSON contract as `fnlp candidate classify`:
 
 ```json

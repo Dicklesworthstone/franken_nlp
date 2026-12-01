@@ -60,7 +60,7 @@ fn cohort_budget(quote: Int4ClassificationMapCohortMemoryRequirement, work: Int4
         max_output_bytes: quote.max_cohort_output_bytes }
 }
 
-pub(super) fn execute(args: Int4Args, options: MapArgs, _admitted: MapLimits,
+pub(super) fn execute(mut args: Int4Args, options: MapArgs, _admitted: MapLimits,
     input: &mut impl Read, output: &mut impl Write) -> Result<(), CandidateError> {
     let started = Instant::now();
     let limits = options.validate_with_threads(&args)?;
@@ -82,9 +82,8 @@ pub(super) fn execute(args: Int4Args, options: MapArgs, _admitted: MapLimits,
             .map_err(|_| CandidateError::Input)?, args.max_input_bytes)? };
     remaining()?;
     let budget = options.budget(common, limits.planning.max_labels)?;
-    let request = classify::parse_request(&text, budget, args.max_input_bytes)?;
+    let request = classify::document_request(&mut args, text, budget)?;
     options.admit_request(&request)?;
-    drop(text);
     remaining()?;
     let cancellation = CancellationToken::default();
     let model = super::super::runtime::load_model_with_failure(&engine, &args, common,

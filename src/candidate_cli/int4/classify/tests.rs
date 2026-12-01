@@ -224,3 +224,24 @@ fn source_scalar_and_pinned_snapshot_simd_classification_match_and_complete_all_
     // The explicitly requested snapshot is preserved, including on a later
     // failed assertion. No model-quality or performance claim is inferred.
 }
+
+#[test]
+fn raw_int4_classification_builds_the_same_request_for_single_context_and_document_maps() {
+    let baseline = command(&[]);
+    let scoring = scoring(&baseline);
+    let budget = scoring.budget(scoring.validate(&baseline.args).unwrap());
+    let document = "  refund <think>\r\n退款  ";
+    let json = serde_json::json!({"document":document,"labels":[{"id":"billing"},{"id":"refund"}],
+        "mode":"multi_label"}).to_string();
+    for name in ["classify", "classify-map"] {
+        let matches = crate::candidate_cli::definition().try_get_matches_from([
+            "candidate", "source-int4", name, "--source-dir", "source", "--source-manifest", "manifest",
+            "--memory-mib", "8192", "--labels", "billing,refund", "--multi",
+        ]).unwrap();
+        let CandidateCommand::SourceInt4(mut c) = CandidateCommand::from_matches(&matches).unwrap()
+            else { panic!("wrong source-int4 command") };
+        let expected = parse_request(&json, budget, c.args.max_input_bytes).unwrap();
+        let actual = document_request(&mut c.args, document.to_owned(), budget).unwrap();
+        assert!(actual == expected);
+    }
+}

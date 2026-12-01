@@ -190,4 +190,12 @@ pub(super) fn parse_request(text: &str, budget: TaskBudget, cap: usize) -> Resul
     }
 }
 
+pub(super) fn document_request(args: &mut Int4Args, document: String, budget: TaskBudget)
+    -> Result<ClassificationRequest, CandidateError> {
+    match args.inline_labels.take() {
+        Some(labels) => labels.request(document, budget, args.max_input_bytes),
+        None => parse_request(&document, budget, args.max_input_bytes),
+    }
+}
+
 #[cfg(test)] mod tests;
