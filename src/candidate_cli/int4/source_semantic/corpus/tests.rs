@@ -35,8 +35,12 @@ impl Write for NoWrite {
 fn both_fixed_tasks_support_source_snapshot_save_and_compact_team_routes() {
     for kind in [Kind::Summarize, Kind::Answer] {
         for snapshot in [false, true] {
-            for flags in [&[][..], &["--compute-threads", "4"][..],
-                &["--input-encoding", "safe-bpe-v1", "--compute-threads", "4"][..]] {
+            for (flags, threads, rows) in [(&[][..], 1, None),
+                (&["--compute-threads", "4"][..], 4, None),
+                (&["--prefill-rows", "1"][..], 1, Some(1)),
+                (&["--prefill-rows", "64", "--compute-threads", "4"][..], 4, Some(64)),
+                (&["--input-encoding", "safe-bpe-v1", "--compute-threads", "4"][..], 4, None),
+                (&["--input-encoding", "safe-bpe-v1", "--prefill-rows", "8", "--compute-threads", "4"][..], 4, Some(8))] {
                 let mut selected = flags.to_vec(); selected.push("population.ndjson");
                 let (args, batch) = command(kind, &selected, snapshot);
                 let initial = batch.validate(&args).unwrap();
@@ -47,11 +51,13 @@ fn both_fixed_tasks_support_source_snapshot_save_and_compact_team_routes() {
                 assert_eq!(task.budget(), limits.task);
                 assert_eq!(args.input, PathBuf::from("population.ndjson"));
                 assert_eq!(initial.snapshot_pin.is_some(), snapshot);
-                assert_eq!(limits.common.compute.threads, if flags.is_empty() { 1 } else { 4 });
+                assert_eq!(limits.common.compute.threads, threads);
+                assert_eq!(limits.common.compute, args.compute.admit_with_prefill(args.group_width, limits.common.prefill).unwrap());
                 assert!(args.input_encoding.is_default(), "semantic input uses its own aggregate ledger");
                 assert_eq!(limits.common.result_bytes, semantic.limits.max_output_bytes as usize);
                 assert_eq!(limits.task.max_output_bytes, 1 << 20);
-                assert!(limits.common.prefill.is_none());
+                assert_eq!(limits.common.prefill.map(|prefill| prefill.max_batch_rows), rows);
+                assert_eq!(limits.native.max_model_work, semantic.max_model_work);
             }
         }
         let (args, batch) = command(kind, &["--save-snapshot", "private-new-snapshot"], false);
@@ -199,6 +205,7 @@ fn invalid_paths_limits_and_unsupported_kinds_refuse_before_private_io() {
             &["--max-total-attention-pairs", "0"][..], &["--max-total-dot-products", "0"][..],
             &["--max-total-multiply-accumulates", "0"][..], &["--max-total-mask-node-visits", "0"][..],
             &["--compute-threads", "0"][..], &["--compute-threads", "65"][..],
+            &["--prefill-rows", "0"][..], &["--prefill-rows", "65"][..],
             &["--max-mask-node-visits", "1"][..], &["--preparation-mib", "1"][..],
             &["--options", "-"][..], &["--options", "https://example.invalid/private-options"][..],
         ] {
@@ -218,10 +225,10 @@ fn invalid_paths_limits_and_unsupported_kinds_refuse_before_private_io() {
 }
 
 #[test]
-fn generation_selected_rows_prefill_and_cohorts_are_never_silently_accepted() {
+fn generation_selected_rows_and_cohorts_are_never_silently_accepted() {
     for kind in [Kind::Summarize, Kind::Answer] {
         for flags in [
-            &["--seed", PIN][..], &["--logprobs"][..], &["--prefill-rows", "1"][..],
+            &["--seed", PIN][..], &["--logprobs"][..],
             &["--max-selected-rows", "32"][..], &["--cohort-documents", "2"][..],
             &["--defaults", "private-defaults"][..], &["--think"][..],
         ] {

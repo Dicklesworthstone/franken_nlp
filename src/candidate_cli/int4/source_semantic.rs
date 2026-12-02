@@ -39,12 +39,6 @@ pub(super) fn definitions() -> Vec<clap::Command> {
 }
 impl SemanticSourceArgs {
     pub(super) fn from_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
-        // Resident and retained compositions keep their existing prompt
-        // schedule until their processors own the corresponding admission.
-        if matches.value_source("prefill_rows") == Some(clap::parser::ValueSource::CommandLine) {
-            return Err(clap::Error::raw(clap::error::ErrorKind::ArgumentConflict,
-                "this INT4 semantic source workflow requires sequential prompt execution"));
-        }
         Self::from_matches_with_prefill(matches)
     }
     pub(super) fn from_matches_with_prefill(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
@@ -55,7 +49,6 @@ impl SemanticSourceArgs {
             input_encoding: input_encoding::DocumentInputEncodingArgs::from_matches(matches)? })
     }
     pub(super) fn validate(&self, args: &Int4Args) -> Result<Int4Limits, CandidateError> {
-        if args.prefill()?.is_some() { return Err(CandidateError::Arguments); }
         self.validate_with_prefill(args)
     }
     fn validate_with_prefill(&self, args: &Int4Args) -> Result<Int4Limits, CandidateError> {

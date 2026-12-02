@@ -98,9 +98,24 @@ reservation, review work, tokenizer allowance, or original deadline. The
 original evidence, statement order and task identity retain their existing
 contracts; complete model-output parity still requires the gated model run.
 
-Omitting the flag preserves sequential prompts. Semantic batch/job commands
-and `extract-semantic` continue to refuse explicit prefill until their own
-composition and admission paths support it.
+The same option is available on `summarize-semantic-batch`,
+`answer-semantic-batch`, and their `-job start|resume` counterparts. One fixed
+worker team serves the complete stream or all pending job records. Coordinator
+prompt storage is reserved at its peak across records and reviews; actual
+temporary allocations remain bounded by that reservation. A flush or a new
+record cannot renew native/mask work. Each complete record or attempt retains
+its existing source-plus-review tokenizer allowance.
+
+Retained jobs authenticate the same task recipe regardless of physical prompt
+or worker width. Resume can select a different width only after fresh memory
+admission, while previously spent attempts and work remain spent. Omitting
+the flag preserves sequential prompts.
+
+Library callers use `batch_int4_semantic_source_layer_major` and
+`batch_int4_semantic_source_layer_major_with_threads` with a matching
+`int4_source_semantic_corpus_requirements_with_prefill` quote. The corresponding
+job APIs and resource contract are described in the
+[durable source-review guide](source-semantic-jobs.md#prompt-and-worker-scheduling).
 
 ## Compact input across generation and review
 

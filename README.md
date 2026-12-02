@@ -4311,8 +4311,9 @@ The single-request summary and answer review commands also accept
 This composes with `--compute-threads` and compact input. Coordinator prompt
 scratch and fixed worker storage are separately admitted before private IO;
 source reservations and cumulative review limits retain their existing scope.
-Semantic batch/job routes and extraction field review keep their existing
-prompt schedules.
+Semantic summary/answer batches and retained jobs use the same bounded prompt
+path throughout all records and reviews. Prompt width may change on resume
+after fresh admission without changing the task or renewing lifetime work.
 
 All three composed review commands (`extract-semantic`, `summarize-semantic`
 and `answer-semantic`) also accept `--input-encoding safe-bpe-v1`, including
@@ -4385,7 +4386,7 @@ fnlp candidate source-int4 answer-semantic-batch questions.ndjson \
   --snapshot /models/nanbeige.int4.snapshot \
   --expected-model-sha256 "$EXPECTED_MODEL_SHA256" \
   --memory-mib 32768 --semantic-options source-semantic.json \
-  --compute-threads 4 --max-requests 100 \
+  --compute-threads 4 --prefill-rows 8 --max-requests 100 \
   --max-total-output-bytes 536870912 \
   --max-total-forward-positions 10000000 \
   --max-total-projected-logits 20000000000 \
@@ -4410,6 +4411,10 @@ not selectively dropped, retrieved or truncated. `--input-encoding safe-bpe-v1`
 shares one tokenizer ledger per record across generation and all reviews.
 Serial execution and one persistent `--compute-threads` team support source
 conversion, independently pinned snapshots and optional snapshot saving.
+`--prefill-rows 1..64` applies bounded layer-major prompts to generation and
+every review head. Coordinator prompt scratch is quoted once at its peak,
+separately from fixed worker buffers; records and flushes do not multiply
+these reservations or renew any work allowance.
 
 The complete memory peak is admitted before source options, population or
 model IO; only the bounded semantic-options file is read first. Every stdout
@@ -6583,7 +6588,10 @@ pending items. A failed review commits no partial source result.
 Source conversion, pinned snapshots, compact input, persistent CPU teams and
 explicit retained-input replay share the durable route. Stdout is metadata
 only; complete reviewed results remain in the protected spool and optional
-ordered materialization. See the [start/resume guide](docs/source-semantic-jobs.md)
+ordered materialization. `--prefill-rows 1..64` covers every pending source
+task and review on the same team. Prompt and worker widths may change after
+fresh memory admission on resume; task commitments and spent work stay fixed.
+See the [start/resume guide](docs/source-semantic-jobs.md)
 for concrete commands and lifetime limits. Review retains its existing
 same-model, uncalibrated diagnostic scope. Compilation and executable gates
 remain unrun.

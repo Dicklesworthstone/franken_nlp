@@ -88,6 +88,31 @@ the frozen source-planning ceiling. `--max-result-bytes` bounds the original
 source result; the semantic options' `limits.max_output_bytes` bounds the
 complete reviewed result and must fit the job's `max_result_bytes`.
 
+## Prompt and worker scheduling
+
+`--prefill-rows N` accepts 1 through 64 and applies bounded layer-major prompts
+to generation and every complete-statement review in all pending records.
+It combines with byte fallback or Safe-BPE and `--compute-threads N`. One fixed
+team spans the invocation; no record, review or refill forms another team.
+The default without `--prefill-rows` keeps sequential prompts.
+
+Prompt width and worker width are physical resource choices and remain outside
+the authenticated task recipe. Resume may change either after fresh aggregate
+memory admission. It still authenticates the complete original input, model,
+generation/review/tokenizer policies and lifetime limits. Spent attempts and
+all six persisted native/mask work axes are preserved.
+
+Coordinator prompt scratch is quoted once at its peak, separately from fixed
+worker buffers, retained input, private preparation, journal and complete
+combined output. The host verifies each prepared record against the same
+schedule and retains live owners through physical worker join.
+
+Library callers use `job_int4_semantic_source_layer_major` or
+`job_int4_semantic_source_layer_major_with_threads` and
+`int4_source_semantic_job_requirements_with_prefill`. Supply the same
+`Int4PrefillLimits` to the quote and execution. The existing no-prefill APIs
+retain their sequential prompt schedule and recipe representation.
+
 ## Start and resume
 
 Use the complete `source-semantic.json` policy from the linked guide. Set
@@ -99,7 +124,7 @@ fnlp candidate source-int4 summarize-semantic-job start documents.ndjson \
   --snapshot ./nanbeige.int4.snapshot --expected-model-sha256 "$MODEL_SHA256" \
   --memory-mib 8192 --context-tokens 2048 --max-input-bytes 65536 \
   --semantic-options ./source-semantic.json --max-mask-node-visits 2000000000 \
-  --input-encoding safe-bpe-v1 --compute-threads 2 \
+  --input-encoding safe-bpe-v1 --compute-threads 2 --prefill-rows 8 \
   --store-results --job-dir /private/source-review-job --job-id "$JOB_ID" \
   --key-file /private/source-review-job.key --limits ./source-review-job-limits.json
 
@@ -107,7 +132,7 @@ fnlp candidate source-int4 summarize-semantic-job resume documents.ndjson \
   --snapshot ./nanbeige.int4.snapshot --expected-model-sha256 "$MODEL_SHA256" \
   --memory-mib 8192 --context-tokens 2048 --max-input-bytes 65536 \
   --semantic-options ./source-semantic.json --max-mask-node-visits 2000000000 \
-  --input-encoding safe-bpe-v1 --compute-threads 2 \
+  --input-encoding safe-bpe-v1 --compute-threads 4 --prefill-rows 4 \
   --store-results --job-dir /private/source-review-job --job-id "$JOB_ID" \
   --key-file /private/source-review-job.key --limits ./source-review-job-limits.json \
   --materialize
@@ -134,7 +159,7 @@ complete original population on every invocation.
 Compact input gives each complete attempt one tokenizer allowance shared by
 source/question/passages and all review prompts. Its exact caps are frozen in
 the recipe. One persistent CPU team may span all pending records and reviews;
-physical thread width can change on authenticated resume without renewing work.
+physical prompt and thread widths can change on authenticated resume without renewing work.
 The full preparation, input, native, combined-output, journal, serialization
 and worker peak is quoted before key, source-options, population or model IO,
 after bounded semantic-options and limits reads. Record-specific semantic

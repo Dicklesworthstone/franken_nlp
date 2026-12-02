@@ -5,7 +5,7 @@ use crate::{
     NlpEngine, MemoryClass,
     candidate_cli::runtime::owned_jobs::{host_failure as owned_failure, job_failure, open_mode, progress_report},
     hosted::{CancellationToken, HostedError, Int4HostError, Int4SourceSemanticJobRequirements,
-        NativeLimits, RunLimits, int4_source_semantic_job_requirements,
+        NativeLimits, RunLimits, int4_source_semantic_job_requirements_with_prefill,
         corpus::jobs::{HostedJobError, JobHostLimits, SourceJobRequest}},
     jobs::{JobError, JobSecret, runner::{JobRunError,
         source::grouped_int4::semantic::Int4SemanticSourceJobConfig}},
@@ -68,12 +68,15 @@ pub(super) fn execute<R: Read + Send + 'static>(mode: RunMode, args: Int4Args,
     let job_id = job.storage.job_id; let materialize = job.storage.materialize;
     let request = SourceJobRequest { root: job.storage.job_dir, key, job_id, limits: lifetime,
         mode: open_mode(mode, job.storage.input_retention).map_err(storage_failure)?, materialize };
-    let progress = if common.compute.threads > 1 {
-        engine.job_int4_semantic_source_with_threads(&model, config, request, host,
-            common.kernel, common.compute.threads, reader, cancellation.clone())
-    } else {
-        engine.job_int4_semantic_source(&model, config, request, host,
-            common.kernel, reader, cancellation.clone())
+    let progress = match (common.compute.threads > 1, common.prefill) {
+        (false, None) => engine.job_int4_semantic_source(&model, config, request, host,
+            common.kernel, reader, cancellation.clone()),
+        (false, Some(prefill)) => engine.job_int4_semantic_source_layer_major(&model, config, request, host,
+            common.kernel, prefill, reader, cancellation.clone()),
+        (true, None) => engine.job_int4_semantic_source_with_threads(&model, config, request, host,
+            common.kernel, common.compute.threads, reader, cancellation.clone()),
+        (true, Some(prefill)) => engine.job_int4_semantic_source_layer_major_with_threads(&model, config, request, host,
+            common.kernel, common.compute.threads, prefill, reader, cancellation.clone()),
     }.map_err(execution_failure)?;
     if let Some(cause) = cancellation.cause() { return Err(cancelled(cause)); }
     remaining()?;
@@ -108,16 +111,23 @@ fn host_limits(args: &Int4Args, limits: JobExecutionLimits, remaining: Duration)
 fn requirements(args: &Int4Args, command: &JobArgs, limits: JobExecutionLimits,
     options: &Int4SourceSemanticOptions, job: JobLimits, remaining: Duration)
     -> Result<Int4SourceSemanticJobRequirements, Failure> {
-    int4_source_semantic_job_requirements(args.group_width, limits.task, options, judge_limits(options),
+    int4_source_semantic_job_requirements_with_prefill(args.group_width, limits.task, options, judge_limits(options),
         command.input_ceiling(limits, options), &command.semantic.input_encoding.policy()?, limits.native,
         host_limits(args, limits, remaining), job,
         command.storage.input_retention.input_memory().map_err(storage_failure)?,
-        (limits.common.compute.threads > 1).then_some(limits.common.compute.threads)).map_err(execution_failure)
+        (limits.common.compute.threads > 1).then_some(limits.common.compute.threads),
+        limits.common.prefill).map_err(execution_failure)
 }
 fn admit_memory(args: &Int4Args, mut limits: JobExecutionLimits, quote: Int4SourceSemanticJobRequirements)
     -> Result<JobExecutionLimits, Failure> {
     let mut common = limits.common;
-    if quote.native != common.native || quote.team_workspace_bytes != common.compute.workspace_bytes {
+    let prompt_bytes = common.prefill.map(Int4PrefillLimits::validate).transpose()
+        .map_err(|_| CandidateError::Arguments)?.unwrap_or(0);
+    let workspace = sum(&[common.native.rope_bytes, common.native.scratch_payload_bound,
+        ALLOCATOR_BYTES, prompt_bytes])?;
+    if quote.native != common.native || quote.team_workspace_bytes != common.compute.workspace_bytes
+        || !prefill::matches(args, common)? || quote.workspace_bytes != workspace
+        || common.compute != args.compute.admit_with_prefill(args.group_width, common.prefill)? {
         return Err(CandidateError::Identity.into());
     }
     let execution = quote.total_bytes().map_err(host_error)?;

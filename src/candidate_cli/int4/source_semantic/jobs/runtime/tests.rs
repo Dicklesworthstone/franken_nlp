@@ -18,11 +18,13 @@ fn runtime_revalidates_before_process_initialization_or_private_io() {
 #[test]
 fn both_tasks_price_complete_stage_owners_load_paths_retention_and_teams_exactly_once() {
     for kind in [Kind::Summarize, Kind::Answer] { for route in 0..3 { for compact in [false, true] {
-        for team in [false, true] { for retained in [false, true] {
+        for (team, rows) in [(false, None), (true, None), (false, Some("1")), (true, Some("8"))] {
+            for retained in [false, true] {
             let mut flags = Vec::new();
             if route == 1 { flags.extend(["--save-snapshot", "private-new.snapshot"]); }
             if compact { flags.extend(["--input-encoding", "safe-bpe-v1"]); }
             if team { flags.extend(["--compute-threads", "4"]); }
+            if let Some(rows) = rows { flags.extend(["--prefill-rows", rows]); }
             if retained { flags.extend(["--spool-input", "--max-retained-input-mib", "8"]); }
             let (command, args) = command(kind, "start", route == 2, &flags); let options = options(kind);
             let initial = command.args.validate(&args).unwrap(); let job = lifetime(&command.args, &args, &options);
@@ -35,9 +37,9 @@ fn both_tasks_price_complete_stage_owners_load_paths_retention_and_teams_exactly
             let semantic = Int4SourceSemanticHostLimits { native: host.native, masks: limits.native.masks.per_mask,
                 max_mask_node_visits: limits.native.masks.max_visits_per_item,
                 preparation_reserve_bytes: host.preparation_reserve_bytes,
-            }.requirements_with_encoding(args.group_width, limits.task, options.judge_budget, options.limits,
+            }.requirements_with_schedule(args.group_width, limits.task, options.judge_budget, options.limits,
                 judge_limits(&options), command.args.input_ceiling(limits, &options),
-                &command.args.semantic.input_encoding.policy().unwrap()).unwrap();
+                &command.args.semantic.input_encoding.policy().unwrap(), limits.common.prefill).unwrap();
             let recipe = 2 * SEMANTIC_SOURCE_JOB_RECIPE_BYTES as u64;
             assert_eq!(quote.preparation_bytes, semantic.preparation_bytes + recipe);
             assert_eq!(quote.input_bytes, ordinary - host.preparation_reserve_bytes + semantic.preparation_bytes + recipe);
@@ -61,6 +63,14 @@ fn both_tasks_price_complete_stage_owners_load_paths_retention_and_teams_exactly
             let mut exact = limits; exact.common.memory_bytes = admitted.common.minimum_memory_bytes;
             assert!(admit_memory(&args, exact, quote).is_ok()); exact.common.memory_bytes -= 1;
             assert_eq!(admit_memory(&args, exact, quote).unwrap_err().exit, ErrorCode::AdmissionOrResourceLimit);
+            let mut wrong = quote; wrong.workspace_bytes += 1;
+            assert_eq!(admit_memory(&args, limits, wrong).unwrap_err().exit,
+                ErrorCode::ArtifactIntegrityOrFormatOrVersion);
+            if limits.common.prefill.is_some() {
+                let mut changed = limits; changed.common.prefill = None;
+                assert_eq!(admit_memory(&args, changed, quote).unwrap_err().exit,
+                    ErrorCode::ArtifactIntegrityOrFormatOrVersion);
+            }
             let process = compute::resource_config(admitted.common);
             assert_eq!(process.scoped_cpu_children_per_coordinator, if team { 3 } else { 0 });
             assert_eq!(process.thread_ceiling, if team { 5 } else { 2 });
@@ -72,7 +82,7 @@ fn both_tasks_price_complete_stage_owners_load_paths_retention_and_teams_exactly
 #[test]
 fn retained_replay_keeps_complete_reviews_and_qa_memory_beyond_document_source_bytes() {
     for kind in [Kind::Summarize, Kind::Answer] {
-        let flags = ["--input-encoding", "safe-bpe-v1", "--compute-threads", "4"];
+        let flags = ["--input-encoding", "safe-bpe-v1", "--compute-threads", "4", "--prefill-rows", "8"];
         let (original, args) = command(kind, "resume", true, &flags); let options = options(kind);
         let initial = original.args.validate(&args).unwrap(); let job = lifetime(&original.args, &args, &options);
         let limits = original.args.lifetime_limits(&args, initial, &options, job).unwrap();

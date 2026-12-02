@@ -330,9 +330,11 @@ fn one_shot_reviews_compose_prompt_rows_compact_input_and_one_fixed_worker_team(
                 assert_eq!(admitted.compute, common.compute);
                 assert_eq!(admitted.result_bytes as u64, options.limits.max_output_bytes);
                 assert!(admitted.cohort.is_none());
-                // The shared resident/job entrypoint must still reject a
-                // prompt schedule it has not wired into its native processor.
-                assert_eq!(semantic.validate(&args).err(), Some(CandidateError::Arguments));
+                // The resident/job entrypoint shares the same physical quote;
+                // neither composition changes the underlying task budget.
+                let population = semantic.validate(&args).unwrap();
+                assert_eq!(population.compute, common.compute);
+                assert_eq!(population.prefill.unwrap().max_batch_rows, prefill.max_batch_rows);
             }
         }
         for rows in ["0", "65", "18446744073709551615"] {

@@ -55,7 +55,7 @@ impl Write for NoWrite {
 fn both_tasks_keep_exact_model_options_storage_and_compact_team_contracts() {
     for kind in [Kind::Summarize, Kind::Answer] { for operation in ["start", "resume"] {
         for snapshot in [false, true] { for compact in [false, true] {
-            let mut flags = vec!["--compute-threads", "4", "--materialize", "--options", "private-source-options.json",
+            let mut flags = vec!["--compute-threads", "4", "--prefill-rows", "3", "--materialize", "--options", "private-source-options.json",
                 if operation == "start" { "--spool-input" } else { "--use-retained-input" },
                 "--max-retained-input-mib", "8"];
             if compact { flags.extend(["--input-encoding", "safe-bpe-v1"]); }
@@ -69,7 +69,9 @@ fn both_tasks_keep_exact_model_options_storage_and_compact_team_contracts() {
             assert_eq!(command.mode.name(), operation);
             assert_eq!(args.input, PathBuf::from("-"));
             assert_eq!(initial.snapshot_pin.is_some(), snapshot);
-            assert_eq!(limits.common.compute.threads, 4); assert!(limits.common.prefill.is_none());
+            assert_eq!(limits.common.compute.threads, 4);
+            assert_eq!(limits.common.prefill.unwrap().max_batch_rows, 3);
+            assert_eq!(limits.common.compute, args.compute.admit_with_prefill(args.group_width, limits.common.prefill).unwrap());
             assert_eq!(limits.common.native, initial.native);
             assert_eq!(limits.task.max_output_bytes, 1 << 20);
             assert_eq!(limits.common.result_bytes, options.limits.max_output_bytes as usize);
@@ -216,7 +218,7 @@ fn retention_and_tail_repair_remain_explicit_and_operation_specific() {
 #[test]
 fn unsupported_generation_projection_and_live_batch_controls_are_not_inherited() {
     for kind in [Kind::Summarize, Kind::Answer] {
-        for flags in [&["--seed", PIN][..], &["--logprobs"][..], &["--prefill-rows", "1"][..],
+        for flags in [&["--seed", PIN][..], &["--logprobs"][..],
             &["--max-selected-rows", "32"][..], &["--cohort-documents", "2"][..],
             &["--defaults", "private-defaults"][..], &["--think"][..],
             &["--max-output-bytes", "65536"][..], &["--min-new-tokens", "0"][..],
@@ -230,6 +232,18 @@ fn unsupported_generation_projection_and_live_batch_controls_are_not_inherited()
             assert!(parse(words).is_err(), "{kind:?} {required}");
         }
     }
+}
+
+#[test]
+fn invalid_prompt_and_worker_widths_refuse_before_private_configuration_or_population() {
+    for kind in [Kind::Summarize, Kind::Answer] { for operation in ["start", "resume"] {
+        for flags in [&["--prefill-rows", "0"][..], &["--prefill-rows", "65"][..],
+            &["--prefill-rows", "8", "--compute-threads", "0"][..],
+            &["--prefill-rows", "8", "--compute-threads", "65"][..]] {
+            let (command, args) = command(kind, operation, false, flags);
+            assert_eq!(command.execute_owned(args, NoRead, &mut NoWrite).unwrap_err().exit, ErrorCode::Usage);
+        }
+    } }
 }
 
 #[cfg(not(all(feature = "metadata-store", feature = "asupersync-runtime", target_os = "linux",

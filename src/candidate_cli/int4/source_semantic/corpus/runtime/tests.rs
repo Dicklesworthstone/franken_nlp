@@ -10,7 +10,9 @@ fn both_tasks_price_source_snapshot_save_compact_and_team_peaks_exactly_once() {
         for route in 0..3 {
             for flags in [&[][..], &["--compute-threads", "4"][..],
                 &["--input-encoding", "safe-bpe-v1"][..],
-                &["--input-encoding", "safe-bpe-v1", "--compute-threads", "4"][..]] {
+                &["--input-encoding", "safe-bpe-v1", "--compute-threads", "4"][..],
+                &["--prefill-rows", "1"][..], &["--prefill-rows", "8", "--compute-threads", "4"][..],
+                &["--input-encoding", "safe-bpe-v1", "--prefill-rows", "64", "--compute-threads", "4"][..]] {
                 let mut flags = flags.to_vec();
                 if route == 1 { flags.extend(["--save-snapshot", "private-new-snapshot"]); }
                 let (args, batch) = command(kind, &flags, route == 2);
@@ -24,9 +26,9 @@ fn both_tasks_price_source_snapshot_save_compact_and_team_peaks_exactly_once() {
                     native: corpus.native, masks: limits.native.masks.per_mask,
                     max_mask_node_visits: limits.native.masks.max_visits_per_item,
                     preparation_reserve_bytes: corpus.preparation_reserve_bytes,
-                }.requirements_with_encoding(args.group_width, limits.task, options.judge_budget,
+                }.requirements_with_schedule(args.group_width, limits.task, options.judge_budget,
                     options.limits, judge_limits(&options), input_ceiling(kind, &args, &options).unwrap(),
-                    &encoding).unwrap();
+                    &encoding, limits.common.prefill).unwrap();
                 let transport = 8 * limits.transport.max_line_bytes as u64
                     + 4 * limits.transport.max_output_line_bytes as u64
                     + 128 * limits.transport.max_epoch_ids as u64
@@ -43,9 +45,13 @@ fn both_tasks_price_source_snapshot_save_compact_and_team_peaks_exactly_once() {
                 let task = batch.load_task(None, limits.task, planning, &options).unwrap();
                 let config = Int4SourceSemanticCorpusConfig { task, planning,
                     judge_planning: judge_limits(&options), options, encoding, work: limits.native, limits: corpus };
-                let hosted = if limits.common.compute.threads > 1 {
-                    config.requirements_with_threads(args.group_width, limits.common.compute.threads)
-                } else { config.requirements(args.group_width) }.unwrap();
+                let hosted = match (limits.common.compute.threads > 1, limits.common.prefill) {
+                    (false, None) => config.requirements(args.group_width),
+                    (true, None) => config.requirements_with_threads(args.group_width, limits.common.compute.threads),
+                    (false, Some(prefill)) => config.requirements_layer_major(args.group_width, prefill),
+                    (true, Some(prefill)) => config.requirements_layer_major_with_threads(args.group_width,
+                        limits.common.compute.threads, prefill),
+                }.unwrap();
                 assert_eq!(hosted, quote, "CLI and resident host must price the same full QA/source envelope");
                 let admitted = admit_memory(&args, limits, quote).unwrap();
                 let loading = if route == 2 { limits.common.snapshot_need.scratch_bytes }
@@ -59,6 +65,14 @@ fn both_tasks_price_source_snapshot_save_compact_and_team_peaks_exactly_once() {
                 let mut wrong = quote; wrong.team_workspace_bytes += 1;
                 assert_eq!(admit_memory(&args, limits, wrong).unwrap_err().exit,
                     ErrorCode::ArtifactIntegrityOrFormatOrVersion);
+                let mut wrong = quote; wrong.workspace_bytes += 1;
+                assert_eq!(admit_memory(&args, limits, wrong).unwrap_err().exit,
+                    ErrorCode::ArtifactIntegrityOrFormatOrVersion);
+                if limits.common.prefill.is_some() {
+                    let mut changed = limits; changed.common.prefill = None;
+                    assert_eq!(admit_memory(&args, changed, quote).unwrap_err().exit,
+                        ErrorCode::ArtifactIntegrityOrFormatOrVersion);
+                }
             }
         }
     }
@@ -83,7 +97,8 @@ fn qa_admission_prices_question_and_every_passage_beyond_summary_source_bytes() 
 #[test]
 fn more_requests_and_native_work_do_not_multiply_resident_source_and_review_memory() {
     for kind in [Kind::Summarize, Kind::Answer] {
-        let (args, mut batch) = command(kind, &["--input-encoding", "safe-bpe-v1", "--compute-threads", "4"], false);
+        let (args, mut batch) = command(kind, &["--input-encoding", "safe-bpe-v1", "--compute-threads", "4",
+            "--prefill-rows", "8"], false);
         let options = options(kind); let initial = batch.validate(&args).unwrap();
         let a = batch.policy_limits(&args, initial, &options).unwrap();
         let quote = requirements(&args, &batch, a, &options, Duration::from_secs(1)).unwrap();

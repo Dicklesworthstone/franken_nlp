@@ -7,7 +7,7 @@ use crate::{
     candidate_cli::batch::CandidateWriter,
     hosted::{CancellationToken, HostedError, Int4HostError, Int4SourceSemanticCorpusConfig,
         Int4SourceSemanticCorpusRequirements, NativeLimits, RunLimits,
-        int4_source_semantic_corpus_requirements, corpus::CorpusLimits},
+        int4_source_semantic_corpus_requirements_with_prefill, corpus::CorpusLimits},
     native_engine::{decode::DecodeCancellationKind, generation::grouped_int4::INT4_SOURCE_FORMAT,
         strict_int4::{Int4ModelError, StrictInt4Error,
             weights::snapshot::{Int4SnapshotError, INT4_SNAPSHOT_VERSION}}},
@@ -82,11 +82,15 @@ pub(super) fn execute<R: Read + Send + 'static, W: Write + Send + 'static>(
     let config = Int4SourceSemanticCorpusConfig { task, planning,
         judge_planning: judge_limits(&options), options, encoding,
         work: limits.native, limits: host_limits(&args, limits, remaining()?) };
-    let summary = if common.compute.threads > 1 {
-        engine.batch_int4_semantic_source_with_threads(&model, config, common.kernel,
-            common.compute.threads, reader, writer, cancellation.clone())
-    } else {
-        engine.batch_int4_semantic_source(&model, config, common.kernel, reader, writer, cancellation.clone())
+    let summary = match (common.compute.threads > 1, common.prefill) {
+        (false, None) => engine.batch_int4_semantic_source(&model, config, common.kernel,
+            reader, writer, cancellation.clone()),
+        (false, Some(prefill)) => engine.batch_int4_semantic_source_layer_major(&model, config,
+            common.kernel, prefill, reader, writer, cancellation.clone()),
+        (true, None) => engine.batch_int4_semantic_source_with_threads(&model, config, common.kernel,
+            common.compute.threads, reader, writer, cancellation.clone()),
+        (true, Some(prefill)) => engine.batch_int4_semantic_source_layer_major_with_threads(&model, config,
+            common.kernel, common.compute.threads, prefill, reader, writer, cancellation.clone()),
     }.map_err(host_failure)?;
     if let Some(cause) = cancellation.cause() { return Err(cancelled(cause)); }
     remaining()?;
@@ -103,15 +107,22 @@ fn host_limits(args: &Int4Args, limits: BatchLimits, remaining: Duration) -> Cor
 fn requirements(args: &Int4Args, batch: &BatchArgs, limits: BatchLimits,
     options: &Int4SourceSemanticOptions, remaining: Duration)
     -> Result<Int4SourceSemanticCorpusRequirements, Failure> {
-    int4_source_semantic_corpus_requirements(args.group_width, limits.task, options, judge_limits(options),
+    int4_source_semantic_corpus_requirements_with_prefill(args.group_width, limits.task, options, judge_limits(options),
         input_ceiling(batch.kind, args, options)?, &batch.semantic.input_encoding.policy()?, limits.native,
         host_limits(args, limits, remaining),
-        (limits.common.compute.threads > 1).then_some(limits.common.compute.threads)).map_err(host_failure)
+        (limits.common.compute.threads > 1).then_some(limits.common.compute.threads),
+        limits.common.prefill).map_err(host_failure)
 }
 fn admit_memory(args: &Int4Args, mut limits: BatchLimits, quote: Int4SourceSemanticCorpusRequirements)
     -> Result<BatchLimits, Failure> {
     let mut common = limits.common;
-    if quote.native != common.native || quote.team_workspace_bytes != common.compute.workspace_bytes {
+    let prompt_bytes = common.prefill.map(Int4PrefillLimits::validate).transpose()
+        .map_err(|_| CandidateError::Arguments)?.unwrap_or(0);
+    let workspace = sum(&[common.native.rope_bytes, common.native.scratch_payload_bound,
+        ALLOCATOR_BYTES, prompt_bytes])?;
+    if quote.native != common.native || quote.team_workspace_bytes != common.compute.workspace_bytes
+        || !prefill::matches(args, common)? || quote.workspace_bytes != workspace
+        || common.compute != args.compute.admit_with_prefill(args.group_width, common.prefill)? {
         return Err(CandidateError::Identity.into());
     }
     let execution = quote.total_bytes().map_err(host_failure)?;

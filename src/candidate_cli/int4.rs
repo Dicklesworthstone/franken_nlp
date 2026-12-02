@@ -269,7 +269,7 @@ pub(super) fn definition() -> clap::Command {
         .subcommand(semantic::corpus::definition())
         .subcommand(semantic::jobs::definition())
         .subcommands(source_semantic::definitions().into_iter().map(prefill::definition))
-        .subcommands(source_semantic::corpus::definitions())
+        .subcommands(source_semantic::corpus::definitions().into_iter().map(prefill::definition))
         .subcommands(source_semantic::jobs::definitions())
         .subcommand(compute::definition(extract_batch::definition()))
         .subcommand(extract_job::definition())
