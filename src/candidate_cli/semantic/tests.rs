@@ -60,19 +60,74 @@ fn semantic_route_requires_explicit_schema_options_model_and_memory() {
 }
 
 #[test]
-fn semantic_route_keeps_serial_byte_defaults_and_full_projection_scope() {
+fn semantic_route_keeps_serial_byte_defaults_and_full_projection_by_default() {
     let command = command(&[]);
     let (args, limits) = command.validate().unwrap();
     assert_eq!(args.compute.threads(), 1);
     assert_eq!(limits.compute, compute::Args::default().admit_prefill(None).unwrap());
     assert_eq!(args.input_encoding_policy(limits).unwrap(), UntrustedEncoding::ByteFallback);
     assert!(args.policy.prefill().unwrap().is_none());
-    for option in ["--selected-rows",
-        "--seed", "--temperature-milli", "--top-k", "--top-p-ppm", "--options"] {
+    assert!(command.head.limits().unwrap().is_none());
+    for option in ["--seed", "--temperature-milli", "--top-k", "--top-p-ppm", "--options"] {
         assert!(super::super::definition().try_get_matches_from([
             "candidate", "extract-semantic", "--model", "m", "--memory-mib", "8192",
             "--schema", "s", "--semantic-options", "o", option, "1",
         ]).is_err(), "{option}");
+    }
+}
+
+#[test]
+fn selected_extraction_composes_with_prompt_workers_and_compact_input_without_discounting_memory() {
+    for extra in [vec![], vec!["--prefill-rows", "3", "--compute-threads", "4"],
+        vec!["--input-encoding", "safe-bpe-v1", "--prefill-rows", "2", "--compute-threads", "2"]] {
+        let dense = command(&extra);
+        let (dense_args, dense_limits) = dense.validate().unwrap();
+        for cap in ["1", "32", "166144"] {
+            let mut selected = extra.clone(); selected.extend(["--selected-rows", cap]);
+            let selected = command(&selected);
+            let (args, limits) = selected.validate().unwrap();
+            assert_eq!(selected.head.limits().unwrap().unwrap().max_rows_per_step,
+                cap.parse::<usize>().unwrap());
+            let schedule = |command: &SemanticCommand| command.prefill().unwrap()
+                .map(|limits| (limits.max_batch_rows, limits.max_extra_scratch_bytes));
+            assert_eq!(schedule(&selected), schedule(&dense));
+            assert_eq!(args.compute, dense_args.compute);
+            assert_eq!(limits.compute, dense_limits.compute);
+            assert_eq!(limits.preparation_bytes, dense_limits.preparation_bytes);
+            assert_eq!(limits.kv_bytes, dense_limits.kv_bytes);
+            assert_eq!(selected.encoding_policy().unwrap(), dense.encoding_policy().unwrap());
+        }
+    }
+}
+
+#[test]
+fn selected_row_caps_refuse_before_io_and_do_not_leak_into_population_or_document_commands() {
+    struct NoIo;
+    impl Read for NoIo {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> { panic!("private input read"); }
+    }
+    for cap in ["0", "166145"] {
+        let selected = command(&["--selected-rows", cap]); let mut output = Vec::new();
+        assert_eq!(selected.execute(&mut NoIo, &mut output), Err(CandidateError::Arguments));
+        assert!(output.is_empty());
+    }
+    for cap in ["-1", "not-a-count", "999999999999999999999999999999"] {
+        assert!(one_off_definition().try_get_matches_from([
+            "extract-semantic", "--model", "m", "--memory-mib", "8192",
+            "--schema", "s", "--semantic-options", "o", "--selected-rows", cap,
+        ]).is_err());
+    }
+    for name in ["extract-semantic-batch", "extract-semantic-map"] {
+        let error = super::super::definition().try_get_matches_from([
+            "candidate", name, "--selected-rows", "32",
+        ]).err().unwrap();
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+    }
+    for operation in ["start", "resume"] {
+        let error = super::super::definition().try_get_matches_from([
+            "candidate", "extract-semantic-job", operation, "--selected-rows", "32",
+        ]).err().unwrap();
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 }
 

@@ -6,10 +6,11 @@ pub use document::{Int8SemanticObjectDocumentHostLimits, Int8SemanticObjectDocum
     int8_semantic_object_document_requirements};
 use crate::{
     grammar::mask::MaskWorkLimits,
-    native_engine::{decode::DecodeStepControl, simd::Int8Kernel,
+    native_engine::{constrained_int8::sparse::Int8JsonSparseLimits,
+        decode::DecodeStepControl, lmhead::NANBEIGE_VOCAB_SIZE, simd::Int8Kernel,
         strict_int8::{Int8Work, StrictInt8Engine, STRICT_INT8_PROFILE, prefill::Int8PrefillLimits}},
     tasks::{ir::TaskBudget, judge::JudgeLimits,
-        extract::{quantized::INT8_EXTRACT_VERSION, semantic::{SemanticLimits, int8::{
+        extract::{quantized::{INT8_EXTRACT_VERSION, INT8_SPARSE_EXTRACT_VERSION}, semantic::{SemanticLimits, int8::{
             Int8SemanticError, Int8SemanticExtractionRun, PreparedInt8SemanticExtraction,
             INT8_SEMANTIC_EXECUTION}}}},
     tokenizer::untrusted::UntrustedEncoding,
@@ -46,7 +47,8 @@ impl Int8SemanticHostLimits {
     /// full source and complete head plans; all plans coexist before any review
     /// forward and while results accumulate. Final output capacity does not
     /// replace or discount these intermediates. Full-vocabulary projection
-    /// remains the scoring contract for both stages.
+    /// remains the scoring contract for every review head. An explicitly
+    /// selected extraction still retains this complete memory reservation.
     pub fn requirements(self, extraction: TaskBudget, judge: TaskBudget,
         semantic: SemanticLimits, judge_planning: JudgeLimits, source_bytes: usize)
         -> Result<Int8SemanticHostRequirements, HostedError> {
@@ -186,7 +188,7 @@ fn execute_prepared(input: &SemanticInput, engine: &mut StrictInt8Engine<'_>,
     let result = prepared.execute_retained_with_control(engine, &input.vocabulary,
         limits.masks, limits.max_mask_node_visits, prefill, control)
         .map_err(HostedError::SemanticExtraction)?;
-    check_completion(&result, extraction_work, max_work)?;
+    check_completion(&result, extraction_work, max_work, prepared.extraction_selected_rows())?;
     result.verify_input_encoding(&encoding, initial_encoding_work).map_err(HostedError::SemanticExtraction)?;
     if engine.is_poisoned() || !engine.kv_cache().all_slots_have_len(0) {
         return Err(HostedError::SemanticExtraction(Int8SemanticError::Accounting));
@@ -305,24 +307,45 @@ fn checked_requirements(host: &NlpEngine, model: &ResidentInt8,
     for identity in [prepared.execution_identity(), prepared.judge_identity()] {
         check_model_identity(model.artifact_identity(), identity)?;
     }
+    if let Some(selected) = prepared.extraction_selected_rows() {
+        selected.validate().map_err(|_| HostedError::Limits("INT8 semantic selected-row ceiling"))?;
+    }
     let work = prepared.extraction_reserved_work();
     if prepared.execution_identity().task_spec != "extract-v1" || prepared.judge_identity().task_spec != "judge-v1"
-        || prepared.extraction_selected_rows().is_some()
         || work.forward_positions == 0 || work.forward_positions > limits.native.context_tokens as u64
         || !fits(work, prepared.max_model_work()) {
-        return Err(HostedError::Limits("INT8 semantic original extraction reservation and full-head policy"));
+        return Err(HostedError::Limits("INT8 semantic original extraction reservation and policy"));
     }
     limits.requirements_with_schedule(prepared.extraction_budget(), prepared.judge_budget(),
         prepared.semantic_limits(), prepared.judge_planning_limits(), prepared.source_bytes(),
         prepared.input_encoding(), prefill)
 }
-fn check_completion(run: &Int8SemanticExtractionRun, extraction: Int8Work, ceiling: Int8Work)
+fn check_completion(run: &Int8SemanticExtractionRun, extraction: Int8Work, ceiling: Int8Work,
+    selected: Option<Int8JsonSparseLimits>)
     -> Result<(), HostedError> {
     let refused = || HostedError::SemanticExtraction(Int8SemanticError::Accounting);
+    let expected_execution = match selected {
+        Some(limits) => {
+            limits.validate().map_err(|_| refused())?;
+            INT8_SPARSE_EXTRACT_VERSION
+        }
+        None => INT8_EXTRACT_VERSION,
+    };
+    let output = &run.extraction.result.output;
+    let count = u64::try_from(output.token_ids.len()).map_err(|_| refused())?;
+    let rows = selected.map_or(NANBEIGE_VOCAB_SIZE, |limits| limits.max_rows_per_step) as u64;
+    let maximum = count.checked_mul(rows).ok_or_else(refused)?;
+    if count == 0 || output.projected_logits > maximum
+        || output.projected_logits < count
+        || (selected.is_none() && output.projected_logits != maximum)
+        || output.forward_positions != run.extraction.model_work.forward_positions
+        || output.projected_logits != run.extraction.model_work.projected_logits {
+        return Err(refused());
+    }
     let reserved = extraction.checked_add(run.semantic_model_work).map_err(|_| refused())?;
     let actual = run.extraction.model_work.checked_add(run.semantic_model_work).map_err(|_| refused())?;
     if run.schema_version != 1 || run.execution != INT8_SEMANTIC_EXECUTION || run.numerics_profile != STRICT_INT8_PROFILE
-        || run.extraction.schema_version != 1 || run.extraction.execution != INT8_EXTRACT_VERSION
+        || run.extraction.schema_version != 1 || run.extraction.execution != expected_execution
         || run.extraction.result.output.numerics_profile != STRICT_INT8_PROFILE
         || run.extraction_reserved_work != extraction || run.reserved_model_work != reserved
         || run.model_work != actual || !fits(run.extraction.model_work, extraction)

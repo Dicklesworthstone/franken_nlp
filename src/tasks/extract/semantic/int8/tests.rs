@@ -8,7 +8,7 @@ use crate::{
     grammar::{CompileLimits, runtime::{JsonProgram, SourceRuntimeLimits}},
     native_engine::{constrained::JsonDecodeOutput, constrained_int8,
         lmhead::NANBEIGE_VOCAB_SIZE, strict_int8::STRICT_INT8_EXECUTION},
-    tasks::{extract::{ExtractionGrounding, quantized::INT8_EXTRACT_VERSION}, ir::ScoreSpace},
+    tasks::{extract::ExtractionGrounding, ir::ScoreSpace},
     tokenizer::pinned_controls,
 };
 struct Continue;
@@ -55,7 +55,10 @@ fn extraction(schema: &str, source: &str, grounded: bool) -> PreparedInt8BatchEx
 }
 fn prepare(schema: &str, source: &str, grounded: bool, options: Int8SemanticOptions)
     -> Result<PreparedInt8SemanticExtraction, Int8SemanticError> {
-    let extraction = extraction(schema, source, grounded);
+    prepare_extraction(extraction(schema, source, grounded), options)
+}
+fn prepare_extraction(extraction: PreparedInt8BatchExtraction, options: Int8SemanticOptions)
+    -> Result<PreparedInt8SemanticExtraction, Int8SemanticError> {
     let registry = pinned_controls::pinned().unwrap(); let controls = registry.template_controls();
     let eos = controls.entries().iter().find(|e| e.special && e.surface == crate::template::IM_END).unwrap().id;
     let judge = Arc::new(JudgePlanner::pinned(controls, eos).unwrap());
@@ -66,17 +69,102 @@ fn prepare(schema: &str, source: &str, grounded: bool, options: Int8SemanticOpti
 fn result(p: &PreparedInt8SemanticExtraction, schema: &str, json: &str, grounded: bool) -> Int8ExtractRun {
     let native = p.extraction.extraction_plan(); let options = native.options();
     let token = (0..NANBEIGE_VOCAB_SIZE as u32).find(|id| *id != options.eos_token_id && !options.excluded_token_ids.contains(id)).unwrap();
-    let work = constrained_int8::planned_work(native.prompt_tokens(), 2).unwrap();
+    let work = if native.selected_rows().is_some() {
+        Int8Work::for_sequence(0, native.prompt_tokens() + 1, 2).unwrap()
+    } else { constrained_int8::planned_work(native.prompt_tokens(), 2).unwrap() };
     let program = if grounded { JsonProgram::compile_with_source(schema, p.extraction.source().text(),
         CompileLimits::default(), SourceRuntimeLimits::default()).unwrap() }
         else { JsonProgram::compile(schema, CompileLimits::default()).unwrap() };
-    Int8ExtractRun { schema_version: 1, execution: INT8_EXTRACT_VERSION.into(), model_work: work,
+    Int8ExtractRun { schema_version: 1, execution: native.execution_version().into(), model_work: work,
         result: ExtractResult { schema_version: if grounded { 2 } else { 1 }, task_spec_version: "extract-v1".into(),
             score_space: ScoreSpace::NotComputed, grounding: if grounded { ExtractionGrounding::SourceMembership }
                 else { ExtractionGrounding::NotRequested }, source_fields: program.source_fields(json).unwrap(),
             output: JsonDecodeOutput { schema_version: 1, numerics_profile: STRICT_INT8_PROFILE.into(),
                 token_ids: vec![token, options.eos_token_id], json: json.into(), forward_positions: work.forward_positions,
                 projected_logits: work.projected_logits, mask_node_visit_charge: 1 } } }
+}
+
+#[test]
+fn selected_extraction_retains_original_source_schema_and_full_vocabulary_judge_plans() {
+    use crate::native_engine::constrained_int8::sparse::Int8JsonSparseLimits;
+    let schema = r#"{"type":"number"}"#;
+    let source = "The café reports an amount of 42. <tool_call>";
+    let dense = prepare(schema, source, false, options(vec![rule()])).unwrap();
+    let dense_review = dense.prepare_review(result(&dense, schema, "42", false), &mut Continue).unwrap();
+    for cap in [1, 32, NANBEIGE_VOCAB_SIZE] {
+        let limits = Int8JsonSparseLimits { max_rows_per_step: cap };
+        let original = extraction(schema, source, false);
+        let identity = original.execution_identity().clone();
+        let dense_work = original.planned_work();
+        let selected = original.with_selected_rows(limits).unwrap();
+        assert_eq!(selected.source().text(), source);
+        selected.extraction_plan().semantic_schema(selected.task_plan(), selected.source()).unwrap();
+        assert!(selected.verify_identity(&identity).is_err());
+        selected.verify_identity(selected.execution_identity()).unwrap();
+        assert_ne!(selected.execution_identity().decision_policy_digest, identity.decision_policy_digest);
+        assert_eq!(selected.execution_identity().schema_digest, identity.schema_digest);
+        assert_eq!(selected.execution_identity().prompt_digest, identity.prompt_digest);
+        assert_eq!(selected.planned_work().forward_positions, dense_work.forward_positions);
+        assert_eq!(selected.planned_work().attention_pairs, dense_work.attention_pairs);
+        assert_eq!(selected.planned_work().projected_logits, u64::from(budget().max_output_tokens) * cap as u64);
+        let prepared = prepare_extraction(selected, options(vec![rule()])).unwrap();
+        assert_eq!(prepared.extraction_selected_rows(), Some(limits));
+        let output = result(&prepared, schema, "42", false);
+        assert_eq!(output.execution, crate::tasks::extract::quantized::INT8_SPARSE_EXTRACT_VERSION);
+        let review = prepared.prepare_review(output, &mut Continue).unwrap();
+        assert_eq!(review.work, dense_review.work);
+        assert_eq!(review.judges.len(), dense_review.judges.len());
+        assert_eq!(review.fields[0].claim, dense_review.fields[0].claim);
+        for judge in &review.judges {
+            assert!(judge.planned_work().projected_logits > 0);
+            assert_eq!(judge.planned_work().projected_logits % NANBEIGE_VOCAB_SIZE as u64, 0);
+        }
+    }
+}
+
+#[test]
+fn selected_semantic_review_rejects_stale_dense_receipts_and_preserves_maximum_work_reservation() {
+    use crate::native_engine::constrained_int8::sparse::Int8JsonSparseLimits;
+    let schema = r#"{"type":"number"}"#; let source = "The amount is 42.";
+    let limits = Int8JsonSparseLimits { max_rows_per_step: 32 };
+    let dense = prepare(schema, source, false, options(vec![rule()])).unwrap();
+    let mut selected = prepare_extraction(extraction(schema, source, false).with_selected_rows(limits).unwrap(),
+        options(vec![rule()])).unwrap();
+    assert!(selected.prepare_review(result(&dense, schema, "42", false), &mut Continue).is_err());
+    assert!(dense.prepare_review(result(&selected, schema, "42", false), &mut Continue).is_err());
+    let output = result(&selected, schema, "42", false);
+    let review = selected.prepare_review(output.clone(), &mut Continue).unwrap();
+    let exact = plus(selected.extraction_reserved_work(), review.work).unwrap();
+    selected.options.max_model_work = exact;
+    selected.prepare_review(output.clone(), &mut Continue).unwrap();
+    for axis in 0..5 {
+        selected.options.max_model_work = exact; let work = &mut selected.options.max_model_work;
+        match axis { 0 => work.forward_positions -= 1, 1 => work.projected_logits -= 1,
+            2 => work.attention_pairs -= 1, 3 => work.projections.dot_products -= 1,
+            _ => work.projections.multiply_accumulates -= 1 }
+        assert!(matches!(selected.prepare_review(output.clone(), &mut Continue), Err(Int8SemanticError::WorkBudget)));
+    }
+    assert!(extraction(schema, source, false).with_selected_rows(limits).unwrap().with_selected_rows(limits).is_err());
+    for cap in [0, NANBEIGE_VOCAB_SIZE + 1] {
+        assert!(extraction(schema, source, false).with_selected_rows(Int8JsonSparseLimits { max_rows_per_step: cap }).is_err());
+    }
+}
+
+#[test]
+fn selected_semantic_extraction_keeps_all_ambiguous_verbatim_occurrences() {
+    let schema = r#"{"type":"string","x-fnlp-source":"verbatim"}"#;
+    let extraction = extraction(schema, "Alice met Alice.", true)
+        .with_selected_rows(crate::native_engine::constrained_int8::sparse::Int8JsonSparseLimits {
+            max_rows_per_step: 128 }).unwrap();
+    let prepared = prepare_extraction(extraction, options(vec![])).unwrap();
+    let original = result(&prepared, schema, r#""Alice""#, true);
+    let expected = original.clone();
+    let review = prepared.prepare_review(original, &mut Continue).unwrap();
+    let run = prepared.finish(review, vec![], &mut Continue).unwrap();
+    assert_eq!(run.extraction, expected);
+    assert_eq!(run.semantic_model_work, Int8Work::default());
+    assert_eq!(run.semantic.fields[0].not_checked, Some(SemanticNotChecked::VerbatimMembershipOnly));
+    assert_eq!(run.extraction.result.source_fields[0].spans.len(), 2);
 }
 #[test]
 fn exact_large_decimal_claims_preserve_original_extraction_and_use_real_judge_plans() {

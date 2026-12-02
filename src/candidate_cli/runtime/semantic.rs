@@ -7,7 +7,7 @@ use crate::{
     candidate_cli::semantic::{self as command, SemanticCommand},
     grammar::runtime::JsonProgram,
     hosted::{HostedError, Int8SemanticHostLimits, Int8SemanticHostRequirements},
-    native_engine::{decode::DecodeCancellationKind,
+    native_engine::{constrained_int8::sparse::Int8JsonSparseLimits, decode::DecodeCancellationKind,
         strict_int8::{Int8Work, STRICT_INT8_PROFILE, prefill::Int8PrefillLimits}},
     tasks::{extract::semantic::int8::{Int8SemanticError, Int8SemanticOptions,
         Int8SemanticExtractionRun, PreparedInt8SemanticExtraction, INT8_SEMANTIC_EXECUTION},
@@ -38,6 +38,7 @@ pub(in crate::candidate_cli) fn execute(command: SemanticCommand, args: Candidat
     input: &mut impl Read, output: &mut impl Write) -> Result<(), CandidateError> {
     let encoding = command.encoding_policy()?;
     let prefill = command.prefill()?;
+    let selected_rows = command.head.limits()?;
     if limits.compute != command.compute.admit_prefill(prefill)? || args.compute != command.compute {
         return Err(CandidateError::Arguments);
     }
@@ -76,6 +77,12 @@ pub(in crate::candidate_cli) fn execute(command: SemanticCommand, args: Candidat
         crate::tokenizer::untrusted::UntrustedEncoding::SafeBpeV1(_) =>
             compiler.prepare_with_document_encoding(document, &encoding, &mut session.control()),
     }.map_err(|error| error.fault.cancellation.map(cancelled).unwrap_or(CandidateError::Planning))?;
+    // Seal the requested strategy before native admission without discarding
+    // the original task/source needed by the complete field-review stage.
+    let extraction = match selected_rows {
+        Some(rows) => extraction.with_selected_rows(rows).map_err(|_| CandidateError::Planning)?,
+        None => extraction,
+    };
     if extraction.planned_work().forward_positions > args.context_tokens as u64 {
         return Err(CandidateError::Planning);
     }
@@ -100,7 +107,8 @@ pub(in crate::candidate_cli) fn execute(command: SemanticCommand, args: Candidat
         .map_err(|_| CandidateError::Arguments)?;
     if prepared.extraction_budget() != budget || prepared.judge_budget() != judge_budget
         || prepared.semantic_limits() != semantic_limits || prepared.source_bytes() != source_bytes
-        || prepared.max_model_work() != max_work || prepared.input_encoding() != &encoding || actual != quote {
+        || prepared.max_model_work() != max_work || prepared.input_encoding() != &encoding || actual != quote
+        || prepared.extraction_selected_rows() != selected_rows {
         return Err(CandidateError::Identity);
     }
     admit_memory(&args, limits, actual, prefill)?;
@@ -126,7 +134,7 @@ pub(in crate::candidate_cli) fn execute(command: SemanticCommand, args: Candidat
                 prepared, vocabulary, host, kernel, limits.compute.threads, prefill, cancellation),
         }.map_err(execution_error)?)
     };
-    check_result(result.result(), reserved, max_work)?;
+    check_result(result.result(), reserved, max_work, selected_rows)?;
     result.result().verify_input_encoding(&encoding, initial_encoding_work).map_err(|_| CandidateError::Execution)?;
     session.remaining()?;
     let response = CandidateResponse { schema_version: 1, scope: "real-artifact-current-candidate",
@@ -135,6 +143,8 @@ pub(in crate::candidate_cli) fn execute(command: SemanticCommand, args: Candidat
         quant_recipe: &facts.recipe_id, output: result.result() };
     // The original JSON remains an exact string, never a floating-point Value.
     // Result and caller preparation guards remain live through write and flush.
+    let response = SemanticResponse { response: &response,
+        max_selected_rows: selected_rows.map(|rows| rows.max_rows_per_step) };
     let response = compute::Response { response: &response, compute: result.compute() };
     publish_checked(&response, envelope_bytes, output, &|| session.remaining().map(|_| ()))
 }
@@ -192,18 +202,43 @@ fn fits(work: Int8Work, cap: Int8Work) -> bool {
     work.forward_positions <= cap.forward_positions && work.projected_logits <= cap.projected_logits
         && work.attention_pairs <= cap.attention_pairs && work.projections.fits(cap.projections)
 }
-fn check_result(run: &Int8SemanticExtractionRun, extraction: Int8Work, cap: Int8Work)
+fn check_result(run: &Int8SemanticExtractionRun, extraction: Int8Work, cap: Int8Work,
+    selected_rows: Option<Int8JsonSparseLimits>)
     -> Result<(), CandidateError> {
+    let expected = match selected_rows {
+        None => crate::tasks::extract::quantized::INT8_EXTRACT_VERSION,
+        Some(rows) => {
+            rows.validate().map_err(|_| CandidateError::Execution)?;
+            let count = run.extraction.result.output.token_ids.len() as u64;
+            let ceiling = count.checked_mul(rows.max_rows_per_step as u64)
+                .ok_or(CandidateError::Execution)?;
+            if count == 0 || run.extraction.model_work.projected_logits < count
+                || run.extraction.model_work.projected_logits > ceiling {
+                return Err(CandidateError::Execution);
+            }
+            crate::tasks::extract::quantized::INT8_SPARSE_EXTRACT_VERSION
+        }
+    };
     let reserved = extraction.checked_add(run.semantic_model_work).map_err(|_| CandidateError::Execution)?;
     let actual = run.extraction.model_work.checked_add(run.semantic_model_work).map_err(|_| CandidateError::Execution)?;
     if run.schema_version != 1 || run.execution != INT8_SEMANTIC_EXECUTION || run.numerics_profile != STRICT_INT8_PROFILE
-        || run.extraction.schema_version != 1 || run.extraction.execution != crate::tasks::extract::quantized::INT8_EXTRACT_VERSION
+        || run.extraction.schema_version != 1 || run.extraction.execution != expected
+        || run.extraction.result.output.forward_positions != run.extraction.model_work.forward_positions
+        || run.extraction.result.output.projected_logits != run.extraction.model_work.projected_logits
         || run.extraction_reserved_work != extraction || run.reserved_model_work != reserved || run.model_work != actual
         || !fits(run.extraction.model_work, extraction) || !fits(actual, reserved) || !fits(reserved, cap)
         || !run.semantic.same_model_correlated || run.semantic.calibration != "experimental_uncalibrated_diagnostic_only" {
         return Err(CandidateError::Execution);
     }
     Ok(())
+}
+
+#[derive(Serialize)]
+struct SemanticResponse<'a, T: Serialize> {
+    #[serde(flatten)]
+    response: &'a T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_selected_rows: Option<usize>,
 }
 
 pub(in crate::candidate_cli) mod corpus;

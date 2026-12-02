@@ -158,6 +158,16 @@ impl Int8ExtractionBatchPlanner {
 impl PreparedInt8BatchExtraction {
     pub fn execution_identity(&self) -> &ExecutionIdentity { self.plan.execution_identity() }
     pub fn extraction_plan(&self) -> &Int8ExtractPlan { &self.plan }
+    /// Select the complete legal-row head before admission while retaining the
+    /// exact original task/schema/source for later correlated field reviews.
+    /// The executable seals the strategy and row ceiling into its identity;
+    /// an existing full-head admission can never authorize this preparation.
+    pub fn with_selected_rows(mut self,
+        limits: crate::native_engine::constrained_int8::sparse::Int8JsonSparseLimits)
+        -> Result<Self, Int8ExtractError> {
+        self.plan = self.plan.with_selected_rows(limits)?;
+        Ok(self)
+    }
     /// Transfer the exact sealed executable to a single-request host without
     /// copying tokens, recompiling a grammar or changing admission identity.
     /// The plan owns its source binding; the extra inspection copies can drop.

@@ -213,25 +213,59 @@ fn axis(work: &mut Int8Work, index: usize) -> &mut u64 {
 #[test]
 fn result_boundary_rejects_all_five_refunds_corrupted_debits_and_promoted_provenance() {
     let (run, original) = completion();
-    check_result(&run, original, original).unwrap();
-    assert_eq!(check_result(&run, original, run.model_work), Err(CandidateError::Execution));
+    check_result(&run, original, original, None).unwrap();
+    assert_eq!(check_result(&run, original, run.model_work, None), Err(CandidateError::Execution));
     for index in 0..5 {
         let mut short = original; *axis(&mut short, index) -= 1;
-        assert_eq!(check_result(&run, original, short), Err(CandidateError::Execution));
+        assert_eq!(check_result(&run, original, short, None), Err(CandidateError::Execution));
         for slot in 0..3 {
             let (mut bad, original) = completion();
             let work = match slot { 0 => &mut bad.extraction_reserved_work,
                 1 => &mut bad.reserved_model_work, _ => &mut bad.model_work };
             *axis(work, index) += 1;
-            assert_eq!(check_result(&bad, original, original), Err(CandidateError::Execution));
+            assert_eq!(check_result(&bad, original, original, None), Err(CandidateError::Execution));
         }
     }
     for mutation in 0..4 {
         let (mut bad, original) = completion();
         match mutation { 0 => bad.execution = "another-backend", 1 => bad.numerics_profile = "hf-bf16-eager",
             2 => bad.semantic.same_model_correlated = false, _ => bad.semantic.calibration = "qualified".into() }
-        assert_eq!(check_result(&bad, original, original), Err(CandidateError::Execution));
+        assert_eq!(check_result(&bad, original, original, None), Err(CandidateError::Execution));
     }
+}
+
+#[test]
+fn publication_requires_the_admitted_extraction_strategy_and_omits_default_metadata() {
+    let (mut run, original) = completion();
+    let selected = Some(Int8JsonSparseLimits { max_rows_per_step: 32 });
+    assert_eq!(check_result(&run, original, original, selected), Err(CandidateError::Execution));
+    run.extraction.execution = crate::tasks::extract::quantized::INT8_SPARSE_EXTRACT_VERSION.into();
+    assert_eq!(check_result(&run, original, original, None), Err(CandidateError::Execution));
+    assert_eq!(check_result(&run, original, original, selected), Err(CandidateError::Execution));
+    let original = Int8Work::for_sequence(0, 8, 3 * 32).unwrap();
+    let actual = Int8Work::for_sequence(0, 7, 17).unwrap();
+    run.extraction_reserved_work = original; run.reserved_model_work = original;
+    run.model_work = actual; run.extraction.model_work = actual;
+    run.extraction.result.output.projected_logits = actual.projected_logits;
+    check_result(&run, original, original, selected).unwrap();
+    assert_eq!(check_result(&run, original, original, Some(Int8JsonSparseLimits {
+        max_rows_per_step: 0 })), Err(CandidateError::Execution));
+
+    // This fixture tests the serializer only; synthetic completion metadata
+    // cannot supply the public native execution route or a parity claim.
+    let facts = facts();
+    let response = CandidateResponse { schema_version: 1, scope: "real-artifact-current-candidate",
+        evidence: "non_authoritative", model_id: &facts.model_id, source_revision: &facts.revision,
+        source_root_sha256: &facts.source_root_sha256, logical_model_sha256: &facts.logical_model_sha256,
+        quant_recipe: &facts.recipe_id, output: &run };
+    let default = SemanticResponse { response: &response, max_selected_rows: None };
+    assert_eq!(canonjson::canonical_bytes(&default).unwrap(), canonjson::canonical_bytes(&response).unwrap());
+    let selected = SemanticResponse { response: &response, max_selected_rows: Some(32) };
+    let value = canonjson::parse_str(&String::from_utf8(canonjson::canonical_bytes(&selected).unwrap()).unwrap()).unwrap();
+    assert_eq!(value["max_selected_rows"], 32);
+    assert_eq!(value["output"]["extraction"]["execution"], crate::tasks::extract::quantized::INT8_SPARSE_EXTRACT_VERSION);
+    assert_eq!(value["evidence"], "non_authoritative");
+    assert!(value.get("compute").is_none());
 }
 
 #[test]
@@ -478,11 +512,15 @@ fn complete_semantic_results_match_across_workers_and_prompt_schedules() {
     // No supplied extraction, fake judge score or repaired output enters this path.
     let schema = r#"{"type":"number","const":42}"#;
     let source = "The amount is 42.";
-    let prepare = || {
+    let prepare = |selected: Option<Int8JsonSparseLimits>| {
         let request = source_schema(&command, &options, schema.into(), source, budget).unwrap();
         let extraction = compiler.prepare_with_control(BatchDocument {
             id: "semantic-real-model-gate".into(), text: source.into(), task_args: Some(request),
         }, &mut session.control()).unwrap();
+        let extraction = match selected {
+            Some(rows) => extraction.with_selected_rows(rows).unwrap(),
+            None => extraction,
+        };
         let mut identity = extraction.execution_identity().clone(); identity.task_spec = "judge-v1".into();
         identity.tokenizer_digest = judge.tokenizer_digest(); identity.template_digest = *judge.template_digest();
         PreparedInt8SemanticExtraction::new(extraction, Arc::clone(&judge), identity,
@@ -496,9 +534,10 @@ fn complete_semantic_results_match_across_workers_and_prompt_schedules() {
         assert_eq!(session.engine.resources().outstanding_closure_snapshot().active_closures, 0);
         assert_eq!(Arc::strong_count(&judge), 1); assert_eq!(Arc::strong_count(&vocabulary), 1);
     };
-    let run = |width: usize, prefill: Option<Int8PrefillLimits>, cancellation: CancellationToken|
+    let run = |width: usize, prefill: Option<Int8PrefillLimits>, selected: Option<Int8JsonSparseLimits>,
+        cancellation: CancellationToken|
         -> Result<compute::Completion<Int8SemanticExtractionRun>, HostedError> {
-        let prepared = prepare(); let reserved = prepared.extraction_reserved_work();
+        let prepared = prepare(selected); let reserved = prepared.extraction_reserved_work();
         let host = host_limits(&session, &args, &command, limits).unwrap();
         let result = if width == 1 {
             compute::Completion::Serial(match prefill {
@@ -516,7 +555,7 @@ fn complete_semantic_results_match_across_workers_and_prompt_schedules() {
             }?)
         };
         let output = result.result();
-        check_result(output, reserved, options.max_model_work).unwrap();
+        check_result(output, reserved, options.max_model_work, selected).unwrap();
         output.verify_input_encoding(&UntrustedEncoding::ByteFallback, Default::default()).unwrap();
         assert_eq!(output.semantic.attempted_fields, 1); assert_eq!(output.semantic.fields.len(), 1);
         assert!(output.semantic.fields[0].rendered_claim.is_some());
@@ -527,13 +566,22 @@ fn complete_semantic_results_match_across_workers_and_prompt_schedules() {
     };
     let prefill = |rows| Int8PrefillLimits { max_batch_rows: rows,
         max_extra_scratch_bytes: Int8PrefillLimits::required_extra_scratch_bytes(rows).unwrap() };
-    let result = run(1, None, CancellationToken::default()).unwrap();
+    let extraction_contract = |run: &Int8SemanticExtractionRun| {
+        let result = &run.extraction.result; let output = &result.output;
+        crate::canonjson::canonical_bytes(&(result.schema_version, &result.task_spec_version,
+            &result.score_space, &result.grounding, &result.source_fields, output.schema_version,
+            &output.numerics_profile, &output.token_ids, &output.json,
+            output.forward_positions, output.mask_node_visit_charge)).unwrap()
+    };
+    let result = run(1, None, None, CancellationToken::default()).unwrap();
     let expected = crate::canonjson::canonical_bytes(result.result()).unwrap();
+    let expected_extraction = extraction_contract(result.result());
+    let expected_semantic = crate::canonjson::canonical_bytes(&result.result().semantic).unwrap();
     let work = result.result().model_work; let review_work = result.result().semantic_model_work;
     drop(result); drained();
     for width in [1, 2, 4] { for schedule in [None, Some(prefill(1)), Some(prefill(3))] {
         if width == 1 && schedule.is_none() { continue; }
-        let result = run(width, schedule, CancellationToken::default()).unwrap();
+        let result = run(width, schedule, None, CancellationToken::default()).unwrap();
         assert_eq!(crate::canonjson::canonical_bytes(result.result()).unwrap(), expected);
         assert_eq!(result.result().model_work, work);
         assert_eq!(result.result().semantic_model_work, review_work);
@@ -544,12 +592,26 @@ fn complete_semantic_results_match_across_workers_and_prompt_schedules() {
         }
         drop(result); drained();
     } }
+    let selected = Some(Int8JsonSparseLimits { max_rows_per_step: NANBEIGE_VOCAB_SIZE });
+    for width in [1, 4] { for schedule in [None, Some(prefill(3))] {
+        let result = run(width, schedule, selected, CancellationToken::default()).unwrap();
+        assert_eq!(extraction_contract(result.result()), expected_extraction);
+        assert_eq!(crate::canonjson::canonical_bytes(&result.result().semantic).unwrap(), expected_semantic);
+        assert_eq!(result.result().semantic_model_work, review_work);
+        assert_eq!(result.result().model_work.forward_positions, work.forward_positions);
+        assert_eq!(result.result().model_work.attention_pairs, work.attention_pairs);
+        assert!(result.result().model_work.projected_logits <= work.projected_logits);
+        if let Some(receipt) = result.compute() {
+            assert_eq!(receipt.completed_rows, result.result().model_work.projections.dot_products);
+        }
+        drop(result); drained();
+    } }
     use DecodeCancellationKind::*;
     for cause in [User, Timeout, Deadline, PollQuota, CostBudget, FailFast, RaceLost,
         ParentCancelled, ResourceUnavailable, Shutdown, LinkedExit] {
         for width in [1, 4] {
             let cancellation = CancellationToken::default(); cancellation.cancel(cause);
-            let error = run(width, Some(prefill(3)), cancellation).err()
+            let error = run(width, Some(prefill(3)), selected, cancellation).err()
                 .expect("a real two-stage request must preserve pre-cancellation");
             assert!(matches!(error, HostedError::Stopped { stop, .. } if stop.kind == cause));
             drained();

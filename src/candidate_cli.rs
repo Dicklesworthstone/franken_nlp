@@ -183,7 +183,7 @@ pub(crate) fn definition() -> clap::Command {
         .subcommand(scored_batch::definition())
         .subcommands(scored_documents::definitions())
         .subcommand(extract::definition())
-        .subcommand(semantic::definition())
+        .subcommand(semantic::one_off_definition())
         .subcommand(semantic::document::definition())
         .subcommands(source_semantic::definitions())
         .subcommands(source_semantic::corpus::definitions())

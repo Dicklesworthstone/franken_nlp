@@ -154,21 +154,21 @@ fn axis(work: &mut Int8Work, index: usize) -> &mut u64 {
 #[test]
 fn completion_never_refunds_any_original_extraction_work_axis_after_early_eos() {
     let (run, extraction) = completion();
-    check_completion(&run, extraction, extraction).unwrap();
-    assert!(check_completion(&run, extraction, run.model_work).is_err());
+    check_completion(&run, extraction, extraction, None).unwrap();
+    assert!(check_completion(&run, extraction, run.model_work, None).is_err());
     for index in 0..5 {
         let mut below = extraction; *axis(&mut below, index) -= 1;
-        assert!(check_completion(&run, extraction, below).is_err(), "ceiling axis {index}");
+        assert!(check_completion(&run, extraction, below, None).is_err(), "ceiling axis {index}");
         for receipt in 0..3 {
             let (mut corrupt, original) = completion();
             let work = match receipt { 0 => &mut corrupt.extraction_reserved_work,
                 1 => &mut corrupt.reserved_model_work, _ => &mut corrupt.model_work };
             *axis(work, index) += 1;
-            assert!(check_completion(&corrupt, original, original).is_err(), "receipt {receipt} axis {index}");
+            assert!(check_completion(&corrupt, original, original, None).is_err(), "receipt {receipt} axis {index}");
         }
         let (mut overflow, original) = completion();
         *axis(&mut overflow.semantic_model_work, index) = u64::MAX;
-        assert!(check_completion(&overflow, original, original).is_err(), "overflow axis {index}");
+        assert!(check_completion(&overflow, original, original, None).is_err(), "overflow axis {index}");
     }
 }
 
@@ -184,7 +184,50 @@ fn completion_cannot_publish_another_backend_or_promote_correlated_diagnostics()
             4 => run.semantic.same_model_correlated = false,
             _ => run.semantic.calibration = "qualified".into(),
         }
-        assert!(check_completion(&run, extraction, extraction).is_err(), "axis {axis}");
+        assert!(check_completion(&run, extraction, extraction, None).is_err(), "axis {axis}");
+    }
+}
+
+#[test]
+fn completion_binds_dense_and_selected_execution_to_the_admitted_row_ceiling() {
+    let (dense, reserved) = completion();
+    check_completion(&dense, reserved, reserved, None).unwrap();
+    assert!(check_completion(&dense, reserved, reserved,
+        Some(Int8JsonSparseLimits { max_rows_per_step: NANBEIGE_VOCAB_SIZE })).is_err());
+    for cap in [1, 32, NANBEIGE_VOCAB_SIZE] {
+        let selected = Some(Int8JsonSparseLimits { max_rows_per_step: cap });
+        let reserved = Int8Work::for_sequence(0, 8, 3 * cap).unwrap();
+        let actual = Int8Work::for_sequence(0, 7, 2 * cap).unwrap();
+        let (mut run, _) = completion();
+        run.extraction.execution = INT8_SPARSE_EXTRACT_VERSION.into();
+        run.extraction_reserved_work = reserved;
+        run.reserved_model_work = reserved;
+        run.model_work = actual;
+        run.extraction.model_work = actual;
+        run.extraction.result.output.projected_logits = actual.projected_logits;
+        check_completion(&run, reserved, reserved, selected).unwrap();
+        assert!(check_completion(&run, reserved, reserved, None).is_err());
+        assert!(check_completion(&run, reserved, actual, selected).is_err());
+        for invalid in [0, NANBEIGE_VOCAB_SIZE + 1, usize::MAX] {
+            assert!(check_completion(&run, reserved, reserved,
+                Some(Int8JsonSparseLimits { max_rows_per_step: invalid })).is_err());
+        }
+        // All nested counters can agree and still describe an impossible
+        // selection: every emitted token must evaluate its complete legal set.
+        for projected in [1, 2 * cap + 1] {
+            let mut changed = run.clone();
+            let work = Int8Work::for_sequence(0, 7, projected).unwrap();
+            changed.model_work = work;
+            changed.extraction.model_work = work;
+            changed.extraction.result.output.projected_logits = work.projected_logits;
+            assert!(check_completion(&changed, reserved, reserved, selected).is_err());
+        }
+        let mut changed = run.clone();
+        changed.extraction.result.output.forward_positions += 1;
+        assert!(check_completion(&changed, reserved, reserved, selected).is_err());
+        let mut changed = run;
+        changed.extraction.result.output.token_ids.clear();
+        assert!(check_completion(&changed, reserved, reserved, selected).is_err());
     }
 }
 

@@ -56,7 +56,47 @@ The example uses a 2,048-position context. Its judge `max_kv_bytes` is `36909875
 
 The five native ceilings cover forward positions, projected logits, attention pairs, projection dot products, and projection multiply-accumulates. The maximum extraction reservation remains charged even when extraction stops early. Actual values determine the review prompts, so every dynamic judge is compiled and preflighted after extraction and before the first review forward. All judges run within the remaining complete-request allowance.
 
-This CLI route keeps full-vocabulary projections. Serial execution, sequential prompt processing and byte-fallback input remain the defaults; compact input, prompt morsels and worker teams are explicit choices. The command does not accept selected-row or sampling flags. The deadline spans preparation, loading, extraction, review, checked serialization, write, and flush; output and preparation charges remain held through delivery. Memory values describe the process resource ledger, not a measured operating-system RSS limit.
+Full-vocabulary extraction, serial execution, sequential prompt processing and byte-fallback input remain the defaults; exact legal-token projection, compact input, prompt morsels and worker teams are explicit choices. The command does not accept sampling flags. Every semantic judge retains full-vocabulary sequence-score denominators. The deadline spans preparation, loading, extraction, review, checked serialization, write, and flush; output and preparation charges remain held through delivery. Memory values describe the process resource ledger, not a measured operating-system RSS limit.
+
+## Exact legal-token projection for extraction
+
+Add `--selected-rows 166144` to the one-shot `extract-semantic` command to
+project every token allowed by the extraction grammar at each decoding step.
+This reuses the existing strict INT8 selected-row decoder. It does not prune
+legal choices or change the schema, source constraints, greedy tie-breaking,
+or independent output validation. Each review still scores its complete
+full-vocabulary denominator; the option applies only to extraction.
+
+The value is a checked ceiling from 1 through 166144. A smaller ceiling can
+bound projection work for a narrow grammar; if any state permits more rows,
+the request fails without a combined result. It never silently trims that
+legal set, retries with another strategy, or publishes extraction without its
+required review. The cap is validated before reading options, schema, source,
+or model files.
+
+The option composes with `--prefill-rows`, `--compute-threads`, and
+`--input-encoding safe-bpe-v1`. It changes the extraction execution identity
+before admission. The original maximum extraction reservation under that cap
+remains charged after early EOS, and all reviews share the remaining complete
+request allowance. Full KV, scratch, masks, preparation, source and output
+reservations remain in place; selecting fewer output rows does not discount
+them. Original inputs remain owned through physical worker join, including
+cancellation and failed reviews.
+
+Selected responses add top-level `max_selected_rows` and identify the nested
+extraction as `strict-int8-selected-row-schema-source-extraction-v1`.
+Omitting the option retains the existing response shape. Complete-document,
+resident-batch and retained-job semantic extraction commands do not accept
+this option. Library callers select the sealed preparation with
+`PreparedInt8BatchExtraction::with_selected_rows` before constructing
+`PreparedInt8SemanticExtraction`; all four hosted scheduling entry points
+then use that same admitted strategy.
+
+Regression definitions cover exact source/schema retention, dense versus
+selected identity rejection, all native work axes, complete row ceilings,
+unchanged judge denominators and schedule composition. Their execution and
+actual-model equivalence remain pending controller DSR; this option carries
+no measured speed or quality claim.
 
 ## Rust API
 
