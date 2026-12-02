@@ -142,6 +142,7 @@ pub(crate) enum CandidateCommand {
     SemanticObjectDocumentBatch(semantic::document::corpus::BatchCommand),
     SemanticObjectDocumentJob(semantic::document::jobs::JobCommand),
     SourceSemantic(source_semantic::SourceSemanticCommand),
+    SummarySemanticDocument(source_semantic::document::SummarySemanticDocumentCommand),
     SourceSemanticBatch(source_semantic::corpus::BatchCommand),
     SourceSemanticJob(source_semantic::jobs::JobCommand),
     SemanticBatch(semantic::corpus::BatchCommand),
@@ -191,6 +192,7 @@ pub(crate) fn definition() -> clap::Command {
         .subcommand(semantic::document::corpus::definition())
         .subcommand(semantic::document::jobs::definition())
         .subcommands(source_semantic::definitions())
+        .subcommand(source_semantic::document::definition())
         .subcommands(source_semantic::corpus::definitions())
         .subcommands(source_semantic::jobs::definitions())
         .subcommand(semantic::corpus::definition())
@@ -328,6 +330,10 @@ impl CandidateCommand {
         if matches!(name, "summarize-semantic" | "answer-semantic") {
             return source_semantic::SourceSemanticCommand::from_matches(name, matches).map(Self::SourceSemantic);
         }
+        if name == "summarize-semantic-map" {
+            return source_semantic::document::SummarySemanticDocumentCommand::from_matches(matches)
+                .map(Self::SummarySemanticDocument);
+        }
         if matches!(name, "summarize-semantic-batch" | "answer-semantic-batch") {
             return source_semantic::corpus::BatchCommand::from_matches(name, matches).map(Self::SourceSemanticBatch);
         }
@@ -421,6 +427,7 @@ impl CandidateCommand {
             Self::SemanticExtract(command) => return command.execute(input, output),
             Self::SemanticObjectDocument(command) => return command.execute(input, output),
             Self::SourceSemantic(command) => return command.execute(input, output),
+            Self::SummarySemanticDocument(command) => return command.execute(input, output),
             Self::Map(command) => return command.execute(input, output),
             Self::Judge(command) => return command.execute(input, output),
             Self::FaithfulnessMap(command) => return command.execute(input, output),

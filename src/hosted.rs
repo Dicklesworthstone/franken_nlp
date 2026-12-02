@@ -106,6 +106,8 @@ pub use semantic::{Int8SemanticHostLimits, Int8SemanticHostRequirements,
     int8_semantic_object_document_requirements};
 mod source_semantic;
 pub use source_semantic::{Int8SourceSemanticHostLimits, Int8SourceSemanticHostRequirements};
+pub use source_semantic::document::{Int8SemanticSummaryDocumentHostLimits,
+    Int8SemanticSummaryDocumentRequirements, int8_semantic_summary_document_requirements};
 pub use source_map::SourceMapConfig;
 mod stream;
 pub use stream::{ChatStreamLimits, HostedChatStream};
@@ -186,6 +188,7 @@ pub enum HostedError {
     SemanticExtraction(crate::tasks::extract::semantic::int8::Int8SemanticError),
     SemanticObjectDocument(crate::tasks::extract::semantic::int8::document::Int8SemanticObjectDocumentError),
     SourceSemantic(crate::tasks::source_planning::quantized::semantic::Int8SourceSemanticError),
+    SemanticSummaryDocument(crate::batch::source::quantized::summary::semantic::Int8SemanticSummaryDocumentError),
     Classification(crate::tasks::classify::quantized::Int8ClassificationError),
     ClassificationMap(crate::tasks::classify::quantized::long::Int8ClassificationMapError),
     Judge(crate::tasks::judge::quantized::Int8JudgeError),
@@ -227,6 +230,7 @@ impl fmt::Display for HostedError {
             Self::SemanticExtraction(_) => "hosted native semantic extraction failed",
             Self::SemanticObjectDocument(_) => "hosted native semantic object document failed",
             Self::SourceSemantic(_) => "hosted native source semantic review failed",
+            Self::SemanticSummaryDocument(_) => "hosted native semantic summary document failed",
             Self::Classification(_) => "hosted native classification failed",
             Self::ClassificationMap(_) => "hosted native classification document failed",
             Self::Judge(_) => "hosted native judgment failed",
@@ -259,6 +263,7 @@ impl Error for HostedError {
             Self::SemanticExtraction(e) => Some(e),
             Self::SemanticObjectDocument(e) => Some(e),
             Self::SourceSemantic(e) => Some(e),
+            Self::SemanticSummaryDocument(e) => Some(e),
             Self::Int8ObjectExtractionMap(e) => Some(e),
             Self::SourceMap(e) => Some(e), Self::Resolution(e) => Some(e),
             Self::ClassificationMap(e) => Some(e), Self::FaithfulnessMap(e) => Some(e),

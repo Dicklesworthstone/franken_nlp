@@ -1,5 +1,6 @@
 //! One owned INT8 generation/review invocation and end-to-end deadline.
 pub(in crate::candidate_cli) mod corpus;
+pub(in crate::candidate_cli) mod document;
 #[cfg(all(feature = "metadata-store", target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(in crate::candidate_cli) mod jobs;

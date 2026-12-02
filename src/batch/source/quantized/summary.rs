@@ -27,6 +27,7 @@ use crate::{
 };
 pub(crate) mod encoding;
 pub mod memory;
+pub mod semantic;
 
 /// Frozen, reconstructed and admitted identities coexist before native work.
 pub const SUMMARY_DOCUMENT_CHUNK_METADATA_BYTES: u64 = 32_768;
@@ -604,10 +605,14 @@ fn map_failure(error: Int8SourceMapError, fatal: bool) -> BatchItemFailure {
         Int8SourceMapError::Admission => (BatchCode::Admission, true),
         Int8SourceMapError::Allocation | Int8SourceMapError::Chunk(MapReduceError::AllocationRefused) => (BatchCode::Allocation, true),
         Int8SourceMapError::Chunk(MapReduceError::InvalidLimits) => (BatchCode::InvalidLimits, true),
+        Int8SourceMapError::Chunk(MapReduceError::InputBudget) => (BatchCode::DocumentLimit, fatal),
+        Int8SourceMapError::Chunk(MapReduceError::ChunkBudget | MapReduceError::TokenBudget
+            | MapReduceError::TokenizerBudget) => (BatchCode::WorkLimit, fatal),
         Int8SourceMapError::Chunk(_) => (BatchCode::Planning, fatal),
-        Int8SourceMapError::Source(Int8SourceError::Planning(SourcePlanningError::InputBudget)) => (BatchCode::DocumentLimit, fatal),
-        Int8SourceMapError::Source(Int8SourceError::Planning(SourcePlanningError::ContextBudget)) => (BatchCode::WorkLimit, fatal),
-        Int8SourceMapError::Source(_) | Int8SourceMapError::Reduction(_) => (BatchCode::InvalidExecution, true),
+        Int8SourceMapError::Source(error) => return source_failure(error, fatal),
+        Int8SourceMapError::Reduction(ExecutionError::Task { source, .. }) => return source_failure(source, true),
+        Int8SourceMapError::Reduction(ExecutionError::Checkpoint(error)) => return map_failure(Int8SourceMapError::Chunk(error), fatal),
+        Int8SourceMapError::Reduction(error) => return reduction_failure(error, fatal),
     };
     if stop { BatchItemFailure::fatal(code) } else { BatchItemFailure::reject(code) }
 }
@@ -615,11 +620,71 @@ fn summary_failure(error: Int8CorpusSummaryError, fatal: bool) -> BatchItemFailu
     if let Some(cause) = error.cancellation() { return BatchItemFailure::fatal(BatchFault::cancelled(cause)); }
     match error {
         Int8CorpusSummaryError::Map(error) => map_failure(error, fatal),
+        Int8CorpusSummaryError::Source(error) => source_failure(error, fatal),
+        Int8CorpusSummaryError::Summary(error) => source_failure(Int8SourceError::Planning(SourcePlanningError::Summary(error)), fatal),
         Int8CorpusSummaryError::InvalidLimits => BatchItemFailure::fatal(BatchCode::InvalidLimits),
-        Int8CorpusSummaryError::Execution(ExecutionError::AllocationRefused) => BatchItemFailure::fatal(BatchCode::Allocation),
         Int8CorpusSummaryError::Execution(ExecutionError::Checkpoint(error)) => map_failure(Int8SourceMapError::Chunk(error), fatal),
+        Int8CorpusSummaryError::Execution(ExecutionError::Task { source, .. }) => match source {
+            crate::corpus::summarize::CorpusSummaryError::Pass(error) => source_failure(error, true),
+            crate::corpus::summarize::CorpusSummaryError::Summary(error) =>
+                source_failure(Int8SourceError::Planning(SourcePlanningError::Summary(error)), true),
+            crate::corpus::summarize::CorpusSummaryError::Poisoned => BatchItemFailure::fatal(BatchCode::InvalidExecution),
+        },
+        Int8CorpusSummaryError::Execution(error) => reduction_failure(error, fatal),
         _ => BatchItemFailure::fatal(BatchCode::InvalidExecution),
     }
+}
+
+/// Preserve the finite resource authority through the storage-neutral summary
+/// adapter. Native/source failures must not all become corrupt-completion errors.
+fn source_failure(error: Int8SourceError, fatal: bool) -> BatchItemFailure {
+    use crate::tasks::extract::{ExtractError, quantized::Int8ExtractError};
+    use crate::native_engine::constrained_int8::Int8JsonError;
+    if let Some(cause) = error.cancellation() { return BatchItemFailure::fatal(BatchFault::cancelled(cause)); }
+    let mut failure = match error {
+        Int8SourceError::Planning(SourcePlanningError::InputBudget) => BatchItemFailure::reject(BatchCode::DocumentLimit),
+        Int8SourceError::Planning(SourcePlanningError::ContextBudget) => BatchItemFailure::reject(BatchCode::WorkLimit),
+        Int8SourceError::Planning(SourcePlanningError::Extraction(error)
+            | SourcePlanningError::Summary(crate::tasks::summarize::SummaryError::Extraction(error)))
+        | Int8SourceError::Extraction(Int8ExtractError::Extraction(error)) => summary_extract_failure(error),
+        Int8SourceError::Extraction(Int8ExtractError::Native(Int8JsonError::Decode(error))) =>
+            summary_extract_failure(ExtractError::Decode(error)),
+        error => super::execution_failure(error),
+    };
+    failure.stop |= fatal;
+    failure
+}
+fn summary_extract_failure(error: crate::tasks::extract::ExtractError) -> BatchItemFailure {
+    use crate::{tasks::extract::ExtractError, native_engine::constrained::JsonDecodeError,
+        grammar::mask::MaskOracleError};
+    match error {
+        // The source encoder currently exposes these exact, static budget
+        // categories through Contract. Unknown contracts keep their error.
+        ExtractError::Contract("cumulative source encoding budget exceeded"
+            | "source encoding work budget exceeded" | "source context token budget exceeded"
+            | "source token budget exceeded" | "source encoding byte budget exceeded"
+            | "source and context exceed aggregate byte or token budget")
+        | ExtractError::Decode(JsonDecodeError::Mask(MaskOracleError::WorkBudgetExceeded { .. }
+            | MaskOracleError::WorkCounterOverflow)) => BatchItemFailure::reject(BatchCode::WorkLimit),
+        ExtractError::Decode(JsonDecodeError::Mask(MaskOracleError::AllocationRefused)) =>
+            BatchItemFailure::fatal(BatchCode::Allocation),
+        ExtractError::Decode(JsonDecodeError::Mask(MaskOracleError::InvalidWorkLimits)) =>
+            BatchItemFailure::fatal(BatchCode::InvalidLimits),
+        error => super::super::extraction_failure(error),
+    }
+}
+fn reduction_failure<E>(error: ExecutionError<E>, fatal: bool) -> BatchItemFailure {
+    let (code, stop) = match error {
+        ExecutionError::InvalidLimits | ExecutionError::InvalidPolicy => (BatchCode::InvalidLimits, true),
+        ExecutionError::EmptySource => (BatchCode::DocumentLimit, fatal),
+        ExecutionError::WorkBudget => (BatchCode::WorkLimit, fatal),
+        ExecutionError::ValueBudget | ExecutionError::LiveValueBudget | ExecutionError::TotalValueBudget
+            | ExecutionError::ResultBudget => (BatchCode::OutputLineLimit, fatal),
+        ExecutionError::AllocationRefused => (BatchCode::Allocation, true),
+        ExecutionError::Serialization => (BatchCode::Serialization, true),
+        _ => (BatchCode::InvalidExecution, true),
+    };
+    if stop { BatchItemFailure::fatal(code) } else { BatchItemFailure::reject(code) }
 }
 
 /// Reserve every permitted maximum-context continuation before source IO.

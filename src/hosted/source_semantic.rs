@@ -1,6 +1,8 @@
 //! One admitted INT8 source generation and complete-source semantic review.
 //! Source bytes and citations retain their original authority; the correlated
 //! second reader is an explicit diagnostic with one nonrenewable work budget.
+pub mod document;
+
 use super::*;
 use crate::{
     grammar::mask::MaskWorkLimits,

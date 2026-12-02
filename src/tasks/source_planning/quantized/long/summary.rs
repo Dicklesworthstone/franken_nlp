@@ -303,4 +303,4 @@ impl<D: SourceDriver> SummaryPass for Pass<'_, D> {
     }
 }
 
-#[cfg(test)] mod tests;
+#[cfg(test)] pub(crate) mod tests;

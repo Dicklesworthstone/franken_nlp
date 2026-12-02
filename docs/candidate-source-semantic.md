@@ -10,6 +10,11 @@ artifact, and an options file with `experimental_opt_in: true`. The reviewer
 is a correlated second read. Its results are uncalibrated diagnostics and do
 not certify truth, repair output, or decide acceptance.
 
+For one document that exceeds a single context, use
+[`summarize-semantic-map`](candidate-semantic-summary-map.md). That separate
+route composes complete-document aggregation or synthesis with full-source
+review of every final bullet.
+
 ## Complete examples
 
 The checked-in [source](examples/int8-source-semantic/source.txt),

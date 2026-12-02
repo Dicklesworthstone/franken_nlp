@@ -96,6 +96,15 @@ fn run(prepared: PreparedInt8SourceMap<'_>, limits: Int8SummaryLimits, driver: S
     prepared.execute_summary_with_driver(&admitted, limits, driver)
 }
 
+/// Private scripted numerical boundary with the real original-source reducer
+/// and completion seal. Used by composed summary/review contract regressions.
+pub(crate) fn semantic_composition_fixture(prepared: PreparedInt8SourceMap<'_>,
+    limits: Int8SummaryLimits, empty: bool) -> Result<Int8CorpusSummaryRun, Int8CorpusSummaryError> {
+    let mut driver = script(&prepared);
+    if empty { for output in &mut driver.outputs { output.bullets.clear(); } }
+    run(prepared, limits, driver)
+}
+
 #[test]
 fn global_top_k_keeps_late_support_and_every_original_unicode_occurrence() {
     let p = planner(); let source = "éAéAéAéA"; let prepared = prepare(&p, source, 2);
