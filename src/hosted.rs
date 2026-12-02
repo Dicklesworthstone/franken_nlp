@@ -113,6 +113,10 @@ pub use corpus::semantic::document::{Int8SemanticObjectDocumentCorpusRequirement
     any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub use corpus::jobs::{Int8QuestionDocumentJobRequirements,
     int8_question_document_job_requirements};
+#[cfg(all(feature = "metadata-store", target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub use corpus::jobs::semantic::document::{Int8SemanticObjectDocumentJobHostLimits,
+    Int8SemanticObjectDocumentJobRequirements, int8_semantic_object_job_requirements};
 pub use dispatch::{CancellationToken, RunControl, RunStop};
 
 /// Finite cooperative execution limits, including time spent awaiting the pool.

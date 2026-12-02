@@ -10,6 +10,7 @@ use crate::{
 };
 
 pub(in crate::candidate_cli) mod corpus;
+pub(in crate::candidate_cli) mod jobs;
 
 #[cfg(test)]
 pub(in crate::candidate_cli) mod tests;

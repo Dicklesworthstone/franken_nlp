@@ -4,6 +4,8 @@
 //! guard through spool sync and journal acknowledgement. Neither partial
 //! extraction nor a failed review becomes a successful durable record.
 
+pub mod document;
+
 use std::sync::Arc;
 use serde::{Serialize, Serializer};
 use super::CompilerRecipe;

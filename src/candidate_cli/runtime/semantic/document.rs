@@ -10,6 +10,9 @@ use crate::{
 };
 
 pub(in crate::candidate_cli) mod corpus;
+#[cfg(all(feature = "metadata-store", target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(in crate::candidate_cli) mod jobs;
 
 pub(in crate::candidate_cli) fn execute(command: SemanticObjectDocumentCommand,
     args: CandidateArgs, limits: Limits, input: &mut impl Read, output: &mut impl Write)

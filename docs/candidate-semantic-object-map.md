@@ -216,6 +216,70 @@ across all documents. Complete records already delivered remain usable after
 a later failure. Whole-run success requires the terminal `run_complete` frame
 and exit status zero, after physical worker completion.
 
+## Authenticated resumable document jobs
+
+`fnlp candidate extract-semantic-map-job start` retains complete document
+results, and `resume` authenticates the job before continuing pending items.
+This command requires `metadata-store` and `asupersync-runtime` on Linux
+x86-64 or AArch64. It uses the existing protected job journal and spool.
+
+Supply an existing owner-only job directory, a protected key file containing
+exactly 32 raw bytes, a random job ID of 32 lowercase hexadecimal characters,
+and a complete immutable `JobLimits` JSON file. With those prepared, a start
+invocation has this shape:
+
+```sh
+fnlp candidate extract-semantic-map-job start documents.ndjson \
+  --model local-candidate.fnlpq \
+  --memory-mib "$FNLP_MEMORY_MIB" \
+  --schema object.schema.json \
+  --semantic-options review.json \
+  --store-results \
+  --job-dir "$FNLP_JOB_DIR" \
+  --job-id "$FNLP_JOB_ID" \
+  --key-file "$FNLP_KEY_FILE" \
+  --limits job-limits.json
+```
+
+The input is the complete original `{id,text}` population, without flush
+controls or per-record task options. Repeat the command with `resume` and the
+same original inputs, key, identity and semantic configuration to continue.
+The existing explicit input-retention flags permit retaining the population
+and later resuming with `--use-retained-input`; no source retention is implicit.
+`--materialize` requests verified `materialized.ndjson` after all complete
+items commit. Standard output contains progress metadata; private extraction
+and review content stays in the protected spool or requested materialization.
+
+Each durable item combines exact original-schema reconciliation with every
+configured full-source field review. A failed extraction, conflicting object,
+missing required field or failed review commits no partial combined result.
+Resume verifies the exact schema bytes, original population, both compiler
+identities, extraction/chunk/reconciliation/review settings and encoding
+declarations before repair or inference. Committed documents are skipped.
+
+`JobLimits.max_work` is the persisted authority for all five native-work axes
+and mask visits. The journal also retains attempts. A complete conservative
+attempt debit is recorded before inference; early EOS, failed review,
+interrupted publication and resume never restore it. Source verification is
+conservatively funded for every permitted durable attempt. Optional
+`--max-job-verification-fields`, `--max-job-verification-matches` and
+`--max-job-verification-scan-steps` must cover that complete envelope.
+
+Compact tokenizer accounting has a different explicit scope: one actual
+cumulative ledger covers each invocation, including preparation,
+reconstruction, failed probes and dynamic reviews. The exact policy and
+`--max-total-tokenizer-*` caps authenticate on resume, which receives that
+declared fresh tokenizer invocation allowance. Native work, masks and attempts
+remain spent across resume. Physical prefill or team widths can change without
+changing the authenticated semantic recipe or granting additional native work.
+
+The library exposes `Int8SemanticObjectDocumentJobHostLimits`,
+`Int8SemanticObjectDocumentJobRequirements` and
+`int8_semantic_object_job_requirements`. `NlpEngine` provides
+`job_int8_semantic_object_documents` and its `_scheduled` variant. The host
+retains the original population, private recipe, compiler assets and output
+reservations through physical worker completion and durable acknowledgement.
+
 ## Verification status
 
 The implementation includes model-free regression cases for exact object

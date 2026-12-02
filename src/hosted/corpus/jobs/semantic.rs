@@ -1,5 +1,7 @@
 //! Authenticated INT8 jobs whose one result contains extraction and all review.
 //! The existing runner owns durable attempts, replay and atomic acknowledgement.
+pub mod document;
+
 use super::*;
 use crate::{
     batch::extract::semantic::int8::Int8SemanticExtractionBatchLimits,
