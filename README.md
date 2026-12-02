@@ -503,10 +503,21 @@ the full policy, including an empty corpus's footer. Byte fallback retains the
 existing wire shape. Planning and publication check the original deadline;
 whole-corpus success requires the footer and successful process exit.
 
+With explicit `--cohort-rows`, `--compute-threads 2..64` keeps one fixed INT8
+projection team through the entire admitted window, including packed prompts
+and every `--active-rows` refill. Its activation capacity covers both live
+documents and total prompt-pack rows. Aggregate memory admission includes all
+queued results and both preparation owners even when fewer slots are active.
+Every worker joins before the first result is published. Each result's optional
+`compute` receipt describes its whole window and must not be summed across
+rows. Width one preserves the existing serial frames. Executable model parity
+and hardware performance remain pending controller qualification.
+
 ```bash
 fnlp candidate text-batch prompts.ndjson --task generate \
   --model model.fnlpq --memory-mib 8192 --input-encoding safe-bpe-v1 \
-  --cohort-rows 4 --active-rows 2 --max-records 100
+  --cohort-rows 4 --active-rows 2 --compute-threads 4 --prefill-rows 8 \
+  --max-records 100
 ```
 
 `fnlp candidate source-int4 generate`, `chat`, `classify`, `sentiment`, `extract`, `ner`, `keyphrases`,
@@ -4294,6 +4305,14 @@ prose. All statement judges preflight before review inference and share one
 whole-request work allowance and deadline. See
 [INT4 summary and answer review](docs/source-semantic.md) for complete options,
 CLI examples, evidence scope, resource admission and the hosted API.
+
+The single-request summary and answer review commands also accept
+`--prefill-rows 1..64` for generation and every complete-statement review.
+This composes with `--compute-threads` and compact input. Coordinator prompt
+scratch and fixed worker storage are separately admitted before private IO;
+source reservations and cumulative review limits retain their existing scope.
+Semantic batch/job routes and extraction field review keep their existing
+prompt schedules.
 
 All three composed review commands (`extract-semantic`, `summarize-semantic`
 and `answer-semantic`) also accept `--input-encoding safe-bpe-v1`, including

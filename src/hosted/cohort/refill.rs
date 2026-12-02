@@ -1,5 +1,6 @@
 //! One owned runtime invocation for a pre-admitted slot-refilling text epoch.
 use super::*;
+#[cfg(test)]
 use crate::native_engine::kv::KV_BYTES_PER_TOKEN;
 
 impl NlpEngine {
@@ -35,33 +36,34 @@ impl NlpEngine {
             let input = input;
             let mut engine = allocate_native(kv, workspace, || model.inner.loaded.value
                 .cohort_engine(&input.value.contexts, memory_budget(required)).map_err(HostedError::Model))?;
-            let mut requests = Vec::new(); requests.try_reserve_exact(input.value.prepared.len())
-                .map_err(|_| HostedError::Native(StrictInt8Error::Allocation))?;
-            let slot_kv = input.value.contexts[0] as u64 * KV_BYTES_PER_TOKEN as u64;
-            for (index, plan) in input.value.prepared.iter().enumerate() {
-                requests.push(Int8ChatCohortRequest { prepared: plan, admitted_identity: plan.execution_identity(),
-                    request_seq: first_request_seq + index as u64,
-                    budget: Int8GenerationBudget { native: Int8RunBudget::exact(plan.planned_work()),
-                        max_kv_bytes: slot_kv, max_sampler_bytes: plan.native_plan().sampler_bytes() } });
-            }
-            let budget = Int8ChatCohortBudget { generation: Int8CohortBudget {
-                native: Int8RunBudget::exact(input.value.work), max_kv_bytes: required.kv_bytes,
-                max_sampler_bytes: input.value.sampler_bytes }, max_result_bytes: limits.max_result_bytes };
-            let result = task::packed::refill::execute(&mut engine.value, &requests, budget, prefill, control)
-                .map_err(HostedError::Chat)?;
-            drop(requests); drop(engine); drop(input);
+            let result = execute_prepared(&input.value, &mut engine.value, first_request_seq,
+                limits.max_result_bytes, required.kv_bytes, Schedule::Refilling(prefill), control)?;
+            drop(engine); drop(input);
             let committed = output.commit()?; drop(lease);
             Ok(GuardedOutput::new(result, committed))
         })
     }
+
+    /// One fixed team covers all queued requests, every slot refill and every
+    /// packed prompt/decode step. Refills cannot renew worker storage, native
+    /// allowances or the invocation's cancellation/checkpoint authority.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_int8_chat_refilling_with_threads(&self, model: &ResidentInt8,
+        prepared: Vec<PreparedInt8Chat>, first_request_seq: u64, limits: ChatCohortLimits,
+        active_sequences: usize, prefill: Int8PrefillLimits, kernel: Int8Kernel,
+        compute_threads: usize, cancellation: CancellationToken)
+        -> Result<HostedInt8TeamResult<Int8ChatCohortResult>, HostedError> {
+        self.run_int8_chat_cohort_team(model, prepared, first_request_seq, limits,
+            Some(active_sequences), Schedule::Refilling(prefill), kernel, compute_threads, cancellation)
+    }
 }
-fn validate_slots(active: usize, requests: usize) -> Result<(), HostedError> {
+pub(super) fn validate_slots(active: usize, requests: usize) -> Result<(), HostedError> {
     if active == 0 || active > requests || requests > MAX_BATCH_ROWS {
         return Err(HostedError::Limits("refilling epoch live slots"));
     }
     Ok(())
 }
-fn build_input(prepared: Vec<PreparedInt8Chat>, limits: ChatCohortLimits, active: usize) -> Result<Input, HostedError> {
+pub(super) fn build_input(prepared: Vec<PreparedInt8Chat>, limits: ChatCohortLimits, active: usize) -> Result<Input, HostedError> {
     validate_slots(active, prepared.len())?;
     let mut longest = 0_usize; let mut largest_sampler = 0_u64;
     let mut work = Int8Work::default(); let mut output_tokens = 0_u64; let mut output_bytes = 4096_u64;

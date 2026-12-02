@@ -41,16 +41,33 @@ pub(super) fn run(session: &Session, command: &TextBatchCommand, limits: Limits,
         let resident = model.as_ref().ok_or(CandidateError::Model)?;
         let cohort_limits = ChatCohortLimits { native: session.native(args)?, max_sampler_bytes,
             preparation_reserve_bytes: limits.preparation_bytes, max_result_bytes };
-        let result = match refill {
-            Some((active, prefill)) => session.engine.execute_int8_chat_refilling(resident, batch.prepared,
-                batch.first_request_seq, cohort_limits, active, prefill, cancellation.clone()),
-            None => match prefill {
-                Some(prefill) => session.engine.execute_int8_chat_cohort_packed(resident, batch.prepared,
-                    batch.first_request_seq, cohort_limits, prefill, cancellation.clone()),
-                None => session.engine.execute_int8_chat_cohort(resident, batch.prepared,
-                    batch.first_request_seq, cohort_limits, cancellation.clone()),
-            },
-        }.map_err(|_| CandidateError::Execution)?;
+        let result = if limits.compute.threads == 1 {
+            compute::Completion::Serial(match refill {
+                Some((active, prefill)) => session.engine.execute_int8_chat_refilling(resident, batch.prepared,
+                    batch.first_request_seq, cohort_limits, active, prefill, cancellation.clone()),
+                None => match prefill {
+                    Some(prefill) => session.engine.execute_int8_chat_cohort_packed(resident, batch.prepared,
+                        batch.first_request_seq, cohort_limits, prefill, cancellation.clone()),
+                    None => session.engine.execute_int8_chat_cohort(resident, batch.prepared,
+                        batch.first_request_seq, cohort_limits, cancellation.clone()),
+                },
+            }.map_err(|_| CandidateError::Execution)?)
+        } else {
+            let kernel = crate::native_engine::simd::config::process_kernel();
+            compute::Completion::Team(match refill {
+                Some((active, prefill)) => session.engine.execute_int8_chat_refilling_with_threads(resident, batch.prepared,
+                    batch.first_request_seq, cohort_limits, active, prefill, kernel,
+                    limits.compute.threads, cancellation.clone()),
+                None => match prefill {
+                    Some(prefill) => session.engine.execute_int8_chat_cohort_packed_with_threads(resident, batch.prepared,
+                        batch.first_request_seq, cohort_limits, prefill, kernel,
+                        limits.compute.threads, cancellation.clone()),
+                    None => session.engine.execute_int8_chat_cohort_with_threads(resident, batch.prepared,
+                        batch.first_request_seq, cohort_limits, kernel,
+                        limits.compute.threads, cancellation.clone()),
+                },
+            }.map_err(|_| CandidateError::Execution)?)
+        };
         session.remaining()?;
         let completed = &result.result().results;
         if completed.len() != count || completed.iter().enumerate()
@@ -68,6 +85,9 @@ pub(super) fn run(session: &Session, command: &TextBatchCommand, limits: Limits,
                 input_encoding: input_encoding::reported_policy(&encoding) };
             // Keep the one guard covering ALL completed rows through each
             // canonical staging, write and flush. Do not clone out bare rows.
+            // The receipt belongs to this whole physically drained window.
+            // Width one omits it, preserving the existing result frame bytes.
+            let frame = compute::Response { response: &frame, compute: result.compute() };
             publish_checked(&frame, frame_cap, &mut transport, &|| session.remaining().map(|_| ()))?;
         }
         drop(result);
@@ -128,3 +148,4 @@ fn delivery_bytes(count: usize, frame_cap: usize) -> Result<usize, CandidateErro
 }
 #[cfg(test)] mod tests;
 #[cfg(test)] mod refill_tests;
+#[cfg(test)] mod team_tests;

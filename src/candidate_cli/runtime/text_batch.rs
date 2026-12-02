@@ -21,7 +21,7 @@ impl DecodeStepControl for NeverCancelled {
 pub(in crate::candidate_cli) fn execute(command: TextBatchCommand, limits: Limits,
     input: &mut impl Read, output: &mut impl Write) -> Result<(), CandidateError> {
     // This owner is declared before all corpus/model/planner/transport values.
-    let session = Session::new(&command.common, limits)?;
+    let session = Session::new_with_prefill(&command.common, limits, command.runtime_projection_capacity()?)?;
     if command.common.input.as_os_str() == "-" {
         run(&session, &command, limits, &mut BufReader::new(input), output)
     } else {

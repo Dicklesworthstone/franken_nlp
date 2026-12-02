@@ -61,13 +61,15 @@ pub(super) fn definition() -> clap::Command {
         .about("Generate or chat over bounded NDJSON with one resident local INT8 model")
         .long_about("Explicit non-certified local candidate only. Each generate record is {\"id\":\"unique\",\"prompt\":\"...\"}; chat uses a messages array instead. Optional sample_index is a u64. IDs, not physical row positions, address seeded draws. Generation options apply to every record. max-input-bytes includes each record's JSON framing; max-checkpoints is per native invocation (one record by default, one whole cohort/window with --cohort-rows); timeout-seconds covers the entire invocation. One model is loaded lazily and reused. --cohort-rows groups 1..=64 documents. With --active-rows N, that group becomes a bounded preplanned FIFO window with N live KV/sampler slots: a finished slot refills while other requests continue. N must be 1..=cohort-rows. Refilling slots each reserve the longest queued context. --prefill-rows bounds TOTAL prompt/decode token rows per pack, not tokens per document; when refilling, omission uses the actual live-slot ceiling as the token width. Preparation and all retained outputs still scale with the entire queued window, not active-rows; extra packed scratch is separately admitted. Without active-rows the existing fixed-cohort modes are unchanged. Output is ordered completed-result NDJSON, never provisional tokens. Every request in the current window must finish and validate before its first result is published. The batch_complete frame plus successful process exit is required for whole-corpus success. Invalid input, duplicate IDs, budgets, native failure or a broken output stream stop the corpus without retries; earlier completed windows remain valid. No slot refill renews work or checkpoint budgets. Empty input completes without opening the model. Input is read in bounded windows, not during native execution. Blocking IO is cooperative, not preemptible. No network or tool execution."))
         .after_help("--input-encoding safe-bpe-v1 opts every complete record into bounded byte-preserving, control-excluding BPE. One tokenizer work allowance covers all messages in that record; the next record gets a fresh allowance. The five --max-total-* native work ceilings cover forward positions, projected logits, attention pairs, decoder/head dot products and multiply-accumulates across the ENTIRE invocation. Exact worst-case compiled work is reserved before inference and never refunded for early EOS or failed execution. --max-total-execution-checkpoints separately bounds the sum of full --max-checkpoints allowances: one per serial record or whole cohort/refilling window, never per live slot or prompt morsel. All work axes and checkpoint quota are admitted together before a window can execute. Native work, total input/output, record count and the invocation deadline never reset. The same exact record plans execute in serial, fixed cohorts and refilling windows. batch_complete reports complete reserved_native_work and reserved_execution_checkpoints, not actual work. The selected encoding and its limits are reported on results and batch_complete; byte-fallback adds no encoding field. Per-record encoding overrides are not accepted."));
-    generation_policy::sampling(command)
+    generation_policy::sampling(compute::definition(command).mut_arg("compute_threads", |arg| arg.help(
+        "Coordinator plus persistent INT8 row workers, 1..=64. Widths above 1 require --cohort-rows. One fixed team covers the complete admitted window, including packed prompts and every --active-rows refill; it joins before any result is published. The next window forms its own team. Worker capacity covers both live documents and total --prefill-rows. Aggregate native, worker, preparation and retained-result memory is checked before input/model IO. Each result's optional compute receipt describes its whole completed window; do not sum repeated window receipts. Width 1 preserves serial execution and wire frames.")))
 }
 
 impl TextBatchCommand {
     pub(super) fn from_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
         let mut command = Self::from_arg_matches(matches)?;
         command.common.input_encoding = input_encoding::InputEncodingArgs::from_matches(matches)?;
+        command.common.compute = compute::Args::from_matches(matches)?;
         Ok(command)
     }
 
@@ -110,7 +112,7 @@ impl TextBatchCommand {
             .and_then(|n| n.checked_add(tokenizer_workspace))
             .and_then(|n| n.checked_add(65_536)).ok_or(CandidateError::Arguments)?;
         if floor > limits.preparation_bytes { return Err(CandidateError::Arguments); }
-        Ok(limits)
+        self.admit_cohort_team(limits)
     }
     fn work_ceiling(&self) -> Int8Work {
         Int8Work { forward_positions: self.max_total_forward_positions,
@@ -507,3 +509,4 @@ mod tests {
 }
 #[cfg(test)] mod cohort_tests;
 mod refill;
+mod team;

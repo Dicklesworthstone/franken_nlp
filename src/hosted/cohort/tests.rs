@@ -70,3 +70,43 @@ fn full_workspace_sum_prices_both_resident_and_packed_rails_with_checked_arithme
     assert!(workspace_bytes(required, 8192, 4096, u64::MAX).is_err());
     assert!(workspace_bytes(required, u64::MAX, 4096, extra).is_err());
 }
+
+#[test]
+fn persistent_team_capacity_covers_both_live_documents_and_total_prompt_rows() {
+    let packed = |rows| Int8PrefillLimits { max_batch_rows: rows,
+        max_extra_scratch_bytes: Int8PrefillLimits::required_extra_scratch_bytes(rows).unwrap() };
+    assert_eq!(team_rows(3, None).unwrap(), 3);
+    assert_eq!(team_rows(8, Some(packed(3))).unwrap(), 8);
+    assert_eq!(team_rows(3, Some(packed(8))).unwrap(), 8);
+    assert_eq!(team_rows(64, Some(packed(64))).unwrap(), 64);
+    for rows in [0, 65, usize::MAX] { assert!(team_rows(rows, None).is_err()); }
+    let mut short = packed(8); short.max_extra_scratch_bytes -= 1;
+    assert!(team_rows(3, Some(short)).is_err());
+}
+
+#[test]
+fn worker_quote_adds_to_all_cohort_payloads_and_keeps_single_row_head_storage() {
+    let required = Int8MemoryRequirement::for_cohort(&[2, 7, 3]).unwrap();
+    let prefill = Int8PrefillLimits { max_batch_rows: 8,
+        max_extra_scratch_bytes: Int8PrefillLimits::required_extra_scratch_bytes(8).unwrap() };
+    let extra = packed_scratch(Some(prefill)).unwrap();
+    let rows = team_rows(3, Some(prefill)).unwrap();
+    for width in [2, 3, 7, 64] {
+        let child = dispatch::int8_prefill_team_workspace_bytes(width, rows).unwrap();
+        let native = workspace_bytes(required, 8192, 4096, extra).unwrap();
+        assert!(child > 0); assert_eq!(sum(&[native, child]).unwrap(), native + child);
+        // Heads are executed one sequence at a time by this same team. The
+        // established prompt-team quote is sufficient; it does not multiply
+        // the full-vocabulary f32 child stripe by the document count.
+        assert_eq!(child, crate::hosted::int8_chat_prefill_team_workspace_bytes(width, 8).unwrap());
+    }
+}
+
+#[test]
+fn cohort_engine_and_team_output_keep_the_existing_transport_auto_traits() {
+    fn send_sync<T: Send + Sync>() {}
+    fn send<T: Send + 'static>() {}
+    send_sync::<Int8CohortEngine<'static>>();
+    send::<TeamAdmission<Input>>();
+    send::<HostedInt8TeamResult<Int8ChatCohortResult>>();
+}

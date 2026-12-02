@@ -81,6 +81,27 @@ exact input and policy authentication. See the
 [durable source-review guide](source-semantic-jobs.md) for NDJSON formats,
 lifetime budgets, retained-input replay and start/resume examples.
 
+## Bounded prompt prefill
+
+Single-request `summarize-semantic` and `answer-semantic` accept
+`--prefill-rows N` for widths 1 through 64. The selected layer-major prompt
+schedule applies to source generation and every complete-statement review.
+It combines with `--compute-threads N` and either input encoding; one fixed
+team spans both stages. For example, add `--prefill-rows 8 --compute-threads 4`
+to either single-request command above.
+
+Coordinator prompt scratch is admitted once at its peak bound, separately
+from the persistent workers' batch buffers. Temporary coordinator scratch can
+be allocated for each prefill call within that bound. Admission precedes
+private source, options and model IO. Prompt width does not renew the source
+reservation, review work, tokenizer allowance, or original deadline. The
+original evidence, statement order and task identity retain their existing
+contracts; complete model-output parity still requires the gated model run.
+
+Omitting the flag preserves sequential prompts. Semantic batch/job commands
+and `extract-semantic` continue to refuse explicit prefill until their own
+composition and admission paths support it.
+
 ## Compact input across generation and review
 
 `summarize-semantic`, `answer-semantic`, and `extract-semantic` accept the same
@@ -227,13 +248,18 @@ the exact original `SourceTaskRequest`, an `Int4JudgePlanner`, and explicit
 options to `PreparedInt4SourceSemantic::new`. They then call
 `NlpEngine::execute_int4_semantic_source`, or
 `NlpEngine::execute_int4_semantic_source_with_threads` for an admitted persistent
-team, with `Int4SourceSemanticHostLimits`. Configure both `SourceTaskPlanner`
+team, with `Int4SourceSemanticHostLimits`. For bounded prompt prefill, use
+`NlpEngine::execute_int4_semantic_source_layer_major` or
+`NlpEngine::execute_int4_semantic_source_layer_major_with_threads`, passing the
+same `Int4PrefillLimits` used for admission. Configure both `SourceTaskPlanner`
 and `Int4JudgePlanner` with the same `with_document_encoding` policy before
 preparing compact input. The consuming composed constructor rejects any policy
 or tokenizer-limit mismatch before native generation.
 
 Use `requirements_with_encoding` to quote the complete memory requirement for
 that policy before execution; `requirements` preserves the byte-default quote.
+Use `requirements_with_schedule` when selecting prompt prefill; its coordinator
+scratch quote is additional to the team's separately admitted fixed buffers.
 Prepared plans expose their sealed initial `input_encoding_work`, and completed
 results report the independently reconciled original-plus-review total.
 Prepared plans are sealed; caller-supplied result JSON cannot authorize the
