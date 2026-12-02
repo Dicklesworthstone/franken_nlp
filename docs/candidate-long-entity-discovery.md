@@ -172,6 +172,102 @@ Embedding applications use
 `NlpEngine::execute_int8_document_entities`. The existing single-context
 `prepare_int8_entities` and `execute_int8_entities` APIs remain unchanged.
 
+## Resident NDJSON discovery and resolution
+
+`fnlp candidate resolve-corpus` processes a succession of complete document
+epochs with one resident INT8 model and native context. It requires
+`--discover-entities` and a fixed `--policy` file. Omit `--chunked` for
+single-context discovery, or enable it to use the original-document chunking
+and reconciliation described above.
+
+The policy is one bounded JSON object containing both NER and resolution
+options, for example:
+
+```json
+{
+  "ner": {
+    "types": ["person", "organization", "location"],
+    "max_entities": 32,
+    "max_mention_scalars": 128
+  },
+  "options": {
+    "blocking": "ascii_word_overlap",
+    "context_scalars": 128,
+    "minimum_margin_milli": 1000
+  }
+}
+```
+
+The population contains exact original `{id,text}` records and explicit flush
+controls:
+
+```jsonl
+{"id":"report-a","text":"Alice discussed the project in London."}
+{"id":"report-b","text":"Alice later joined the review."}
+{"flush":true}
+```
+
+```sh
+fnlp candidate resolve-corpus documents.ndjson \
+  --discover-entities --chunked \
+  --policy entity-policy.json \
+  --model local-candidate.fnlpq \
+  --memory-mib "$FNLP_MEMORY_MIB" \
+  --graph-reserve-mib 128 \
+  --max-input-bytes 1048576 \
+  --max-document-bytes 262144 \
+  --max-ner-chunks 64 \
+  --max-snapshot-ner-chunks 256
+```
+
+These are declarations, not measured sufficient allowances. The native work,
+mask, graph, verification, output and memory limits must cover the intended
+population. `--max-input-bytes` bounds the decoded original documents in one
+epoch; `--max-document-bytes` bounds each original text. Separate line, record,
+snapshot and total input/output limits bound the entire transport.
+
+Each flush discovers source-grounded mentions and resolves the **complete
+epoch**, including all original-document chunks and both pair-presentation
+orders. EOF processes a nonempty tail. An explicit empty flush produces a
+genuine empty epoch. Duplicate-ID checks and cluster IDs are epoch-local;
+documents in different epochs are not automatically merged. Input records
+cannot provide mentions, scores, `task_args`, execution identities or policy
+overrides.
+
+The five native-work limits, discovery mask ceiling
+`--max-snapshot-mask-node-visits`, pair-work limits, and
+`--max-grounding-fields`, `--max-grounding-matches` and
+`--max-grounding-scan-steps` are cumulative across this complete invocation.
+Record and epoch limits never multiply these allowances. Flushes and early
+EOS do not refund reserved work. The checkpoint and deadline allowances also
+continue across all input, preparation, inference and delivery.
+
+With `--input-encoding safe-bpe-v1`, NER and pair resolution each have a
+separate actual cumulative tokenizer ledger. Each phase receives the declared
+`--max-total-tokenizer-*` invocation caps, which are never refreshed at an
+epoch boundary. The NER ledger includes initial partition probes, rejected
+probes and reconstruction. The per-call `--max-tokenizer-*` policy remains
+separate. Provenance explicitly identifies these two phase allowances.
+
+`--prefill-rows` and `--compute-threads` compose, allowing sequential or
+layer-major prefill on either a serial engine or one persistent numerical
+team. The same engine/team spans every discovery chunk, pair order and epoch.
+The original source allocations and required reservations stay retained
+through physical team completion, including failures and cancellation.
+Epoch work is acknowledged only after the complete envelope is written and
+flushed. Earlier completed epochs remain valid if a later epoch fails;
+whole-invocation success requires `run_complete` and exit zero after physical
+worker join.
+
+Embedding applications use `Int8EntityCorpusHostConfig`, the pure
+`Int8EntityCorpusHostRequirements::for_config` quote, and
+`NlpEngine::execute_int8_entity_corpus_scheduled`. The returned
+`HostedInt8EntityCorpus` retains its writer and output reservation until
+`finish()` checks and delivers terminal completion. Add both planner
+tokenizer workspaces and any persistent team workspace to the pure quote,
+as documented by that API. The hosted execution boundary independently
+reserves those allocations before reading the population.
+
 ## Detection limits and validation status
 
 NER remains chunk-local. A boundary may split an entity or remove context needed

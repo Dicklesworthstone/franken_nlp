@@ -2,6 +2,7 @@
 //! and conservative complete-link clustering, with output ownership retained.
 use super::*;
 mod entities;
+pub(crate) mod corpus;
 use std::mem::size_of;
 use crate::{
     corpus::{

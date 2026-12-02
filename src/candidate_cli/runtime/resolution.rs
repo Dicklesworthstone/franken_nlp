@@ -1,6 +1,7 @@
 //! Complete source/graph/scoring preflight before weights, one native snapshot.
 use super::*;
 mod entities;
+pub(in crate::candidate_cli) mod corpus;
 use std::sync::Arc;
 use super::source_tasks::Session;
 use crate::{candidate_cli::resolve::ResolveCommand,

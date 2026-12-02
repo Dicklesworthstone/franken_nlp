@@ -7,6 +7,7 @@ use crate::{batch::BatchWork,
 };
 use scored::{ScoredArgs, prefill::ScoringPrefillArgs};
 pub(super) mod discovery;
+pub(super) mod corpus;
 
 #[derive(Args)]
 pub(crate) struct ResolveCommand {

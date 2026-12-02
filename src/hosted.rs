@@ -91,6 +91,9 @@ mod redact;
 pub use redact::{RedactConfig, RedactionPseudonyms};
 mod resolve;
 pub use resolve::ResolveConfig;
+pub use resolve::corpus::{HostedInt8EntityCorpus, Int8EntityCorpusError,
+    Int8EntityCorpusHostConfig, Int8EntityCorpusHostRequirements,
+    Int8EntityCorpusSummary, Int8EntityCorpusEncodingWork};
 mod source;
 pub use source::SourceLimits;
 mod source_map;
