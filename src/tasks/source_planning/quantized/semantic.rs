@@ -189,6 +189,24 @@ impl EvidenceContext {
         if source.len() != facts.source_bytes { return Err(Int8SourceSemanticError::InputMismatch); }
         Ok(Self { source, question, layout, facts })
     }
+
+    /// Copy only bounded result metadata. Original evidence, question and
+    /// passage IDs stay attached to the admitted request through worker drain.
+    fn output_layout<C: DecodeStepControl>(&self, control: &mut C)
+        -> Result<SourceSemanticEvidenceLayout, Int8SourceSemanticError> {
+        Ok(match &self.layout {
+            SourceSemanticEvidenceLayout::Document { span } =>
+                SourceSemanticEvidenceLayout::Document { span: *span },
+            SourceSemanticEvidenceLayout::Passages { profile, passages } => {
+                let mut output = vector(passages.len())?;
+                for passage in passages {
+                    poll(control)?;
+                    output.push(SourceSemanticPassage { passage_id: copy(&passage.passage_id)?, span: passage.span });
+                }
+                SourceSemanticEvidenceLayout::Passages { profile: *profile, passages: output }
+            }
+        })
+    }
 }
 
 /// A consumed original plan plus its exact original request. Neither a saved
@@ -234,14 +252,23 @@ impl PreparedInt8SourceSemantic {
     pub fn execute_with_control<C: DecodeStepControl>(self, engine: &mut StrictInt8Engine<'_>,
         vocabulary: &ExtractionVocabulary, masks: MaskWorkLimits, mask_visits: u64, control: &mut C)
         -> Result<Int8SourceSemanticRun, Int8SourceSemanticError> {
-        let result = self.execute_with_prefill(engine, vocabulary, masks, mask_visits, None, None, control);
-        terminal_result(result, control)
+        self.execute_retained_with_control(engine, vocabulary, masks, mask_visits, None, control)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn execute_layer_major_with_control<C: DecodeStepControl>(self, engine: &mut StrictInt8Engine<'_>,
         vocabulary: &ExtractionVocabulary, masks: MaskWorkLimits, mask_visits: u64,
         prefill: Int8PrefillLimits, control: &mut C) -> Result<Int8SourceSemanticRun, Int8SourceSemanticError> {
-        let result = self.execute_with_prefill(engine, vocabulary, masks, mask_visits, Some(prefill), None, control);
+        self.execute_retained_with_control(engine, vocabulary, masks, mask_visits, Some(prefill), control)
+    }
+    /// Hosted execution borrows the sealed request from an owner outside the
+    /// scoped callback. Public entry points still consume it; no source or
+    /// compiler clone substitutes for retaining that original owner until join.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_retained_with_control<C: DecodeStepControl>(&self, engine: &mut StrictInt8Engine<'_>,
+        vocabulary: &ExtractionVocabulary, masks: MaskWorkLimits, mask_visits: u64,
+        prefill: Option<Int8PrefillLimits>, control: &mut C)
+        -> Result<Int8SourceSemanticRun, Int8SourceSemanticError> {
+        let result = self.execute_with_prefill(engine, vocabulary, masks, mask_visits, prefill, None, control);
         terminal_result(result, control)
     }
     /// A population owns one actual tokenizer ledger across original source
@@ -262,7 +289,7 @@ impl PreparedInt8SourceSemantic {
         terminal_result(result, control)
     }
     #[allow(clippy::too_many_arguments)]
-    fn execute_with_prefill<C: DecodeStepControl>(self, engine: &mut StrictInt8Engine<'_>,
+    fn execute_with_prefill<C: DecodeStepControl>(&self, engine: &mut StrictInt8Engine<'_>,
         vocabulary: &ExtractionVocabulary, masks: MaskWorkLimits, mask_visits: u64,
         prefill: Option<Int8PrefillLimits>, invocation: Option<InvocationEncoding<'_>>,
         control: &mut C) -> Result<Int8SourceSemanticRun, Int8SourceSemanticError> {
@@ -375,7 +402,7 @@ impl PreparedInt8SourceSemantic {
         poll(control)?;
         Ok(Review { source_task, statements, judges, work, encoding_work })
     }
-    fn finish<C: DecodeStepControl>(self, review: Review, results: Vec<Int8JudgeRun>, control: &mut C)
+    fn finish<C: DecodeStepControl>(&self, review: Review, results: Vec<Int8JudgeRun>, control: &mut C)
         -> Result<Int8SourceSemanticRun, Int8SourceSemanticError> {
         let (statements, semantic_model_work, scoring, judge_head_count, rewound_positions) =
             finish_statements(&review.statements, &review.judges, results, self.options.judge_policy, control)?;
@@ -414,7 +441,7 @@ impl PreparedInt8SourceSemantic {
                 claim_rendering: SOURCE_SEMANTIC_CLAIM_VERSION, evidence_scope: SOURCE_SEMANTIC_SCOPE,
                 judge_algorithm: FAITHFULNESS_VERSION, calibration: SOURCE_SEMANTIC_CALIBRATION,
                 same_model_correlated: true, policy_digest: self.policy_digest, policy: self.options.judge_policy,
-                evidence_layout: self.evidence.layout, attempted_statements, decided_statements,
+                evidence_layout: self.evidence.output_layout(control)?, attempted_statements, decided_statements,
                 abstained_statements, not_checked_statements, statements, work: scoring },
             untrusted_fields: ["source_task.result", "semantic.evidence_layout", "semantic.statements"], input_encoding };
         poll(control)?;

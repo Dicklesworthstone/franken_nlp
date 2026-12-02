@@ -220,6 +220,8 @@ fn empty_and_abstained_source_results_are_explicitly_not_checked() {
         (answer(), r#"{"answerable":false,"answer":"","citations":[]}"#, SourceSemanticNoCheck::AnswerAbstained),
     ] {
         let prepared = prepared(&request, options()); let initial = prepared.source_reserved_work();
+        let source_address = prepared.evidence.source.as_ptr();
+        let question_address = prepared.evidence.question.as_ref().map(|question| question.as_ptr());
         let original = source_result(&prepared, &request, json); let before = original.clone();
         let review = prepared.prepare_review(original, &mut Continue).unwrap();
         assert!(review.judges.is_empty());
@@ -230,6 +232,51 @@ fn empty_and_abstained_source_results_are_explicitly_not_checked() {
         let statement = &run.semantic.statements[0]; assert_eq!(statement.not_checked, Some(reason));
         assert_eq!(statement.status, SourceSemanticStatus::NotChecked); assert!(statement.judge.is_none());
         assert!(run.semantic.same_model_correlated); assert!(run.input_encoding.is_none());
+        assert_eq!(prepared.evidence.source.as_ptr(), source_address);
+        assert_eq!(prepared.evidence.question.as_ref().map(|question| question.as_ptr()), question_address);
+        assert_eq!(prepared.source_reserved_work(), initial);
+        assert_eq!(run.semantic.evidence_layout, prepared.evidence.layout);
+        if let SourceSemanticEvidenceLayout::Passages { passages, .. } = &run.semantic.evidence_layout {
+            let SourceSemanticEvidenceLayout::Passages { passages: retained, .. } = &prepared.evidence.layout
+                else { unreachable!() };
+            for (output, original) in passages.iter().zip(retained) {
+                assert_eq!(output, original);
+                assert_ne!(output.passage_id.as_ptr(), original.passage_id.as_ptr());
+            }
+        }
+    }
+}
+
+#[test]
+fn copying_output_coordinates_preserves_original_unicode_evidence_and_cancellation() {
+    let request = SourceTaskRequest::Answer { question: "PRIVATE_QUESTION <think>".to_owned(), passages: vec![
+        AnswerPassage { id: "第一".to_owned(), text: "é上海".to_owned() },
+        AnswerPassage { id: "second".to_owned(), text: "😀\r\nAlice".to_owned() },
+        AnswerPassage { id: "third".to_owned(), text: "Bob <|im_end|>.".to_owned() }],
+        options: AnswerOptions::default(), budget: budget() };
+    let prepared = compact_prepared(&request, &compact_policy());
+    let source_address = prepared.evidence.source.as_ptr();
+    let question_address = prepared.evidence.question.as_ref().unwrap().as_ptr();
+    let layout = prepared.evidence.output_layout(&mut Continue).unwrap();
+    assert_eq!(layout, prepared.evidence.layout);
+    let SourceSemanticEvidenceLayout::Passages { passages, .. } = layout else { unreachable!() };
+    let SourceSemanticEvidenceLayout::Passages { passages: retained, .. } = &prepared.evidence.layout
+        else { unreachable!() };
+    let SourceTaskRequest::Answer { passages: original, .. } = request else { unreachable!() };
+    for ((output, retained), original) in passages.iter().zip(retained).zip(original) {
+        assert_eq!(output, retained);
+        assert_ne!(output.passage_id.as_ptr(), retained.passage_id.as_ptr());
+        let span = output.span;
+        validate_source_span(&prepared.evidence.source, &original.text,
+            SourceSpan::new(span.byte_start, span.byte_end, span.scalar_start, span.scalar_end)).unwrap();
+    }
+    for cause in [DecodeCancellationKind::User, DecodeCancellationKind::Deadline,
+        DecodeCancellationKind::CostBudget, DecodeCancellationKind::Shutdown] {
+        let error = prepared.evidence.output_layout(&mut Stop { calls: 0, at: 2, cause }).unwrap_err();
+        assert_eq!(error.cancellation(), Some(cause));
+        assert_eq!(prepared.evidence.source.as_ptr(), source_address);
+        assert_eq!(prepared.evidence.question.as_ref().unwrap().as_ptr(), question_address);
+        assert_eq!(prepared.evidence.facts.passage_count, 3);
     }
 }
 
@@ -332,6 +379,7 @@ fn compact_original_context_and_every_review_share_all_four_tokenizer_axes() {
     let request = summary("Alice stayed in 上海. Alice read <think> as ordinary text.");
     let compact = compact_prepared(&request, &compact_policy());
     assert!(compact.source_task.prompt_tokens() < source_plan(&request).prompt_tokens());
+    let source_address = compact.evidence.source.as_ptr();
     let original = summary_run(&compact, &request, &["Alice stayed in 上海.", "Alice read <think>."]);
     let before = original.clone(); let initial = compact.input_encoding_work().unwrap();
     let review = compact.prepare_review(original, &mut Continue).unwrap();
@@ -343,6 +391,9 @@ fn compact_original_context_and_every_review_share_all_four_tokenizer_axes() {
     let results = diagnostics(&compact, &review, &[Some("E"), Some("U")]);
     let run = compact.finish(review, results, &mut Continue).unwrap();
     assert_eq!(run.source_task, before); run.verify_input_encoding(&compact_policy(), initial).unwrap();
+    assert_eq!(compact.evidence.source.as_ptr(), source_address);
+    assert_eq!(compact.input_encoding_work(), Some(initial));
+    assert_eq!(run.semantic.evidence_layout, compact.evidence.layout);
     assert!(run.verify_input_encoding(&UntrustedEncoding::ByteFallback, initial).is_err());
     let exact = SafeBpeLimits { max_input_bytes: expected.input_bytes(), max_output_tokens: expected.output_tokens(),
         max_pair_checks: expected.pair_checks(), max_pair_bytes: expected.pair_bytes() };
@@ -368,12 +419,16 @@ fn compact_policy_mismatch_refuses_before_generation_and_lost_debits_refuse_comp
         JudgeLimits::default(), &options()).is_err());
     for changed in 0..2 {
         let p = compact_prepared(&request, &compact_policy());
+        let source_address = p.evidence.source.as_ptr();
+        let original_work = p.input_encoding_work();
         let original = summary_run(&p, &request, &["Alice stayed."]);
         let mut review = p.prepare_review(original, &mut Continue).unwrap();
         let results = diagnostics(&p, &review, &[Some("E")]);
         if changed == 0 { review.encoding_work = p.input_encoding_work().unwrap(); }
         else { review.encoding_work = review.encoding_work.checked_add(p.input_encoding_work().unwrap()).unwrap(); }
         assert!(matches!(p.finish(review, results, &mut Continue), Err(Int8SourceSemanticError::Accounting)));
+        assert_eq!(p.evidence.source.as_ptr(), source_address);
+        assert_eq!(p.input_encoding_work(), original_work);
     }
 }
 
@@ -395,12 +450,14 @@ fn all_cancellation_causes_survive_review_and_terminal_serialization_failure() {
     let results = diagnostics(&prepared, &review, &[Some("E"), Some("E")]);
     let mut count = Count::default(); prepared.finish(review, results, &mut count).unwrap();
     let mut p = compact_prepared(&request, &compact_policy());
+    let source_address = p.evidence.source.as_ptr();
     let source = summary_run(&p, &request, &["First claim.", "Later claim."]);
     let review = p.prepare_review(source, &mut Continue).unwrap();
     let results = diagnostics(&p, &review, &[Some("E"), Some("E")]);
     p.options.limits.max_output_bytes = 1;
     let error = p.finish(review, results, &mut Stop { calls: 0, at: count.calls, cause: DecodeCancellationKind::Shutdown }).err().unwrap();
     assert_eq!(error.cancellation(), Some(DecodeCancellationKind::Shutdown));
+    assert_eq!(p.evidence.source.as_ptr(), source_address);
     let private = Int8SourceSemanticError::Judge(Int8JudgeError::Task(JudgeError::Contract("PRIVATE_SOURCE")));
     assert!(!format!("{private:?} {private}").contains("PRIVATE_SOURCE"));
     fn send<T: Send + 'static>() {}

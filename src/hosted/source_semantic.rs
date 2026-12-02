@@ -110,9 +110,10 @@ fn product(a: u64, b: u64) -> Result<u64, HostedError> {
     a.checked_mul(b).ok_or(HostedError::Limits("INT8 source review memory arithmetic"))
 }
 
-struct Input { prepared: Option<PreparedInt8SourceSemantic>, vocabulary: Arc<ExtractionVocabulary> }
+struct Input { prepared: PreparedInt8SourceSemantic, vocabulary: Arc<ExtractionVocabulary> }
 /// This aggregate stays outside the scoped-team callback. It owns every
-/// charge until physical worker drain, including on task errors and panics.
+/// original request and charge until physical worker drain, including on task
+/// errors and panics. Native execution only borrows the sealed preparation.
 struct Admission {
     input: Charged<Input>,
     kv: Option<Pending>, scratch: Option<Pending>, output: Option<Pending>,
@@ -136,28 +137,24 @@ fn admit(host: &NlpEngine, prepared: PreparedInt8SourceSemantic,
     -> Result<Admission, HostedError> {
     let lease = host.resources().acquire_lease();
     let input = allocate(Pending::reserve(&lease, MemoryClass::JobBuffers, required.preparation_bytes)?,
-        || Ok(Input { prepared: Some(prepared), vocabulary }))?;
+        || Ok(Input { prepared, vocabulary }))?;
     let output = Pending::reserve(&lease, MemoryClass::JobBuffers, required.output_bytes)?;
     let kv = Pending::reserve(&lease, MemoryClass::KvPages, required.native.kv_bytes)?;
     let scratch = Pending::reserve(&lease, MemoryClass::ActivationScratch, required.native_workspace_bytes)?;
     Ok(Admission { input, kv: Some(kv), scratch: Some(scratch), output: Some(output),
         _kv: None, _scratch: None, _lease: lease })
 }
-fn execute_prepared(input: &mut Input, engine: &mut StrictInt8Engine<'_>,
+fn execute_prepared(input: &Input, engine: &mut StrictInt8Engine<'_>,
     limits: Int8SourceSemanticHostLimits, prefill: Option<Int8PrefillLimits>, control: &mut RunControl)
     -> Result<Int8SourceSemanticRun, HostedError> {
     checkpoint(control)?;
-    let prepared = input.prepared.take().ok_or(HostedError::CompletionMissing)?;
+    let prepared = &input.prepared;
     let source = prepared.source_reserved_work(); let max_work = prepared.max_model_work();
     let policy = prepared.policy_digest(); let task = prepared.execution_identity().task_spec.clone();
     let encoding = prepared.input_encoding().clone();
     let initial = prepared.input_encoding_work().unwrap_or_default();
-    let run = match prefill {
-        None => prepared.execute_with_control(engine, &input.vocabulary, limits.masks,
-            limits.max_mask_node_visits, control),
-        Some(prefill) => prepared.execute_layer_major_with_control(engine, &input.vocabulary,
-            limits.masks, limits.max_mask_node_visits, prefill, control),
-    }.map_err(HostedError::SourceSemantic)?;
+    let run = prepared.execute_retained_with_control(engine, &input.vocabulary,
+        limits.masks, limits.max_mask_node_visits, prefill, control).map_err(HostedError::SourceSemantic)?;
     check_completion(&run, &task, source, max_work, policy)?;
     run.verify_input_encoding(&encoding, initial).map_err(HostedError::SourceSemantic)?;
     if engine.is_poisoned() || !engine.kv_cache().all_slots_have_len(0) {
@@ -197,7 +194,7 @@ impl NlpEngine {
             let mut engine = model.inner.loaded.value.engine(limits.native.context_tokens,
                 memory_budget(required.native)).map_err(HostedError::Model)?;
             admission.commit_native()?;
-            let run = execute_prepared(&mut admission.input.value, &mut engine, limits, prefill, control)?;
+            let run = execute_prepared(&admission.input.value, &mut engine, limits, prefill, control)?;
             drop(engine);
             admission.finish(run)
         })
@@ -232,16 +229,20 @@ impl NlpEngine {
         let rows = prefill.map_or(1, |limits| limits.max_batch_rows);
         sum(&[required.total_bytes()?, dispatch::int8_prefill_team_workspace_bytes(compute_threads, rows)?])?;
         let admission = admit(self, prepared, vocabulary, required)?;
-        dispatch::run_int8_prefill_team(self, limits.native.run, cancellation, model.clone(),
+        dispatch::run_int8_prefill_team_with_finalize(self, limits.native.run, cancellation, model.clone(),
             compute_threads, kernel, rows, admission, move |model, admission, control, team| {
                 checkpoint(control)?;
                 let mut engine = model.engine(limits.native.context_tokens, memory_budget(required.native))
                     .map_err(HostedError::Model)?.with_kernel(kernel)
                     .with_projection_executor(team).map_err(HostedError::Native)?;
                 admission.commit_native()?;
-                let run = execute_prepared(&mut admission.input.value, &mut engine, limits, prefill, control)?;
+                let run = execute_prepared(&admission.input.value, &mut engine, limits, prefill, control)?;
                 drop(engine);
-                let compute = team.stats().into();
+                Ok((run, team.stats().into()))
+            }, |(run, compute), admission, _control| {
+                // The dispatcher has joined every worker and retains the
+                // original invocation authority around this handoff. Failures
+                // leave the output claim and input owner in admission to drain.
                 Ok(HostedInt8TeamResult::from_guarded(admission.finish(run)?, compute))
             })
     }
