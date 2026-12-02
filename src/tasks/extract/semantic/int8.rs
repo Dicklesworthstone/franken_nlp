@@ -192,7 +192,7 @@ impl PreparedInt8SemanticExtraction {
     pub fn execute_with_control<C: DecodeStepControl>(self, engine: &mut StrictInt8Engine<'_>,
         vocabulary: &ExtractionVocabulary, masks: MaskWorkLimits, mask_visits: u64, control: &mut C)
         -> Result<Int8SemanticExtractionRun, Int8SemanticError> {
-        self.execute_with_prefill(engine, vocabulary, masks, mask_visits, None, None, control)
+        self.execute_retained_with_control(engine, vocabulary, masks, mask_visits, None, control)
     }
 
     /// Reuse bounded layer-major prompt scratch across extraction and every
@@ -203,7 +203,19 @@ impl PreparedInt8SemanticExtraction {
         vocabulary: &ExtractionVocabulary, masks: MaskWorkLimits, mask_visits: u64,
         prefill: Int8PrefillLimits, control: &mut C)
         -> Result<Int8SemanticExtractionRun, Int8SemanticError> {
-        self.execute_with_prefill(engine, vocabulary, masks, mask_visits, Some(prefill), None, control)
+        self.execute_retained_with_control(engine, vocabulary, masks, mask_visits, Some(prefill), control)
+    }
+
+    /// The admitted host keeps the original schema, source and judge planner
+    /// outside the scoped callback until all persistent workers have joined.
+    /// Public execution still consumes the preparation exactly once; this
+    /// borrowing seam cannot renew its native or tokenizer work allowances.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_retained_with_control<C: DecodeStepControl>(&self,
+        engine: &mut StrictInt8Engine<'_>, vocabulary: &ExtractionVocabulary,
+        masks: MaskWorkLimits, mask_visits: u64, prefill: Option<Int8PrefillLimits>, control: &mut C)
+        -> Result<Int8SemanticExtractionRun, Int8SemanticError> {
+        self.execute_with_prefill(engine, vocabulary, masks, mask_visits, prefill, None, control)
     }
 
     /// Resident adapters own this nonrenewable invocation ledger. The original
@@ -223,7 +235,7 @@ impl PreparedInt8SemanticExtraction {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn execute_with_prefill<C: DecodeStepControl>(self, engine: &mut StrictInt8Engine<'_>,
+    fn execute_with_prefill<C: DecodeStepControl>(&self, engine: &mut StrictInt8Engine<'_>,
         vocabulary: &ExtractionVocabulary, masks: MaskWorkLimits, mask_visits: u64,
         prefill: Option<Int8PrefillLimits>, invocation: Option<InvocationEncoding<'_>>, control: &mut C)
         -> Result<Int8SemanticExtractionRun, Int8SemanticError> {

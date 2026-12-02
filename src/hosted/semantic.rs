@@ -135,7 +135,7 @@ fn product(left: u64, right: u64) -> Result<u64, HostedError> {
 }
 
 struct SemanticInput {
-    prepared: Option<PreparedInt8SemanticExtraction>,
+    prepared: PreparedInt8SemanticExtraction,
     vocabulary: Arc<ExtractionVocabulary>,
 }
 
@@ -167,28 +167,25 @@ fn admit(host: &NlpEngine, prepared: PreparedInt8SemanticExtraction,
     -> Result<SemanticAdmission, HostedError> {
     let lease = host.resources().acquire_lease();
     let input = allocate(Pending::reserve(&lease, MemoryClass::JobBuffers, required.preparation_bytes)?,
-        || Ok(SemanticInput { prepared: Some(prepared), vocabulary }))?;
+        || Ok(SemanticInput { prepared, vocabulary }))?;
     let output = Pending::reserve(&lease, MemoryClass::JobBuffers, required.output_bytes)?;
     let kv = Pending::reserve(&lease, MemoryClass::KvPages, required.native.kv_bytes)?;
     let scratch = Pending::reserve(&lease, MemoryClass::ActivationScratch, required.native_workspace_bytes)?;
     Ok(SemanticAdmission { input, kv: Some(kv), scratch: Some(scratch), output: Some(output),
         _kv: None, _scratch: None, _lease: lease })
 }
-fn execute_prepared(input: &mut SemanticInput, engine: &mut StrictInt8Engine<'_>,
+fn execute_prepared(input: &SemanticInput, engine: &mut StrictInt8Engine<'_>,
     limits: Int8SemanticHostLimits, prefill: Option<Int8PrefillLimits>, control: &mut RunControl)
     -> Result<Int8SemanticExtractionRun, HostedError> {
     checkpoint(control)?;
-    let prepared = input.prepared.take().ok_or(HostedError::CompletionMissing)?;
+    let prepared = &input.prepared;
     let extraction_work = prepared.extraction_reserved_work();
     let max_work = prepared.max_model_work();
     let encoding = prepared.input_encoding().clone();
     let initial_encoding_work = prepared.input_encoding_work().unwrap_or_default();
-    let result = match prefill {
-        None => prepared.execute_with_control(engine, &input.vocabulary,
-            limits.masks, limits.max_mask_node_visits, control),
-        Some(prefill) => prepared.execute_layer_major_with_control(engine, &input.vocabulary,
-            limits.masks, limits.max_mask_node_visits, prefill, control),
-    }.map_err(HostedError::SemanticExtraction)?;
+    let result = prepared.execute_retained_with_control(engine, &input.vocabulary,
+        limits.masks, limits.max_mask_node_visits, prefill, control)
+        .map_err(HostedError::SemanticExtraction)?;
     check_completion(&result, extraction_work, max_work)?;
     result.verify_input_encoding(&encoding, initial_encoding_work).map_err(HostedError::SemanticExtraction)?;
     if engine.is_poisoned() || !engine.kv_cache().all_slots_have_len(0) {
@@ -240,7 +237,7 @@ impl NlpEngine {
             let mut engine = model.inner.loaded.value.engine(limits.native.context_tokens,
                 memory_budget(required.native)).map_err(HostedError::Model)?;
             admission.commit_native()?;
-            let result = execute_prepared(&mut admission.input.value, &mut engine, limits, prefill, control)?;
+            let result = execute_prepared(&admission.input.value, &mut engine, limits, prefill, control)?;
             drop(engine);
             admission.finish(result)
         })
@@ -283,16 +280,19 @@ impl NlpEngine {
         sum(&[required.total_bytes()?,
             dispatch::int8_prefill_team_workspace_bytes(compute_threads, max_batch_rows)?])?;
         let admission = admit(self, prepared, vocabulary, required)?;
-        dispatch::run_int8_prefill_team(self, limits.native.run, cancellation, model.clone(),
+        dispatch::run_int8_prefill_team_with_finalize(self, limits.native.run, cancellation, model.clone(),
             compute_threads, kernel, max_batch_rows, admission, move |model, admission, control, team| {
                 checkpoint(control)?;
                 let mut engine = model.engine(limits.native.context_tokens, memory_budget(required.native))
                     .map_err(HostedError::Model)?.with_kernel(kernel)
                     .with_projection_executor(team).map_err(HostedError::Native)?;
                 admission.commit_native()?;
-                let result = execute_prepared(&mut admission.input.value, &mut engine, limits, prefill, control)?;
+                let result = execute_prepared(&admission.input.value, &mut engine, limits, prefill, control)?;
                 drop(engine);
                 let compute = team.stats().into();
+                Ok((result, compute))
+            }, |(result, compute), admission, control| {
+                checkpoint(control)?;
                 Ok(HostedInt8TeamResult::from_guarded(admission.finish(result)?, compute))
             })
     }
