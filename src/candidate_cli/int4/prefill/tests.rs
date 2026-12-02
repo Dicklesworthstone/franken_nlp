@@ -294,7 +294,7 @@ fn workflow_limits(command: &Int4Command) -> Result<Int4Limits, CandidateError> 
         Int4Task::ScoredBatch(options) => options.validate(&command.args).map(|limits| limits.common),
         Int4Task::ExtractMap(options) => options.validate(&command.args).map(|limits| limits.common),
         Int4Task::SourceMap(options) => options.validate(&command.args).map(|limits| limits.common),
-        Int4Task::Semantic(options) => options.validate(&command.args),
+        Int4Task::Semantic(options) => options.validate_with_prefill(&command.args),
         Int4Task::Redact(options) => options.validate(&command.args).map(|limits| limits.common),
         _ => panic!("composed structured workflow required"),
     }
@@ -339,7 +339,7 @@ fn structured_workflows_admit_supported_prefill_and_refuse_unwired_compositions(
             if cohort { flags.extend([if task.ends_with("-batch") { "--cohort-documents" } else { "--cohort-chunks" }, "2"]); }
             let baseline = workflow_limits(&parsed_workflow(&[task], &flags).unwrap()).unwrap();
             assert!(baseline.prefill.is_none());
-            let supported = !matches!(task, "extract-map" | "extract-semantic")
+            let supported = task != "extract-map"
                 && (!cohort || task.ends_with("-batch"));
             for rows in [1, 4, 64] {
                 let width = rows.to_string();
@@ -363,7 +363,7 @@ fn structured_workflows_admit_supported_prefill_and_refuse_unwired_compositions(
                     }
                     continue;
                 }
-                if matches!(task, "extract-map" | "extract-semantic") {
+                if task == "extract-map" {
                     assert!(parsed_workflow(&[task], &selected).is_err());
                 } else {
                     // Shared map parsing accepts the flag, but independent

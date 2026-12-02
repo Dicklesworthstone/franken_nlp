@@ -146,10 +146,10 @@ fn semantic_tokenizer_overrides_require_opt_in_and_valid_bounds_before_io() {
 }
 
 #[test]
-fn generation_schedule_thinking_tools_and_model_overrides_are_refused() {
+fn unrelated_generation_controls_thinking_tools_and_model_overrides_are_refused() {
     let seed = "ab".repeat(32);
     for flags in [vec!["--seed", seed.as_str()], vec!["--logprobs"], vec!["--stop", "END"],
-        vec!["--prefill-rows", "1"], vec!["--presence-penalty-milli", "0"], vec!["--max-output-bytes", "65536"]] {
+        vec!["--presence-penalty-milli", "0"], vec!["--max-output-bytes", "65536"]] {
         let matches = crate::candidate_cli::definition().try_get_matches_from(argv(&flags)).unwrap();
         assert!(CandidateCommand::from_matches(&matches).is_err());
     }
@@ -267,11 +267,82 @@ fn persistent_workers_are_explicit_and_do_not_change_semantic_budgets() {
         assert_eq!(command(&["--compute-threads", width]).execute(&mut NoRead, &mut Vec::new()),
             Err(CandidateError::Arguments));
     }
-    for flags in [vec!["--compute-threads", "2", "--prefill-rows", "1"],
-        vec!["--compute-threads", "2", "--cohort-documents", "2"]] {
+    for flags in [vec!["--compute-threads", "2", "--cohort-documents", "2"]] {
         if let Ok(matches) = crate::candidate_cli::definition().try_get_matches_from(argv(&flags)) {
             assert!(CandidateCommand::from_matches(&matches).is_err());
         }
+    }
+}
+
+#[test]
+fn bounded_prompts_compose_with_selected_rows_compact_encoding_workers_and_model_input_modes() {
+    let (reference, reference_args, reference_limits, options) = fixture();
+    for rows in ["1", "3", "64"] { for encoding in ["byte-fallback", "safe-bpe-v1"] {
+        for threads in ["1", "4"] { for snapshot in [false, true] {
+            let mut parsed = command(&["--prefill-rows", rows, "--max-selected-rows", "64",
+                "--input-encoding", encoding, "--compute-threads", threads]);
+            if snapshot {
+                parsed.args.source_dir = None; parsed.args.source_manifest = None;
+                parsed.args.snapshot = Some(PathBuf::from("private.snapshot"));
+                parsed.args.expected_model_sha256 = Some("ab".repeat(32));
+            }
+            let Int4Task::Semantic(semantic) = parsed.task else { panic!("wrong semantic route"); };
+            let args = parsed.args;
+            let common = semantic.validate_with_prefill(&args).unwrap();
+            let admitted = semantic.admit_options(&args, common, &options).unwrap();
+            let schedule = admitted.prefill.unwrap();
+            assert_eq!(schedule.max_batch_rows, rows.parse::<usize>().unwrap());
+            assert_eq!(schedule.max_extra_scratch_bytes,
+                Int4PrefillLimits::required_extra_scratch_bytes(schedule.max_batch_rows).unwrap());
+            assert_eq!(admitted.compute, args.compute.admit_with_prefill(args.group_width, admitted.prefill).unwrap());
+            assert_eq!(admitted.compute.threads, threads.parse::<usize>().unwrap());
+            assert_eq!(admitted.snapshot_pin.is_some(), snapshot);
+            assert_eq!(admitted.native, reference_limits.native);
+            assert_eq!(semantic.extraction.budget(&args, admitted),
+                reference.extraction.budget(&reference_args, reference_limits));
+            assert_eq!(semantic.extraction.selected_rows().unwrap().unwrap().max_rows_per_step, 64);
+            assert_eq!(semantic.extraction.mask_visits(), reference.extraction.mask_visits());
+            assert_eq!(semantic.extraction.masks().max_trie_node_visits,
+                reference.extraction.masks().max_trie_node_visits);
+            assert!(args.input_encoding.is_default());
+            assert_eq!(matches!(semantic.input_encoding.policy().unwrap(), UntrustedEncoding::SafeBpeV1(_)),
+                encoding == "safe-bpe-v1");
+            assert_eq!(semantic.validate(&args).err(), Some(CandidateError::Arguments));
+            assert_eq!(semantic.validate_full_projection(&args).err(), Some(CandidateError::Arguments));
+        } }
+    } }
+    let parsed = command(&["--prefill-rows", "3", "--compute-threads", "2"]);
+    let Int4Task::Semantic(semantic) = parsed.task else { panic!("wrong semantic route"); };
+    assert!(semantic.extraction.selected_rows().unwrap().is_none());
+    assert!(semantic.validate_with_prefill(&parsed.args).is_ok());
+}
+
+#[test]
+fn invalid_prompt_rows_refuse_before_io_and_population_parsers_remain_strict() {
+    for rows in [0, 65, usize::MAX] {
+        let mut output = Vec::new();
+        assert_eq!(command(&["--prefill-rows", &rows.to_string(), "--compute-threads", "2"])
+            .execute(&mut NoRead, &mut output), Err(CandidateError::Arguments));
+        assert!(output.is_empty());
+    }
+    let matches = crate::candidate_cli::definition().try_get_matches_from(argv(&["--prefill-rows", "3"])).unwrap();
+    let local = matches.subcommand_matches("source-int4").unwrap()
+        .subcommand_matches("extract-semantic").unwrap();
+    assert!(SemanticArgs::from_matches_with_prefill(local).is_ok());
+    assert!(SemanticArgs::from_matches(local).is_err());
+    let mut population = argv(&["--prefill-rows", "3"]);
+    population[2] = "extract-semantic-batch".to_owned();
+    let matches = crate::candidate_cli::definition().try_get_matches_from(population).unwrap();
+    assert!(CandidateCommand::from_matches(&matches).is_err());
+    for operation in ["start", "resume"] {
+        let matches = crate::candidate_cli::definition().try_get_matches_from([
+            "candidate", "source-int4", "extract-semantic-job", operation,
+            "--source-dir", "private-source", "--source-manifest", "private-manifest",
+            "--memory-mib", "8192", "--schema", "private-schema", "--semantic-options", "private-options",
+            "--job-dir", "private/job", "--key-file", "private/key", "--limits", "private-limits",
+            "--job-id", "0123456789abcdef0123456789abcdef", "--store-results", "--prefill-rows", "3",
+        ]).unwrap();
+        assert!(CandidateCommand::from_matches(&matches).is_err());
     }
 }
 

@@ -208,6 +208,74 @@ fn semantic_team_memory_is_one_workspace_at_the_complete_execution_peak() {
 }
 
 #[test]
+fn bounded_prompt_execution_prices_one_coordinator_and_one_persistent_team_at_each_model_peak() {
+    let (_, _, _, options) = super::super::tests::fixture();
+    for mode in 0..3 { for threads in ["1", "4"] { for encoding in ["byte-fallback", "safe-bpe-v1"] {
+        let parsed = super::super::tests::command(&["--prefill-rows", "3", "--compute-threads", threads,
+            "--input-encoding", encoding, "--max-selected-rows", "64"]);
+        let Int4Task::Semantic(command) = parsed.task else { panic!("wrong semantic route"); };
+        let mut args = parsed.args;
+        match mode {
+            1 => {
+                args.source_dir = None; args.source_manifest = None;
+                args.snapshot = Some(PathBuf::from("private.snapshot"));
+                args.expected_model_sha256 = Some("ab".repeat(32));
+            }
+            2 => args.save_snapshot = Some(PathBuf::from("new.snapshot")),
+            _ => (),
+        }
+        let initial = command.validate_with_prefill(&args).unwrap();
+        let common = command.admit_options(&args, initial, &options).unwrap();
+        let policy = command.input_encoding.policy().unwrap();
+        let budget = command.extraction.budget(&args, common);
+        let host = host_limits(&args, &command, common, Duration::from_secs(1));
+        let sequential = host.requirements_with_encoding(args.group_width, budget,
+            options.specification.judge_budget, options.limits, judge_limits(&options), args.max_input_bytes,
+            &policy).unwrap();
+        let upper = host.requirements_with_schedule(args.group_width, budget,
+            options.specification.judge_budget, options.limits, judge_limits(&options), args.max_input_bytes,
+            &policy, common.prefill).unwrap();
+        let actual = host.requirements_with_schedule(args.group_width, budget,
+            options.specification.judge_budget, options.limits, judge_limits(&options), 100,
+            &policy, common.prefill).unwrap();
+        let prompt_bytes = common.prefill.unwrap().validate().unwrap();
+        assert_eq!(upper.native_workspace_bytes - sequential.native_workspace_bytes, prompt_bytes);
+        assert_eq!(upper.preparation_bytes, sequential.preparation_bytes);
+        assert_eq!(upper.native, sequential.native);
+        assert_eq!(upper.output_bytes, sequential.output_bytes);
+        assert!(quote_fits(actual, upper));
+        let worker_bytes = if common.compute.threads == 1 { 0 } else {
+            crate::native_engine::strict_int4::projection::int4_prefill_team_workspace_bytes(
+                common.compute.threads, args.group_width, 3).unwrap()
+        };
+        assert_eq!(common.compute.workspace_bytes, worker_bytes);
+        let loading = if common.snapshot_pin.is_some() { common.snapshot_need.scratch_bytes }
+            else { common.source_preparation_bytes + common.load.scratch_payload_bytes };
+        let saving = if args.save_snapshot.is_some() { common.snapshot_need.scratch_bytes } else { 0 };
+        let executing = upper.total_bytes().unwrap() + worker_bytes;
+        let admitted = admit_memory(&args, common, upper).unwrap();
+        assert_eq!(admitted.minimum_memory_bytes, common.preparation_bytes + common.load.weight_payload_bytes
+            + ALLOCATOR_BYTES + loading.max(saving).max(executing) + CLEANUP_BYTES);
+        let mut too_small = common; too_small.memory_bytes = admitted.minimum_memory_bytes - 1;
+        assert_eq!(admit_memory(&args, too_small, upper).err(), Some(CandidateError::Memory));
+        assert_eq!(admit_memory(&args, common, sequential).err(), Some(CandidateError::Identity));
+        let mut wrong_workspace = upper; wrong_workspace.native_workspace_bytes -= 1;
+        assert_eq!(admit_memory(&args, common, wrong_workspace).err(), Some(CandidateError::Identity));
+        let mut missing_schedule = common; missing_schedule.prefill = None;
+        assert_eq!(admit_memory(&args, missing_schedule, upper).err(), Some(CandidateError::Identity));
+        let mut changed_schedule = common;
+        changed_schedule.prefill = Some(Int4PrefillLimits { max_batch_rows: 4,
+            max_extra_scratch_bytes: Int4PrefillLimits::required_extra_scratch_bytes(4).unwrap() });
+        assert_eq!(admit_memory(&args, changed_schedule, upper).err(), Some(CandidateError::Identity));
+        if common.compute.threads > 1 {
+            let mut old_workers = common; old_workers.compute = args.compute.admit(args.group_width).unwrap();
+            assert!(old_workers.compute.workspace_bytes < worker_bytes);
+            assert_eq!(admit_memory(&args, old_workers, upper).err(), Some(CandidateError::Identity));
+        }
+    } } }
+}
+
+#[test]
 fn optional_worker_receipt_keeps_serial_wire_bytes_and_semantic_payload_unchanged() {
     let value = serde_json::json!({"output":{"extraction":{"amount":7},
         "semantic":{"same_model_correlated":true,"fields":[{"status":"contradicted"}]}}});

@@ -120,8 +120,11 @@ fn source_planners_vocabulary_and_real_combined_output_cross_one_owned_boundary(
     send::<Int4SemanticExtractionRun>();
     send::<Arc<ExtractionVocabulary>>();
     send::<HostedInt4TeamResult<Int4SemanticExtractionRun>>();
+    send::<Arc<SemanticTeamOwners<SemanticInput>>>();
     let _entry = NlpEngine::execute_int4_semantic_extract;
     let _team_entry = NlpEngine::execute_int4_semantic_extract_with_threads;
+    let _prompt_entry = NlpEngine::execute_int4_semantic_extract_layer_major;
+    let _prompt_team_entry = NlpEngine::execute_int4_semantic_extract_layer_major_with_threads;
 }
 
 
@@ -167,4 +170,117 @@ fn compact_host_rejects_every_invalid_encoding_axis_and_workspace_overflow() {
     assert_eq!(host.requirements(32, extraction, judge, semantic, planning, 1024).unwrap().total_bytes().unwrap(), u64::MAX);
     assert!(host.requirements_with_encoding(32, extraction, judge, semantic, planning, 1024,
         &UntrustedEncoding::SafeBpeV1(limits)).is_err());
+}
+
+#[test]
+fn extraction_and_every_field_review_share_one_bounded_prompt_workspace() {
+    for encoding in [UntrustedEncoding::ByteFallback,
+        UntrustedEncoding::SafeBpeV1(crate::tokenizer::untrusted::SafeBpeLimits {
+            max_input_bytes: 8192, max_output_tokens: 4096, max_pair_checks: 1_000_000, max_pair_bytes: 4_000_000,
+        })] {
+        for fields in [1, 3, 64] {
+            let (host, extraction, judge, mut semantic, planning) = fixture();
+            semantic.max_fields = fields;
+            let sequential = host.requirements_with_encoding(32, extraction, judge, semantic,
+                planning, 1024, &encoding).unwrap();
+            assert_eq!(host.requirements_with_schedule(32, extraction, judge, semantic, planning,
+                1024, &encoding, None).unwrap(), sequential);
+            for rows in [1, 3, 64] {
+                let bytes = Int4PrefillLimits::required_extra_scratch_bytes(rows).unwrap();
+                let prefill = Int4PrefillLimits { max_batch_rows: rows, max_extra_scratch_bytes: bytes + 4096 };
+                let grouped = host.requirements_with_schedule(32, extraction, judge, semantic,
+                    planning, 1024, &encoding, Some(prefill)).unwrap();
+                assert_eq!(grouped.native, sequential.native);
+                assert_eq!(grouped.preparation_bytes, sequential.preparation_bytes);
+                assert_eq!(grouped.output_bytes, sequential.output_bytes);
+                assert_eq!(grouped.native_workspace_bytes - sequential.native_workspace_bytes, bytes);
+                assert_eq!(grouped.total_bytes().unwrap() - sequential.total_bytes().unwrap(), bytes);
+            }
+        }
+    }
+}
+
+#[test]
+fn prompt_bounds_and_complete_peak_overflow_refuse_before_dispatch() {
+    let (mut host, extraction, judge, semantic, planning) = fixture();
+    let bytes = Int4PrefillLimits::required_extra_scratch_bytes(3).unwrap();
+    for prefill in [Int4PrefillLimits { max_batch_rows: 0, max_extra_scratch_bytes: u64::MAX },
+        Int4PrefillLimits { max_batch_rows: 65, max_extra_scratch_bytes: u64::MAX },
+        Int4PrefillLimits { max_batch_rows: 3, max_extra_scratch_bytes: bytes - 1 }] {
+        assert!(host.requirements_with_schedule(32, extraction, judge, semantic, planning,
+            1024, &UntrustedEncoding::ByteFallback, Some(prefill)).is_err());
+    }
+    let sequential = host.requirements(32, extraction, judge, semantic, planning, 1024).unwrap();
+    host.native.allocator_reserve_bytes = u64::MAX
+        - (sequential.total_bytes().unwrap() - host.native.allocator_reserve_bytes);
+    assert_eq!(host.requirements(32, extraction, judge, semantic, planning, 1024)
+        .unwrap().total_bytes().unwrap(), u64::MAX);
+    assert!(host.requirements_with_schedule(32, extraction, judge, semantic, planning, 1024,
+        &UntrustedEncoding::ByteFallback, Some(Int4PrefillLimits {
+            max_batch_rows: 3, max_extra_scratch_bytes: bytes,
+        })).is_err());
+}
+
+#[test]
+#[ignore = "controller-only fresh process resource host; pure request ownership fixture, no inference"]
+fn semantic_team_input_and_all_charges_survive_callback_discard_and_panic_until_handoff() {
+    use std::{panic::{catch_unwind, AssertUnwindSafe}, sync::atomic::{AtomicU64, AtomicUsize, Ordering}};
+    struct InputProbe {
+        resources: Arc<EngineResources>,
+        drops: Arc<AtomicUsize>,
+        charged_at_drop: Arc<AtomicU64>,
+    }
+    impl Drop for InputProbe {
+        fn drop(&mut self) {
+            self.charged_at_drop.store(self.resources.memory_snapshot().committed_bytes, Ordering::SeqCst);
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let host = NlpEngine::builder().build().unwrap();
+    let baseline = host.resources().memory_snapshot().committed_bytes;
+    for mode in 0..3 {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let charged_at_drop = Arc::new(AtomicU64::new(0));
+        let lease = host.resources().acquire_lease();
+        let preparation = Pending::reserve(&lease, MemoryClass::JobBuffers, 4096).unwrap().commit().unwrap();
+        let output = Pending::reserve(&lease, MemoryClass::JobBuffers, 1024).unwrap().commit().unwrap();
+        let kv = Pending::reserve(&lease, MemoryClass::KvPages, 2048).unwrap().commit().unwrap();
+        let scratch = Pending::reserve(&lease, MemoryClass::ActivationScratch, 8192).unwrap().commit().unwrap();
+        let owners = Arc::new(SemanticTeamOwners {
+            input: Mutex::new(InputProbe { resources: Arc::clone(host.resources()),
+                drops: Arc::clone(&drops), charged_at_drop: Arc::clone(&charged_at_drop) }),
+            output: Mutex::new(Some(output)), _preparation: preparation, _kv: kv,
+            _scratch: scratch, _lease: lease,
+        });
+        let running = Arc::clone(&owners);
+        let callback = move || {
+            let _input = running.input.lock().unwrap();
+            if mode == 1 { panic!("injected semantic callback panic before drain"); }
+        };
+        if mode == 0 { drop(callback); }
+        else { assert_eq!(catch_unwind(AssertUnwindSafe(callback)).is_err(), mode == 1); }
+        // Model callback completion/discard before the dispatcher's physical
+        // handoff. The independent owner must still retain data and all four
+        // charges even if the input mutex was poisoned by native unwinding.
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(host.resources().memory_snapshot().committed_bytes, baseline + 15_360);
+        let output = if mode == 2 {
+            let output = owners.finish(7_u32).unwrap();
+            assert!(matches!(owners.finish(8_u32), Err(HostedError::CompletionMissing)));
+            Some(output)
+        } else { None };
+        // Represents the post-join handoff: input drops under its preparation
+        // charge, and only successful output retains the publication guard.
+        drop(owners);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(charged_at_drop.load(Ordering::SeqCst), baseline + 15_360);
+        assert_eq!(host.resources().memory_snapshot().committed_bytes,
+            baseline + if mode == 2 { 1024 } else { 0 });
+        if let Some(output) = &output { assert_eq!(*output.result(), 7); }
+        drop(output);
+        let drained = host.resources().memory_snapshot();
+        assert_eq!(drained.committed_bytes, baseline);
+        assert_eq!(drained.reserved_bytes, 0);
+        assert_eq!(drained.recorded_leaks, 0);
+    }
 }

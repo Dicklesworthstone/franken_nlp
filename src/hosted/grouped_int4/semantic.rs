@@ -1,5 +1,6 @@
 //! One charged native extraction and explicitly requested correlated review.
 use super::*;
+use std::sync::Mutex;
 mod document;
 pub use document::{Int4SemanticObjectDocumentHostLimits, Int4SemanticObjectDocumentRequirements,
     int4_semantic_object_document_requirements, Int4SemanticObjectDocumentCorpusConfig,
@@ -19,7 +20,8 @@ mod jobs;
 pub use jobs::{Int4SemanticJobRequirements, int4_semantic_job_requirements};
 use crate::{
     grammar::mask::MaskWorkLimits,
-    native_engine::{constrained_int4, strict_int4::{Int4Work, STRICT_INT4_PROFILE}},
+    native_engine::{constrained_int4, strict_int4::{Int4Work, STRICT_INT4_PROFILE,
+        prefill::Int4PrefillLimits}},
     tasks::{ir::TaskBudget, judge::JudgeLimits,
         extract::{ExtractionVocabulary, semantic::{SemanticLimits, grouped_int4::{
             Int4SemanticEncoding, Int4SemanticError, Int4SemanticExtractionRun, PreparedInt4SemanticExtraction,
@@ -72,7 +74,21 @@ impl Int4SemanticHostLimits {
     pub fn requirements_with_encoding(self, width: usize, extraction: TaskBudget, judge: TaskBudget,
         semantic: SemanticLimits, judge_planning: JudgeLimits, source_bytes: usize, encoding: &UntrustedEncoding)
         -> Result<Int4SemanticHostRequirements, HostedError> {
+        self.requirements_with_schedule(width, extraction, judge, semantic, judge_planning,
+            source_bytes, encoding, None)
+    }
+
+    /// Price one peak prompt-workspace reservation for extraction and every
+    /// sequential field judgment. Persistent worker buffers are an additional
+    /// fixed-team charge; neither workspace is multiplied by the field count.
+    #[allow(clippy::too_many_arguments)]
+    pub fn requirements_with_schedule(self, width: usize, extraction: TaskBudget, judge: TaskBudget,
+        semantic: SemanticLimits, judge_planning: JudgeLimits, source_bytes: usize,
+        encoding: &UntrustedEncoding, prefill: Option<Int4PrefillLimits>)
+        -> Result<Int4SemanticHostRequirements, HostedError> {
         self.native.run.validate()?;
+        let prefill_bytes = prefill.map(Int4PrefillLimits::validate).transpose()
+            .map_err(native_error)?.unwrap_or(0);
         let encoding_workspace_bytes = match encoding {
             UntrustedEncoding::ByteFallback => 0,
             UntrustedEncoding::SafeBpeV1(limits) => limits.requirements()
@@ -120,7 +136,7 @@ impl Int4SemanticHostLimits {
             product(semantic.max_template_bytes as u64, 4)?,
         ])?;
         let native_workspace_bytes = sum(&[native.rope_bytes, native.scratch_payload_bound,
-            self.native.allocator_reserve_bytes])?;
+            self.native.allocator_reserve_bytes, prefill_bytes])?;
         let output_bytes = sum(&[product(semantic.max_output_bytes, 4)?,
             product(u64::from(extraction.max_output_tokens), 8)?, 4096])?;
         let required = Int4SemanticHostRequirements { native, native_workspace_bytes, preparation_bytes, output_bytes };
@@ -135,6 +151,25 @@ fn product(left: u64, right: u64) -> Result<u64, HostedError> {
 struct SemanticInput {
     prepared: Option<PreparedInt4SemanticExtraction>,
     vocabulary: Arc<ExtractionVocabulary>,
+}
+
+/// Kept by the caller until the dispatcher has physically joined its team.
+/// Callback discard, native refusal and panic cannot drop the private input
+/// or release any request charge early. Input storage precedes its charges.
+struct SemanticTeamOwners<T> {
+    input: Mutex<T>,
+    output: Mutex<Option<CommittedMemory>>,
+    _preparation: CommittedMemory,
+    _kv: CommittedMemory,
+    _scratch: CommittedMemory,
+    _lease: EngineLease,
+}
+impl<T> SemanticTeamOwners<T> {
+    fn finish<R>(&self, result: R) -> Result<HostedOutput<R>, HostedError> {
+        let memory = self.output.lock().map_err(|_| HostedError::Panicked)?
+            .take().ok_or(HostedError::CompletionMissing)?;
+        Ok(GuardedOutput::new(result, memory))
+    }
 }
 
 impl NlpEngine {
@@ -152,8 +187,27 @@ impl NlpEngine {
         prepared: PreparedInt4SemanticExtraction, vocabulary: Arc<ExtractionVocabulary>,
         limits: Int4SemanticHostLimits, kernel: PackedInt4Kernel, cancellation: CancellationToken)
         -> Result<HostedOutput<Int4SemanticExtractionRun>, HostedError> {
+        self.execute_int4_semantic_extract_scheduled(model, prepared, vocabulary, limits, kernel, None, cancellation)
+    }
+
+    /// Run bounded prompt rows through extraction and every field review on
+    /// the same native engine under one complete-result admission.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_int4_semantic_extract_layer_major(&self, model: &ResidentInt4,
+        prepared: PreparedInt4SemanticExtraction, vocabulary: Arc<ExtractionVocabulary>,
+        limits: Int4SemanticHostLimits, kernel: PackedInt4Kernel, prefill: Int4PrefillLimits,
+        cancellation: CancellationToken) -> Result<HostedOutput<Int4SemanticExtractionRun>, HostedError> {
+        self.execute_int4_semantic_extract_scheduled(model, prepared, vocabulary, limits, kernel,
+            Some(prefill), cancellation)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_int4_semantic_extract_scheduled(&self, model: &ResidentInt4,
+        prepared: PreparedInt4SemanticExtraction, vocabulary: Arc<ExtractionVocabulary>,
+        limits: Int4SemanticHostLimits, kernel: PackedInt4Kernel, prefill: Option<Int4PrefillLimits>,
+        cancellation: CancellationToken) -> Result<HostedOutput<Int4SemanticExtractionRun>, HostedError> {
         dispatch::preflight(self, limits.native.run)?;
-        let required = checked_requirements(self, model, &prepared, limits)?;
+        let required = checked_requirements(self, model, &prepared, limits, prefill)?;
         let width = prepared.group_width();
         let extraction_work = prepared.extraction_reserved_work();
         let max_work = prepared.max_model_work();
@@ -178,8 +232,8 @@ impl NlpEngine {
                     .map(|engine| engine.with_kernel(kernel)).map_err(native_error)
             })?;
             let result = allocate(output, || {
-                let result = prepared.execute_with_control(&mut engine.value, &input.value.vocabulary,
-                    limits.masks, limits.max_mask_node_visits, control).map_err(semantic_error)?;
+                let result = execute_prepared(prepared, &mut engine.value, &input.value.vocabulary,
+                    limits, prefill, control)?;
                 check_completion(&result, width, extraction_work, max_work, &encoding, initial_encoding_work)?;
                 if engine.value.is_poisoned() || !engine.value.kv_cache().all_slots_have_len(0) {
                     return Err(semantic_error(Int4SemanticError::Accounting));
@@ -206,56 +260,98 @@ impl NlpEngine {
         limits: Int4SemanticHostLimits, kernel: PackedInt4Kernel, compute_threads: usize,
         cancellation: CancellationToken)
         -> Result<HostedInt4TeamResult<Int4SemanticExtractionRun>, HostedError> {
+        self.execute_int4_semantic_extract_team_scheduled(model, prepared, vocabulary, limits, kernel,
+            compute_threads, None, cancellation)
+    }
+
+    /// One admitted team handles bounded prompt rows and output-row work for
+    /// generation and all reviews. Worker storage is reserved once and stays
+    /// owned until every child joins, including cancellation and refusal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_int4_semantic_extract_layer_major_with_threads(&self, model: &ResidentInt4,
+        prepared: PreparedInt4SemanticExtraction, vocabulary: Arc<ExtractionVocabulary>,
+        limits: Int4SemanticHostLimits, kernel: PackedInt4Kernel, compute_threads: usize,
+        prefill: Int4PrefillLimits, cancellation: CancellationToken)
+        -> Result<HostedInt4TeamResult<Int4SemanticExtractionRun>, HostedError> {
+        self.execute_int4_semantic_extract_team_scheduled(model, prepared, vocabulary, limits, kernel,
+            compute_threads, Some(prefill), cancellation)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_int4_semantic_extract_team_scheduled(&self, model: &ResidentInt4,
+        prepared: PreparedInt4SemanticExtraction, vocabulary: Arc<ExtractionVocabulary>,
+        limits: Int4SemanticHostLimits, kernel: PackedInt4Kernel, compute_threads: usize,
+        prefill: Option<Int4PrefillLimits>, cancellation: CancellationToken)
+        -> Result<HostedInt4TeamResult<Int4SemanticExtractionRun>, HostedError> {
         dispatch::preflight_int4_team(self, limits.native.run, compute_threads)?;
-        let required = checked_requirements(self, model, &prepared, limits)?;
+        let required = checked_requirements(self, model, &prepared, limits, prefill)?;
         let width = prepared.group_width();
         let extraction_work = prepared.extraction_reserved_work();
         let max_work = prepared.max_model_work();
         let encoding = prepared.input_encoding().clone();
         let initial_encoding_work = prepared.input_encoding_work().unwrap_or_default();
-        sum(&[required.total_bytes()?, int4_task_team_workspace_bytes(compute_threads, width)?])?;
+        let max_batch_rows = prefill.map_or(1, |limits| limits.max_batch_rows);
+        sum(&[required.total_bytes()?, dispatch::int4_prefill_team_workspace_bytes(
+            compute_threads, width, max_batch_rows)?])?;
         let lease = self.resources().acquire_lease();
-        let input = allocate(Pending::reserve(&lease, MemoryClass::JobBuffers, required.preparation_bytes)?,
-            || Ok(SemanticInput { prepared: Some(prepared), vocabulary }))?;
+        let input = Pending::reserve(&lease, MemoryClass::JobBuffers, required.preparation_bytes)?;
         let output = Pending::reserve(&lease, MemoryClass::JobBuffers, required.output_bytes)?;
         let kv = Pending::reserve(&lease, MemoryClass::KvPages, required.native.kv_bytes)?;
         let scratch = Pending::reserve(&lease, MemoryClass::ActivationScratch, required.native_workspace_bytes)?;
-        dispatch::run_int4_team(self, limits.native.run, cancellation, model.clone(), compute_threads,
-            kernel, move |weights, control, team| {
-                let mut input = input;
+        let owners = Arc::new(SemanticTeamOwners {
+            input: Mutex::new(SemanticInput { prepared: Some(prepared), vocabulary }),
+            output: Mutex::new(Some(output.commit()?)), _preparation: input.commit()?,
+            _kv: kv.commit()?, _scratch: scratch.commit()?, _lease: lease,
+        });
+        let running = Arc::clone(&owners);
+        let completed = dispatch::run_int4_prefill_team(self, limits.native.run, cancellation, model.clone(), compute_threads,
+            kernel, max_batch_rows, move |weights, control, team| {
+                let input = running.input.lock().map_err(|_| HostedError::Panicked)?;
                 checkpoint(control)?;
-                let prepared = input.value.prepared.take().ok_or(HostedError::CompletionMissing)?;
-                let mut engine = allocate_native(kv, scratch, || {
-                    StrictInt4Engine::new(weights, limits.native.context_tokens,
-                        Int4MemoryBudget { max_kv_bytes: required.native.kv_bytes,
-                            max_rope_bytes: required.native.rope_bytes,
-                            max_scratch_payload_bytes: required.native.scratch_payload_bound })
-                        .map_err(native_error)?.with_kernel(kernel)
-                            .with_projection_executor(team).map_err(native_error)
-                })?;
-                let result = allocate(output, || {
-                    let result = prepared.execute_with_control(&mut engine.value, &input.value.vocabulary,
-                        limits.masks, limits.max_mask_node_visits, control).map_err(semantic_error)?;
-                    check_completion(&result, width, extraction_work, max_work, &encoding, initial_encoding_work)?;
-                    if engine.value.is_poisoned() || !engine.value.kv_cache().all_slots_have_len(0) {
-                        return Err(semantic_error(Int4SemanticError::Accounting));
-                    }
-                    checkpoint(control)?;
-                    Ok(result)
-                })?;
+                let prepared = input.prepared.as_ref().ok_or(HostedError::CompletionMissing)?;
+                let mut engine = StrictInt4Engine::new(weights, limits.native.context_tokens,
+                    Int4MemoryBudget { max_kv_bytes: required.native.kv_bytes,
+                        max_rope_bytes: required.native.rope_bytes,
+                        max_scratch_payload_bytes: required.native.scratch_payload_bound })
+                    .map_err(native_error)?.with_kernel(kernel)
+                        .with_projection_executor(team).map_err(native_error)?;
+                let result = prepared.execute_retained_with_control(&mut engine, &input.vocabulary,
+                    limits.masks, limits.max_mask_node_visits, prefill, control).map_err(semantic_error)?;
+                check_completion(&result, width, extraction_work, max_work, &encoding, initial_encoding_work)?;
+                if engine.is_poisoned() || !engine.kv_cache().all_slots_have_len(0) {
+                    return Err(semantic_error(Int4SemanticError::Accounting));
+                }
+                checkpoint(control)?;
                 drop(engine);
                 let compute = team.stats().into();
-                drop(input);
-                drop(lease);
-                Ok(HostedInt4TeamResult::new(GuardedOutput::new(result.value, result._memory), compute))
-            })
+                Ok((result, compute))
+            });
+        // The callback's Arc may already have been discarded or poisoned;
+        // this owner remains live through the complete physical handoff.
+        let result = completed.and_then(|(result, compute)|
+            owners.finish(result).map(|output| HostedInt4TeamResult::new(output, compute)));
+        drop(owners);
+        result
     }
+}
+
+fn execute_prepared(prepared: PreparedInt4SemanticExtraction, engine: &mut StrictInt4Engine<'_>,
+    vocabulary: &ExtractionVocabulary, limits: Int4SemanticHostLimits,
+    prefill: Option<Int4PrefillLimits>, control: &mut RunControl)
+    -> Result<Int4SemanticExtractionRun, HostedError> {
+    match prefill {
+        None => prepared.execute_with_control(engine, vocabulary, limits.masks,
+            limits.max_mask_node_visits, control),
+        Some(prefill) => prepared.execute_layer_major_with_control(engine, vocabulary,
+            limits.masks, limits.max_mask_node_visits, prefill, control),
+    }.map_err(semantic_error)
 }
 
 /// Serial and team routes share model, whole-context and complete-result
 /// admission. Worker count cannot weaken either stage's authority or budget.
 fn checked_requirements(host: &NlpEngine, model: &ResidentInt4,
-    prepared: &PreparedInt4SemanticExtraction, limits: Int4SemanticHostLimits)
+    prepared: &PreparedInt4SemanticExtraction, limits: Int4SemanticHostLimits,
+    prefill: Option<Int4PrefillLimits>)
     -> Result<Int4SemanticHostRequirements, HostedError> {
     if !Arc::ptr_eq(host.resources(), model.resources()) { return Err(HostedError::ResourceDomain); }
     for identity in [prepared.execution_identity(), prepared.judge_identity()] {
@@ -268,8 +364,9 @@ fn checked_requirements(host: &NlpEngine, model: &ResidentInt4,
         || work.forward_positions > limits.native.context_tokens as u64 || !fits(work, prepared.max_model_work()) {
         return Err(HostedError::Limits("INT4 semantic actual model and original extraction reservation"));
     }
-    limits.requirements_with_encoding(width, prepared.extraction_budget(), prepared.judge_budget(),
-        prepared.semantic_limits(), prepared.judge_planning_limits(), prepared.source_bytes(), prepared.input_encoding())
+    limits.requirements_with_schedule(width, prepared.extraction_budget(), prepared.judge_budget(),
+        prepared.semantic_limits(), prepared.judge_planning_limits(), prepared.source_bytes(),
+        prepared.input_encoding(), prefill)
 }
 fn check_completion(run: &Int4SemanticExtractionRun, width: usize, extraction: Int4Work, ceiling: Int4Work,
     encoding: &UntrustedEncoding, initial_encoding_work: SafeBpeWork) -> Result<(), HostedError> {

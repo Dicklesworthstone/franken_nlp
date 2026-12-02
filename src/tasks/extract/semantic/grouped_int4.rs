@@ -10,7 +10,7 @@ use crate::{
         constrained_int4::{self, Int4JsonBudget},
         decode::{DecodeCancellationKind, DecodeStepControl}, kv::KV_BYTES_PER_TOKEN,
         strict_int4::{Int4RunBudget, Int4Work, StrictInt4Engine, STRICT_INT4_PROFILE,
-            scoring::Int4ScoringBudget}},
+            prefill::Int4PrefillLimits, scoring::Int4ScoringBudget}},
     tasks::{extract::{ExtractionVocabulary, grouped_int4::{Int4ExtractError, Int4ExtractRun},
         quantized::check_size},
         judge::{partition_evidence, grouped_int4::{Int4JudgeError, Int4JudgePlanner,
@@ -193,16 +193,45 @@ impl PreparedInt4SemanticExtraction {
     pub fn execute_with_control<C: DecodeStepControl>(self, engine: &mut StrictInt4Engine<'_>,
         vocabulary: &ExtractionVocabulary, masks: MaskWorkLimits, mask_visits: u64, control: &mut C)
         -> Result<Int4SemanticExtractionRun, Int4SemanticError> {
+        self.execute_retained_with_control(engine, vocabulary, masks, mask_visits, None, control)
+    }
+
+    /// Execute the exact extraction prompt and every field-review head in
+    /// bounded causal morsels. Output-row selection remains extraction-only;
+    /// all judge heads keep their full-vocabulary scoring denominators. The
+    /// caller admits one peak prompt-workspace reservation for both stages.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_layer_major_with_control<C: DecodeStepControl>(self, engine: &mut StrictInt4Engine<'_>,
+        vocabulary: &ExtractionVocabulary, masks: MaskWorkLimits, mask_visits: u64,
+        prefill: Int4PrefillLimits, control: &mut C)
+        -> Result<Int4SemanticExtractionRun, Int4SemanticError> {
+        self.execute_retained_with_control(engine, vocabulary, masks, mask_visits, Some(prefill), control)
+    }
+
+    /// The owned host retains the exact source/schema/planner aggregate until
+    /// physical worker join, including callback cancellation and unwinding.
+    /// Public callers still consume the preparation once through either API.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_retained_with_control<C: DecodeStepControl>(&self, engine: &mut StrictInt4Engine<'_>,
+        vocabulary: &ExtractionVocabulary, masks: MaskWorkLimits, mask_visits: u64,
+        prefill: Option<Int4PrefillLimits>, control: &mut C)
+        -> Result<Int4SemanticExtractionRun, Int4SemanticError> {
         poll(control)?;
+        if let Some(limits) = prefill { limits.validate().map_err(|_| Int4SemanticError::Contract)?; }
         if masks.max_trie_node_visits == 0 || masks.checkpoint_interval_nodes == 0 || mask_visits == 0 {
             return Err(Int4SemanticError::Contract);
         }
         let kv = self.check_capacity(engine)?;
         let reserved = self.extraction_reserved_work();
-        let extraction = self.extraction.extraction_plan().execute(engine, self.execution_identity(), vocabulary,
-            Int4JsonBudget { native: Int4RunBudget::exact(reserved), json: JsonWorkBudget {
-                max_forward_positions: reserved.forward_positions, max_projected_logits: reserved.projected_logits,
-                max_kv_bytes: kv, max_total_mask_node_visits: mask_visits, mask_limits: masks } }, control)?;
+        let budget = Int4JsonBudget { native: Int4RunBudget::exact(reserved), json: JsonWorkBudget {
+            max_forward_positions: reserved.forward_positions, max_projected_logits: reserved.projected_logits,
+            max_kv_bytes: kv, max_total_mask_node_visits: mask_visits, mask_limits: masks } };
+        let extraction = match prefill {
+            None => self.extraction.extraction_plan().execute(engine, self.execution_identity(), vocabulary,
+                budget, control),
+            Some(prefill) => self.extraction.extraction_plan().execute_layer_major(engine,
+                self.execution_identity(), vocabulary, budget, prefill, control),
+        }?;
         self.check_capacity(engine)?;
         let review = self.prepare_review(extraction, control)?;
         for plan in &review.judges {
@@ -213,8 +242,12 @@ impl PreparedInt4SemanticExtraction {
         let mut results = vector(review.judges.len())?;
         for plan in &review.judges {
             poll(control)?;
-            results.push(plan.execute_with_control(plan.execution_identity(), engine,
-                Int4ScoringBudget { native: Int4RunBudget::exact(plan.planned_work()), max_kv_bytes: kv }, control)?);
+            let budget = Int4ScoringBudget { native: Int4RunBudget::exact(plan.planned_work()), max_kv_bytes: kv };
+            results.push(match prefill {
+                None => plan.execute_with_control(plan.execution_identity(), engine, budget, control),
+                Some(prefill) => plan.execute_layer_major_with_control(plan.execution_identity(), engine,
+                    budget, prefill, control),
+            }?);
             self.check_capacity(engine)?;
         }
         self.finish(review, results, control)

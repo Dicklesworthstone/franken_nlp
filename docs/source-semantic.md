@@ -117,6 +117,25 @@ Library callers use `batch_int4_semantic_source_layer_major` and
 job APIs and resource contract are described in the
 [durable source-review guide](source-semantic-jobs.md#prompt-and-worker-scheduling).
 
+Single-request `extract-semantic` also accepts `--prefill-rows N` for widths
+1 through 64. Its original constrained extraction and every field-review head
+use the same bounded schedule. It composes with `--max-selected-rows`, compact
+input, persistent workers and source/snapshot model loading. Selected rows
+apply only to extraction; review scores keep their full-vocabulary denominator.
+The bounded options file is read before complete memory admission, which
+precedes private document, schema and model IO. One peak coordinator workspace
+and the separately sized worker workspace cover the complete request without
+renewing extraction, review, mask or tokenizer work. Actual private input and
+all request charges survive cancellation and panic through physical worker
+join. Extraction populations, retained extraction jobs and document-map
+workflows retain their existing sequential prompt requirement.
+
+Library callers select `execute_int4_semantic_extract_layer_major` or
+`execute_int4_semantic_extract_layer_major_with_threads` and obtain the matching
+`Int4SemanticHostLimits::requirements_with_schedule` quote. Direct native
+callers use `PreparedInt4SemanticExtraction::execute_layer_major_with_control`
+after reserving the declared prompt workspace.
+
 ## Compact input across generation and review
 
 `summarize-semantic`, `answer-semantic`, and `extract-semantic` accept the same

@@ -37,27 +37,37 @@ pub(super) fn definition() -> clap::Command {
         .mut_arg("max_result_bytes", |arg| arg.help("Original extraction result cap; combined output cap is semantic limits.max_output_bytes"))
 }
 
-/// Only this one-shot route binds an explicit extraction-head policy. The
-/// shared definition remains the full-vocabulary base for semantic jobs and
-/// resident streams until those routes authenticate the same strategy.
+/// This one-shot route binds explicit prompt and extraction-head policies.
+/// Semantic jobs and resident streams retain their own schedule admission.
 pub(super) fn one_off_definition() -> clap::Command {
     definition().arg(extract::selected_rows_argument())
-        .after_long_help("--max-selected-rows N explicitly selects EVERY legal extraction token row, including EOS when the grammar accepts. A complete legal set larger than N refuses the invocation; no token is pruned and no unconstrained retry occurs. The strategy and row ceiling are sealed into the extraction identity before admission. Only extraction uses selected rows: all semantic judge heads retain their full-vocabulary sequence-score denominators and original prompt, evidence and work limits. Full-vocabulary extraction remains the default. Both policies retain identical schema/source validation, complete prompt/KV reservation and grammar-mask limits. This option composes with --input-encoding safe-bpe-v1 and --compute-threads. It does not claim model parity, measured speed or semantic accuracy.")
+        .after_long_help("--prefill-rows N runs the exact extraction prompt and every field-review head in bounded causal morsels. One coordinator prompt workspace and, with --compute-threads, one persistent worker workspace are admitted before private input/model IO and retained through physical drain. --max-selected-rows N explicitly selects EVERY legal extraction token row, including EOS when the grammar accepts. A complete legal set larger than N refuses the invocation; no token is pruned and no unconstrained retry occurs. The strategy and row ceiling are sealed into the extraction identity before admission. Only extraction uses selected rows: all semantic judge heads retain their full-vocabulary sequence-score denominators and original prompt, evidence and work limits. Full-vocabulary extraction remains the default. Both policies retain identical schema/source validation, complete prompt/KV reservation and grammar-mask limits. Prompt scheduling and selected rows compose with --input-encoding safe-bpe-v1 and --compute-threads. They do not claim model parity, measured speed or semantic accuracy.")
 }
 impl SemanticArgs {
     pub(super) fn from_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
-        let extraction = extract::ExtractionArgs::from_matches_with_projection(matches)?;
+        if matches.value_source("prefill_rows") == Some(clap::parser::ValueSource::CommandLine) {
+            return Err(clap::Error::raw(clap::error::ErrorKind::ArgumentConflict,
+                "this INT4 semantic extraction workflow requires sequential prompt execution"));
+        }
+        Self::from_matches_with_prefill(matches)
+    }
+    pub(super) fn from_matches_with_prefill(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        let extraction = extract::ExtractionArgs::from_matches_with_prefill(matches)?;
         let semantic_options = matches.get_one::<PathBuf>("semantic_options").cloned().ok_or_else(||
             clap::Error::raw(clap::error::ErrorKind::MissingRequiredArgument, "semantic options file required"))?;
         Ok(Self { extraction, semantic_options,
             input_encoding: input_encoding::DocumentInputEncodingArgs::from_matches(matches)? })
     }
     pub(super) fn validate(&self, args: &Int4Args) -> Result<Int4Limits, CandidateError> {
+        if args.prefill()?.is_some() { return Err(CandidateError::Arguments); }
+        self.validate_with_prefill(args)
+    }
+    pub(super) fn validate_with_prefill(&self, args: &Int4Args) -> Result<Int4Limits, CandidateError> {
         crate::candidate_cli::extract::check_schema_path(&self.semantic_options)?;
-        if args.prefill()?.is_some() || !args.input_encoding.is_default() {
+        if !args.input_encoding.is_default() {
             return Err(CandidateError::Arguments);
         }
-        let common = self.extraction.validate_one_off_with_prefill(args)?;
+        let common = self.extraction.validate_population_with_threaded_prefill(args)?;
         self.storage(args, common, common.result_bytes)
     }
     fn validate_full_projection(&self, args: &Int4Args) -> Result<Int4Limits, CandidateError> {
@@ -72,7 +82,8 @@ impl SemanticArgs {
             OPTIONS_BYTES as u64 * 16, self.input_encoding.workspace_bytes()?])?;
         // Configuration/claim templates are caller-owned private data. The
         // complete combined output, not just the first-stage JSON, is priced.
-        args.validate_source_storage(result_bytes, args.max_new_tokens, original.max_prompt_tokens, extra)
+        args.validate_storage_with_team_prefill(result_bytes, args.max_new_tokens,
+            original.max_prompt_tokens, 0, extra, None, true)
     }
     fn admit_options(&self, args: &Int4Args, common: Int4Limits, options: &Int4SemanticOptions)
         -> Result<Int4Limits, CandidateError> {
@@ -95,7 +106,7 @@ impl SemanticArgs {
     }
     pub(super) fn execute(self, args: Int4Args, input: &mut impl Read, output: &mut impl Write)
         -> Result<(), CandidateError> {
-        let limits = self.validate(&args)?;
+        let limits = self.validate_with_prefill(&args)?;
         #[cfg(feature = "asupersync-runtime")]
         { runtime::execute(args, self, limits, input, output) }
         #[cfg(not(feature = "asupersync-runtime"))]

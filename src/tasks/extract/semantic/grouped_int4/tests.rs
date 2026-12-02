@@ -352,6 +352,46 @@ fn typed_cancellation_and_redacted_errors_survive_the_composed_boundary() {
     send::<PreparedInt4SemanticExtraction>(); send::<Int4SemanticExtractionRun>();
 }
 
+#[test]
+fn bounded_prompt_refusal_and_cancellation_leave_the_native_boundary_untouched() {
+    // Deliberately too small for any extraction. The synthetic weights are
+    // never evaluated: invalid schedules and cancellation must fail before
+    // generation, keep all KV slots empty and expose no combined result.
+    use crate::native_engine::strict_int4::{Int4MemoryBudget, Int4MemoryRequirement};
+    let (weights, _) = projection_fixture(WIDTH);
+    let need = Int4MemoryRequirement::for_context(1, WIDTH).unwrap();
+    let mut engine = StrictInt4Engine::new(&weights, 1, Int4MemoryBudget {
+        max_kv_bytes: need.kv_bytes, max_rope_bytes: need.rope_bytes,
+        max_scratch_payload_bytes: need.scratch_payload_bound,
+    }).unwrap();
+    let vocabulary = ExtractionVocabulary::pinned(pinned_controls::pinned().unwrap().template_controls()).unwrap();
+    let masks = MaskWorkLimits { max_trie_node_visits: 1000, checkpoint_interval_nodes: 16 };
+    let bytes = Int4PrefillLimits::required_extra_scratch_bytes(3).unwrap();
+    for limits in [Int4PrefillLimits { max_batch_rows: 0, max_extra_scratch_bytes: u64::MAX },
+        Int4PrefillLimits { max_batch_rows: 65, max_extra_scratch_bytes: u64::MAX },
+        Int4PrefillLimits { max_batch_rows: 3, max_extra_scratch_bytes: bytes - 1 }] {
+        let prepared = encoded_preparation(ARRAY_SCHEMA, COMPACT_SOURCE,
+            UntrustedEncoding::SafeBpeV1(compact_limits()), array_options());
+        assert!(matches!(prepared.execute_layer_major_with_control(&mut engine, &vocabulary,
+            masks, 64_000, limits, &mut Continue), Err(Int4SemanticError::Contract)));
+        assert!(!engine.is_poisoned());
+        assert!(engine.kv_cache().all_slots_have_len(0));
+    }
+    struct Stop(DecodeCancellationKind);
+    impl DecodeStepControl for Stop {
+        fn checkpoint(&mut self, _: usize) -> Option<DecodeCancellationKind> { Some(self.0) }
+    }
+    for cause in [DecodeCancellationKind::User, DecodeCancellationKind::Deadline, DecodeCancellationKind::ResourceUnavailable] {
+        let prepared = encoded_preparation(ARRAY_SCHEMA, COMPACT_SOURCE,
+            UntrustedEncoding::SafeBpeV1(compact_limits()), array_options());
+        let error = prepared.execute_layer_major_with_control(&mut engine, &vocabulary, masks, 64_000,
+            Int4PrefillLimits { max_batch_rows: 3, max_extra_scratch_bytes: bytes }, &mut Stop(cause)).err().unwrap();
+        assert_eq!(error.cancellation(), Some(cause));
+        assert!(!engine.is_poisoned());
+        assert!(engine.kv_cache().all_slots_have_len(0));
+    }
+}
+
 
 #[test]
 fn compact_semantic_schema_keeps_exact_source_bytes_and_schema_encoding_debit() {

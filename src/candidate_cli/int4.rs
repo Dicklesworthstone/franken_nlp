@@ -262,7 +262,7 @@ pub(super) fn definition() -> clap::Command {
         .subcommand(redact::long::corpus::definition())
         .subcommand(redact::long::jobs::definition())
         .subcommand(compute::definition(input_encoding::definition(prefill::definition(extract::one_off_definition()))))
-        .subcommand(semantic::one_off_definition())
+        .subcommand(prefill::definition(semantic::one_off_definition()))
         .subcommand(semantic::document::definition())
         .subcommand(semantic::document::corpus::definition())
         .subcommand(semantic::document::jobs::definition())
@@ -420,7 +420,7 @@ impl Int4Command {
             "redact-document" => Int4Task::RedactDocument(redact::long::DocumentArgs::from_matches(matches)?),
             "redact-corpus" => Int4Task::RedactCorpus(redact::long::corpus::CorpusArgs::from_matches(matches)?),
             "extract" => Int4Task::Extract(extract::ExtractionArgs::from_matches_with_prefill(matches)?),
-            "extract-semantic" => Int4Task::Semantic(semantic::SemanticArgs::from_matches(matches)?),
+            "extract-semantic" => Int4Task::Semantic(semantic::SemanticArgs::from_matches_with_prefill(matches)?),
             "extract-semantic-map" => Int4Task::SemanticObjectMap(semantic::document::SemanticObjectArgs::from_matches(matches)?),
             "extract-semantic-document-corpus" => Int4Task::SemanticObjectCorpus(semantic::document::corpus::CorpusArgs::from_matches(matches)?),
             "extract-semantic-batch" => Int4Task::SemanticBatch(semantic::corpus::BatchArgs::from_matches(matches)?),

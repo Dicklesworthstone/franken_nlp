@@ -6348,6 +6348,19 @@ native work allowance. Compact input and persistent CPU teams compose with
 this strategy. See [selected semantic extraction](docs/int4-selected-rows.md#semantic-extraction-with-selected-rows)
 for the exact contract and qualification limits.
 
+One-shot `extract-semantic` accepts `--prefill-rows N` for widths 1 through 64.
+The schedule covers the original extraction prompt and every field-review
+head, including evidence reviews. It composes with selected extraction rows,
+compact input, persistent workers, source conversion and snapshot load/save.
+For example, add `--prefill-rows 8 --compute-threads 4` to the command below.
+Admission reserves one coordinator prompt workspace at its peak, separately
+from the persistent workers' buffers. Native work, mask work and the complete
+request's tokenizer allowance are unchanged. Private input, memory charges
+and the request lease remain owned until the worker team physically joins,
+including on cancellation or panic; only the guarded completed output escapes.
+Extraction batches, jobs and document-map workflows still require sequential
+prompts. These scheduling changes await the controller and model parity gates.
+
 Add `--input-encoding safe-bpe-v1` to compactly encode both extraction and review
 with one immutable policy. The original schema and source consume the same
 four-axis tokenizer allowance as all subsequent field claims, complete-source
