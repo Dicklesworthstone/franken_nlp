@@ -169,6 +169,53 @@ initial chunk planning, reconstruction and every later field-review map;
 failed encoding work remains spent. Original source ownership survives worker
 drain, and a successful stream footer follows physical team completion.
 
+### Resident NDJSON command
+
+`fnlp candidate extract-semantic-map-batch` exposes the resident path. Each
+record supplies one complete original document:
+
+```jsonl
+{"id":"document-1","text":"The complete original document goes here."}
+{"flush":true}
+```
+
+```sh
+fnlp candidate extract-semantic-map-batch documents.ndjson \
+  --model local-candidate.fnlpq \
+  --memory-mib "$FNLP_MEMORY_MIB" \
+  --schema object.schema.json \
+  --semantic-options review.json \
+  --max-requests 2 \
+  --max-chunks 64 \
+  --review-max-chunks 64
+```
+
+The original extraction and review flags retain their per-document meaning.
+The invocation has separate `--max-run-forward-positions`,
+`--max-run-projected-logits`, `--max-run-attention-pairs`,
+`--max-run-dot-products` and `--max-run-multiply-accumulates` limits. Each
+defaults to the corresponding allowance for **one** document in
+`Int8SemanticOptions.max_model_work`. To process a larger population, explicitly
+fund every intended attempt with these run limits; increasing `--max-requests`
+does not grant native work. Attempts that fail after admission still consume
+their full reservation.
+
+Likewise, `--max-total-mask-node-visits` remains a per-document map limit;
+`--max-run-mask-node-visits` bounds the complete stream. Independent source
+verification has invocation limits `--max-run-extraction-fields`,
+`--max-run-extraction-evidence-spans` and `--max-run-extraction-scan-steps`.
+These also default to one document's declared allowance. Compact input uses
+the separate cumulative `--max-total-tokenizer-*` invocation limits across
+preparation, reconstruction, dynamic review and failures.
+
+Each record is processed with the same schema and review options. Non-null
+`task_args` cannot override them. A flush control closes the current transport
+epoch without refreshing work; duplicate document IDs are scoped to that epoch.
+All four native schedules above are supported, including a persistent team
+across all documents. Complete records already delivered remain usable after
+a later failure. Whole-run success requires the terminal `run_complete` frame
+and exit status zero, after physical worker completion.
+
 ## Verification status
 
 The implementation includes model-free regression cases for exact object

@@ -139,6 +139,7 @@ pub(crate) enum CandidateCommand {
     Extract(extract::ExtractCommand),
     SemanticExtract(semantic::SemanticCommand),
     SemanticObjectDocument(semantic::document::SemanticObjectDocumentCommand),
+    SemanticObjectDocumentBatch(semantic::document::corpus::BatchCommand),
     SourceSemantic(source_semantic::SourceSemanticCommand),
     SourceSemanticBatch(source_semantic::corpus::BatchCommand),
     SourceSemanticJob(source_semantic::jobs::JobCommand),
@@ -185,6 +186,7 @@ pub(crate) fn definition() -> clap::Command {
         .subcommand(extract::definition())
         .subcommand(semantic::one_off_definition())
         .subcommand(semantic::document::definition())
+        .subcommand(semantic::document::corpus::definition())
         .subcommands(source_semantic::definitions())
         .subcommands(source_semantic::corpus::definitions())
         .subcommands(source_semantic::jobs::definitions())
@@ -308,6 +310,10 @@ impl CandidateCommand {
             return semantic::document::SemanticObjectDocumentCommand::from_matches(matches)
                 .map(Self::SemanticObjectDocument);
         }
+        if name == "extract-semantic-map-batch" {
+            return semantic::document::corpus::BatchCommand::from_matches(matches)
+                .map(Self::SemanticObjectDocumentBatch);
+        }
         if matches!(name, "summarize-semantic" | "answer-semantic") {
             return source_semantic::SourceSemanticCommand::from_matches(name, matches).map(Self::SourceSemantic);
         }
@@ -356,6 +362,7 @@ impl CandidateCommand {
             Self::DocumentCorpus(command) => command.run_owned(io::stdin(), io::stdout(), &mut io::stderr()),
             Self::FaithfulnessCorpus(command) => command.run_owned(io::stdin(), io::stdout(), &mut io::stderr()),
             Self::SemanticBatch(command) => command.run_owned(io::stdin(), io::stdout(), &mut io::stderr()),
+            Self::SemanticObjectDocumentBatch(command) => command.run_owned(io::stdin(), io::stdout(), &mut io::stderr()),
             Self::SourceSemanticBatch(command) => command.run_owned(io::stdin(), io::stdout(), &mut io::stderr()),
             Self::SourceSemanticJob(command) => command.run_owned(io::stdin(), &mut io::stdout(), &mut io::stderr()),
             Self::SemanticJob(command) => command.run_owned(io::stdin(), &mut io::stdout(), &mut io::stderr()),
@@ -412,7 +419,8 @@ impl CandidateCommand {
             // The executable dispatcher always takes run_stdio for owned IO.
             Self::Batch(_) | Self::SampledSentimentBatch(_) | Self::SampledSentimentCorpus(_)
                 | Self::SampledSentimentDocumentJob(_) | Self::ScoreBatch(_) | Self::DocumentCorpus(_) | Self::FaithfulnessCorpus(_)
-                | Self::SemanticBatch(_) | Self::SourceSemanticBatch(_) | Self::SourceSemanticJob(_)
+                | Self::SemanticBatch(_) | Self::SemanticObjectDocumentBatch(_)
+                | Self::SourceSemanticBatch(_) | Self::SourceSemanticJob(_)
                 | Self::SemanticJob(_) | Self::QuestionCorpus(_) | Self::QuestionDocumentJob(_)
                 | Self::SummaryCorpus(_) | Self::SummaryDocumentJob(_) | Self::SourceDocumentCorpus(_)
                 | Self::Job(_) | Self::ScoreJob(_) | Self::TextJob(_) | Self::SampledSentimentJob(_) | Self::Stream(_) => return Err(CandidateError::Arguments),

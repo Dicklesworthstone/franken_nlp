@@ -9,6 +9,8 @@ use crate::{
     tasks::judge::quantized::faithfulness_map::Int8FaithfulnessMapError,
 };
 
+pub(in crate::candidate_cli) mod corpus;
+
 pub(in crate::candidate_cli) fn execute(command: SemanticObjectDocumentCommand,
     args: CandidateArgs, limits: Limits, input: &mut impl Read, output: &mut impl Write)
     -> Result<(), CandidateError> {

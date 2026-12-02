@@ -9,6 +9,8 @@ use crate::{
     validation::grounded_fields::GroundingBudget,
 };
 
+pub(in crate::candidate_cli) mod corpus;
+
 #[cfg(test)]
 pub(in crate::candidate_cli) mod tests;
 
