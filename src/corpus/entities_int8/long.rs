@@ -94,15 +94,26 @@ fn validate_partition(config: &Int8DocumentEntityConfig) -> Result<(), Int8Entit
 fn partition<'s, C: DecodeStepControl>(text: &'s str, source: &SourceTaskPlanner, limits: ChunkLimits, control: &mut C)
     -> Result<ChunkPlan<'s>, Int8EntityError> {
     let mut cancelled = None;
-    let result = ChunkPlan::build_with_checkpoints(text, limits, |part| {
-        source.source_encoder().encode(part, limits.max_chunk_bytes, limits.max_chunk_bytes)
-            .map(|d| d.total_token_count()).map_err(|_| MapReduceError::Tokenizer)
-    }, || {
-        if let Some(cause) = control.prefill_checkpoint(0) {
-            cancelled = Some(cause); Err(MapReduceError::Cancelled)
-        } else { Ok(()) }
-    });
+    let mut encoding_error = None;
+    let result = {
+        let control = std::cell::RefCell::new(&mut *control);
+        ChunkPlan::build_with_checkpoints(text, limits, |part| {
+            // Accepted and rejected probes use the same admitted compact
+            // ledger as final NER plans and execution reconstruction. Preserve
+            // cancellation within the encoder, not just between probes.
+            source.source_encoder().encode_with_control(part, limits.max_chunk_bytes, limits.max_chunk_bytes,
+                &mut || control.borrow_mut().prefill_checkpoint(0))
+                .map(|document| document.total_token_count()).map_err(|error| {
+                    encoding_error = Some(error); MapReduceError::Tokenizer
+                })
+        }, || {
+            if let Some(cause) = control.borrow_mut().prefill_checkpoint(0) {
+                cancelled = Some(cause); Err(MapReduceError::Cancelled)
+            } else { Ok(()) }
+        })
+    };
     if let Some(cause) = cancelled { return Err(ResolveError::Cancelled(cause).into()); }
+    if let Some(error) = encoding_error { return Err(Int8SourceError::from(error).into()); }
     result.map_err(partition_error)
 }
 fn partition_error(error: MapReduceError) -> Int8EntityError {

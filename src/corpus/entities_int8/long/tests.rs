@@ -47,6 +47,55 @@ fn planners() -> (Arc<SourceTaskPlanner>, ExecutionIdentity, Arc<ResolutionPlann
 fn prepare(documents: Vec<EntityDocument>, config: Int8DocumentEntityConfig) -> Result<PreparedInt8DocumentEntityCorpus, Int8EntityError> {
     let (p, a, r, b) = planners(); prepare_int8_document_entities(documents, p, a, r, b, config, &mut Continue)
 }
+#[test]
+fn compact_partition_probes_preserve_utf8_and_share_a_nonrenewable_source_ledger() {
+    use crate::tokenizer::untrusted::{SafeBpeLimits, SafeBpeWorkLimits, UntrustedEncoding};
+    let (source, _, _, _) = planners();
+    let source = Arc::try_unwrap(source).ok().unwrap().with_map_document_encoding(
+        UntrustedEncoding::SafeBpeV1(SafeBpeLimits { max_input_bytes: 4096, max_output_tokens: 4096,
+            max_pair_checks: 1_000_000, max_pair_bytes: 16_000_000 }),
+        SafeBpeWorkLimits { max_input_bytes: 4096, max_output_tokens: 4096,
+            max_pair_checks: 1_000_000, max_pair_bytes: 16_000_000 }).unwrap();
+    let mut limits = config().chunks; limits.max_chunk_bytes = 24; limits.max_chunk_tokens = 24;
+    let text = "é Alice visits Alice. Alice returns.";
+    let first = partition(text, &source, limits, &mut Continue).unwrap();
+    assert_eq!(first.chunks().iter().map(|chunk| chunk.text()).collect::<String>(), text);
+    let once = source.map_document_encoding_work().unwrap().unwrap();
+    assert!(once.input_bytes() >= text.len());
+    let second = partition(text, &source, limits, &mut Continue).unwrap();
+    assert_eq!(second.chunks().iter().map(|chunk| chunk.span()).collect::<Vec<_>>(),
+        first.chunks().iter().map(|chunk| chunk.span()).collect::<Vec<_>>());
+    let twice = source.map_document_encoding_work().unwrap().unwrap();
+    assert_eq!(once.checked_add(once), Some(twice));
+    let registry = pinned_controls::pinned().unwrap(); let controls = registry.template_controls();
+    let eos = controls.entries().iter().find(|e| e.special && e.surface == crate::template::IM_END).unwrap().id;
+    let tight = SourceTaskPlanner::pinned(controls, eos).unwrap().with_map_document_encoding(source.document_encoding().clone(),
+        SafeBpeWorkLimits { max_input_bytes: once.input_bytes() as u64, max_output_tokens: 4096,
+            max_pair_checks: 1_000_000, max_pair_bytes: 16_000_000 }).unwrap();
+    partition(text, &tight, limits, &mut Continue).unwrap();
+    assert!(partition(text, &tight, limits, &mut Continue).is_err());
+    assert_eq!(tight.map_document_encoding_work().unwrap().unwrap().input_bytes(), once.input_bytes());
+}
+#[test]
+fn cancellation_inside_the_partition_encoder_keeps_its_typed_original_cause() {
+    struct DuringEncoding { polls: usize, cause: DecodeCancellationKind }
+    impl DecodeStepControl for DuringEncoding {
+        fn checkpoint(&mut self, _: usize) -> Option<DecodeCancellationKind> {
+            self.polls += 1;
+            // One initial partition checkpoint and one before the sole probe;
+            // the third poll belongs to the actual source encoder.
+            (self.polls == 3).then_some(self.cause)
+        }
+    }
+    let (source, _, _, _) = planners(); let mut limits = config().chunks; limits.max_chunk_bytes = 64;
+    use DecodeCancellationKind::*;
+    for cause in [User, Deadline, PollQuota, CostBudget, ParentCancelled, ResourceUnavailable, Shutdown] {
+        let mut control = DuringEncoding { polls: 0, cause };
+        let error = partition("Alice", &source, limits, &mut control).err().unwrap();
+        assert!(matches!(&error, Int8EntityError::Source(_)));
+        assert_eq!(error.cancellation(), Some(cause)); assert_eq!(control.polls, 3);
+    }
+}
 fn input(id: &str, parts: &[&str]) -> DocumentInput {
     let mut text = String::new(); let mut chunks = Vec::new(); let mut scalar = 0;
     for part in parts {
