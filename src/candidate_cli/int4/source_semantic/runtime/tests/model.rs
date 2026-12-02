@@ -8,18 +8,20 @@ use crate::{
             semantic::{SourceSemanticLimits, SourceSemanticStatus}}}},
 };
 
-fn command(name: &str, snapshot: &str, pin: &str, memory: &str, kernel: &str)
+fn command(name: &str, snapshot: &str, pin: &str, memory: &str, kernel: &str, rows: Option<&str>)
     -> (Kind, SemanticSourceArgs, Int4Args, Int4Limits) {
-    let matches = crate::candidate_cli::definition().try_get_matches_from([
+    let mut argv: Vec<_> = [
         "candidate", "source-int4", name, "--snapshot", snapshot,
         "--expected-model-sha256", pin, "--memory-mib", memory, "--kernel", kernel,
         "--semantic-options", "fixture-options-not-read.json", "--context-tokens", "2048",
         "--max-new-tokens", "512", "--timeout-seconds", "86400", "--compute-threads", "4",
-    ]).unwrap();
+    ].into_iter().collect();
+    if let Some(rows) = rows { argv.extend(["--prefill-rows", rows]); }
+    let matches = crate::candidate_cli::definition().try_get_matches_from(argv).unwrap();
     let CandidateCommand::SourceInt4(Int4Command {
         task: Int4Task::SourceSemantic(kind, command), args, batch: None, job: None,
     }) = CandidateCommand::from_matches(&matches).unwrap() else { panic!("semantic source route required"); };
-    let common = command.validate(&args).unwrap();
+    let common = command.validate_with_prefill(&args).unwrap();
     (kind, command, args, common)
 }
 
@@ -49,22 +51,23 @@ fn prepare(kind: Kind, command: &SemanticSourceArgs, args: &Int4Args,
 }
 
 #[test]
-#[ignore = "run alone with a controller-admitted independently pinned snapshot for serial/team source/review parity"]
+#[ignore = "run alone with a controller-admitted independently pinned snapshot for serial/packed/team source/review parity"]
 fn snapshot_source_review_matches_individual_judges_and_persistent_teams_then_releases_owners() {
     assert!(crate::installed_process_resources().is_none(), "fixture requires a fresh process");
     let snapshot = std::env::var("FNLP_INT4_PREFILL_SNAPSHOT").expect("explicit existing snapshot required");
     let pin = std::env::var("FNLP_INT4_PREFILL_MODEL_SHA256").expect("independent model-content pin required");
     let memory = std::env::var("FNLP_INT4_TEST_MEMORY_MIB").expect("explicit memory ceiling required");
     let kernel = std::env::var("FNLP_INT4_TEST_KERNEL").expect("explicit kernel required");
-    let (kind, base_command, base_args, common) = command("summarize-semantic", &snapshot, &pin, &memory, &kernel);
+    let (kind, base_command, base_args, common) = command("summarize-semantic", &snapshot, &pin, &memory, &kernel, Some("3"));
     let policy = options(common);
     let common = base_command.admit_options(&base_args, common, &policy).unwrap();
     let host = host_limits(&base_args, &base_command, common, Duration::from_secs(86400));
     // Quote the larger QA layout before model access; the same process owns
     // baseline captures, source assets and diagnostic comparisons throughout.
     let ceiling = input_ceiling(Kind::Answer, &base_args, &policy).unwrap();
-    let quote = host.requirements(base_args.group_width, base_command.source.budget(&base_args, common),
-        policy.judge_budget, policy.limits, judge_limits(&policy), ceiling).unwrap();
+    let quote = host.requirements_with_schedule(base_args.group_width, base_command.source.budget(&base_args, common),
+        policy.judge_budget, policy.limits, judge_limits(&policy), ceiling,
+        &crate::tokenizer::untrusted::UntrustedEncoding::ByteFallback, common.prefill).unwrap();
     let common = admit_memory(&base_args, common, quote).unwrap();
     assert_eq!(kind, Kind::Summarize);
     // Admit the widest tested numerical team before model IO. Direct serial
@@ -81,7 +84,7 @@ fn snapshot_source_review_matches_individual_judges_and_persistent_teams_then_re
         let resident = engine.resources().memory_snapshot();
         let mut attempted = 0;
         for name in ["summarize-semantic", "answer-semantic"] {
-            let (kind, command, args, common) = command(name, &snapshot, &pin, &memory, &kernel);
+            let (kind, command, args, common) = command(name, &snapshot, &pin, &memory, &kernel, None);
             let policy = options(common);
             let common = command.admit_options(&args, common, &policy).unwrap();
             let budget = command.source.budget(&args, common);
@@ -158,53 +161,80 @@ fn snapshot_source_review_matches_individual_judges_and_persistent_teams_then_re
             let closures = engine.resources().outstanding_closure_snapshot();
             assert_eq!(closures.active_closures, 0); assert_eq!(closures.wrapper_cancelled_closures, 0);
 
-            let mut projection_counts = None;
-            for threads in [2, 4] {
+            for rows in [1, 3] {
                 let (source, vocabulary) = prepare(kind, &command, &args, &model, &request, &mut control);
                 let judge = Int4JudgePlanner::for_model(model.model_identity(),
                     policy.judge_budget, judge_limits(&policy)).unwrap();
                 let prepared = PreparedInt4SourceSemantic::new(source, request.clone(), judge,
                     policy.clone(), &mut control).unwrap();
-                let team = engine.execute_int4_semantic_source_with_threads(&model, prepared,
-                    vocabulary, host, common.kernel, threads, CancellationToken::default()).unwrap();
-                // Compare the COMPLETE composition: original generation,
-                // every review verdict/evidence item and all semantic work.
-                assert_eq!(crate::canonjson::canonical_bytes(team.result()).unwrap(), serial);
-                assert_eq!(team.result().model_work, serial_work);
-                assert_eq!(crate::canonjson::canonical_bytes(&team.result().source_task).unwrap(), original);
-                let receipt = team.compute();
-                assert_eq!(receipt.schedule, "int4-output-row-team-v1");
-                assert_eq!(receipt.compute_threads, threads);
-                assert!(receipt.completed_projections > 0 && receipt.completed_worker_rows > 0);
-                assert!(receipt.completed_worker_rows <= receipt.completed_rows);
-                let counts = (receipt.completed_projections, receipt.completed_rows);
-                if let Some(expected) = projection_counts { assert_eq!(counts, expected); }
-                else { projection_counts = Some(counts); }
-                // A returned result owns output storage, while physical work
-                // and all scoped children have already drained.
-                assert_ne!(engine.resources().memory_snapshot(), resident);
-                let closures = engine.resources().outstanding_closure_snapshot();
-                assert_eq!(closures.active_closures, 0);
-                assert_eq!(closures.wrapper_cancelled_closures, 0);
-                drop(team);
+                let prefill = Int4PrefillLimits { max_batch_rows: rows,
+                    max_extra_scratch_bytes: Int4PrefillLimits::required_extra_scratch_bytes(rows).unwrap() };
+                let packed = engine.execute_int4_semantic_source_layer_major(&model, prepared,
+                    vocabulary, host, common.kernel, prefill, CancellationToken::default()).unwrap();
+                assert_eq!(crate::canonjson::canonical_bytes(packed.result()).unwrap(), serial);
+                assert_eq!(packed.result().model_work, serial_work);
+                drop(packed);
                 assert_eq!(engine.resources().memory_snapshot(), resident);
             }
 
-            let (source, vocabulary) = prepare(kind, &command, &args, &model, &request, &mut control);
-            let judge = Int4JudgePlanner::for_model(model.model_identity(),
-                policy.judge_budget, judge_limits(&policy)).unwrap();
-            let prepared = PreparedInt4SourceSemantic::new(source, request, judge,
-                policy.clone(), &mut control).unwrap();
-            let cancelled = CancellationToken::default();
-            cancelled.cancel(DecodeCancellationKind::User);
-            let error = engine.execute_int4_semantic_source_with_threads(&model, prepared,
-                vocabulary, host, common.kernel, 4, cancelled).err().expect("cancelled request has no result");
-            assert!(matches!(error, HostedError::Stopped { ref stop, .. }
-                if stop.kind == DecodeCancellationKind::User));
-            assert_eq!(engine.resources().memory_snapshot(), resident);
-            let closures = engine.resources().outstanding_closure_snapshot();
-            assert_eq!(closures.active_closures, 0);
-            assert_eq!(closures.wrapper_cancelled_closures, 0);
+            for rows in [None, Some(3)] {
+                let prefill = rows.map(|rows| Int4PrefillLimits { max_batch_rows: rows,
+                    max_extra_scratch_bytes: Int4PrefillLimits::required_extra_scratch_bytes(rows).unwrap() });
+                let mut projection_counts = None;
+                for threads in [2, 4] {
+                    let (source, vocabulary) = prepare(kind, &command, &args, &model, &request, &mut control);
+                    let judge = Int4JudgePlanner::for_model(model.model_identity(),
+                        policy.judge_budget, judge_limits(&policy)).unwrap();
+                    let prepared = PreparedInt4SourceSemantic::new(source, request.clone(), judge,
+                        policy.clone(), &mut control).unwrap();
+                    let team = match prefill {
+                        None => engine.execute_int4_semantic_source_with_threads(&model, prepared,
+                            vocabulary, host, common.kernel, threads, CancellationToken::default()),
+                        Some(prefill) => engine.execute_int4_semantic_source_layer_major_with_threads(&model,
+                            prepared, vocabulary, host, common.kernel, threads, prefill, CancellationToken::default()),
+                    }.unwrap();
+                    // Compare the COMPLETE composition: original generation,
+                    // every review verdict/evidence item and all semantic work.
+                    assert_eq!(crate::canonjson::canonical_bytes(team.result()).unwrap(), serial);
+                    assert_eq!(team.result().model_work, serial_work);
+                    assert_eq!(crate::canonjson::canonical_bytes(&team.result().source_task).unwrap(), original);
+                    let receipt = team.compute();
+                    assert_eq!(receipt.schedule, "int4-output-row-team-v1");
+                    assert_eq!(receipt.compute_threads, threads);
+                    assert!(receipt.completed_projections > 0 && receipt.completed_worker_rows > 0);
+                    assert!(receipt.completed_worker_rows <= receipt.completed_rows);
+                    let counts = (receipt.completed_projections, receipt.completed_rows);
+                    if let Some(expected) = projection_counts { assert_eq!(counts, expected); }
+                    else { projection_counts = Some(counts); }
+                    assert_ne!(engine.resources().memory_snapshot(), resident);
+                    let closures = engine.resources().outstanding_closure_snapshot();
+                    assert_eq!(closures.active_closures, 0);
+                    assert_eq!(closures.wrapper_cancelled_closures, 0);
+                    drop(team);
+                    assert_eq!(engine.resources().memory_snapshot(), resident);
+                }
+
+                let (source, vocabulary) = prepare(kind, &command, &args, &model, &request, &mut control);
+                let judge = Int4JudgePlanner::for_model(model.model_identity(),
+                    policy.judge_budget, judge_limits(&policy)).unwrap();
+                let prepared = PreparedInt4SourceSemantic::new(source, request.clone(), judge,
+                    policy.clone(), &mut control).unwrap();
+                let cancelled = CancellationToken::default();
+                cancelled.cancel(DecodeCancellationKind::User);
+                let result = match prefill {
+                    None => engine.execute_int4_semantic_source_with_threads(&model, prepared,
+                        vocabulary, host, common.kernel, 4, cancelled),
+                    Some(prefill) => engine.execute_int4_semantic_source_layer_major_with_threads(&model,
+                        prepared, vocabulary, host, common.kernel, 4, prefill, cancelled),
+                };
+                let error = result.err().expect("cancelled request has no result");
+                assert!(matches!(error, HostedError::Stopped { ref stop, .. }
+                    if stop.kind == DecodeCancellationKind::User));
+                assert_eq!(engine.resources().memory_snapshot(), resident);
+                let closures = engine.resources().outstanding_closure_snapshot();
+                assert_eq!(closures.active_closures, 0);
+                assert_eq!(closures.wrapper_cancelled_closures, 0);
+            }
         }
         // This fixture must exercise actual review inference. No particular
         // relation is asserted, and no accuracy or calibration claim follows.

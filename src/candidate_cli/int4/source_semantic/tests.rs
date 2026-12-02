@@ -71,7 +71,7 @@ fn incompatible_generation_and_projection_options_refuse_before_io() {
     let seed = "ab".repeat(32);
     for name in ["summarize-semantic", "answer-semantic"] {
         for flags in [vec!["--seed", seed.as_str()], vec!["--logprobs"], vec!["--stop", "END"],
-            vec!["--prefill-rows", "1"], vec!["--presence-penalty-milli", "0"],
+            vec!["--prefill-rows", "0"], vec!["--presence-penalty-milli", "0"],
             vec!["--max-output-bytes", "65536"], vec!["--max-selected-rows", "166144"],
             vec!["--cohort-documents", "2"],
             vec!["--think"], vec!["--tools", "tools.json"],
@@ -299,11 +299,47 @@ fn both_source_reviews_admit_one_explicit_team_without_multiplying_task_budgets(
             assert_eq!(command(name, &["--compute-threads", width]).execute(&mut NoIo, &mut NoIo),
                 Err(CandidateError::Arguments));
         }
-        for flags in [vec!["--compute-threads", "2", "--prefill-rows", "1"],
-            vec!["--compute-threads", "2", "--cohort-documents", "2"],
+        for flags in [vec!["--compute-threads", "2", "--cohort-documents", "2"],
             vec!["--compute-threads", "2", "--max-selected-rows", "8"]] {
             if let Ok(matches) = crate::candidate_cli::definition().try_get_matches_from(argv(name, &flags)) {
                 assert!(CandidateCommand::from_matches(&matches).is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn one_shot_reviews_compose_prompt_rows_compact_input_and_one_fixed_worker_team() {
+    for (name, kind) in [("summarize-semantic", Kind::Summarize), ("answer-semantic", Kind::Answer)] {
+        let (baseline, baseline_args, baseline_limits, options) = fixture(kind);
+        let budget = baseline.source.budget(&baseline_args, baseline_limits);
+        for encoding in ["byte-fallback", "safe-bpe-v1"] {
+            for (threads, rows) in [("1", "1"), ("2", "3"), ("4", "64")] {
+                let parsed = command(name, &["--prefill-rows", rows, "--compute-threads", threads,
+                    "--input-encoding", encoding]);
+                let Int4Task::SourceSemantic(actual, semantic) = parsed.task else { panic!("wrong route"); };
+                assert_eq!(actual, kind);
+                let args = parsed.args;
+                let common = semantic.validate_with_prefill(&args).unwrap();
+                let admitted = semantic.admit_options(&args, common, &options).unwrap();
+                let prefill = admitted.prefill.unwrap();
+                assert_eq!(prefill.max_batch_rows, rows.parse::<usize>().unwrap());
+                assert_eq!(prefill.validate().unwrap(), prefill.max_extra_scratch_bytes);
+                assert_eq!(admitted.compute, args.compute.admit_with_prefill(args.group_width, Some(prefill)).unwrap());
+                assert_eq!(semantic.source.budget(&args, admitted), budget);
+                assert_eq!(admitted.compute, common.compute);
+                assert_eq!(admitted.result_bytes as u64, options.limits.max_output_bytes);
+                assert!(admitted.cohort.is_none());
+                // The shared resident/job entrypoint must still reject a
+                // prompt schedule it has not wired into its native processor.
+                assert_eq!(semantic.validate(&args).err(), Some(CandidateError::Arguments));
+            }
+        }
+        for rows in ["0", "65", "18446744073709551615"] {
+            if let Ok(matches) = crate::candidate_cli::definition().try_get_matches_from(argv(name, &["--prefill-rows", rows])) {
+                if let Ok(command) = CandidateCommand::from_matches(&matches) {
+                    assert_eq!(command.execute(&mut NoIo, &mut NoIo), Err(CandidateError::Arguments));
+                }
             }
         }
     }

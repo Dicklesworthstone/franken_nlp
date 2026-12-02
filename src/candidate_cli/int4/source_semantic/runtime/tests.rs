@@ -307,6 +307,55 @@ fn semantic_source_teams_price_one_workspace_and_the_installed_thread_envelope()
 }
 
 #[test]
+fn semantic_prompt_rows_price_coordinator_and_worker_storage_once_before_source_or_model_io() {
+    for (name, kind) in [("summarize-semantic", Kind::Summarize), ("answer-semantic", Kind::Answer)] {
+        let (_, _, _, options) = super::super::tests::fixture(kind);
+        for threads in ["1", "2", "4"] {
+            let parsed = super::super::tests::command(name,
+                &["--input-encoding", "safe-bpe-v1", "--compute-threads", threads, "--prefill-rows", "3"]);
+            let Int4Task::SourceSemantic(_, command) = parsed.task else { panic!("wrong route"); };
+            let mut args = parsed.args;
+            args.source_dir = None; args.source_manifest = None;
+            args.snapshot = Some(PathBuf::from("private.snapshot"));
+            args.expected_model_sha256 = Some("ab".repeat(32));
+            let common = command.admit_options(&args, command.validate_with_prefill(&args).unwrap(), &options).unwrap();
+            let host = host_limits(&args, &command, common, Duration::from_secs(1));
+            let budget = command.source.budget(&args, common);
+            let encoding = command.input_encoding.policy().unwrap();
+            let input = input_ceiling(kind, &args, &options).unwrap();
+            let plain = host.requirements_with_encoding(args.group_width, budget, options.judge_budget,
+                options.limits, judge_limits(&options), input, &encoding).unwrap();
+            let packed = host.requirements_with_schedule(args.group_width, budget, options.judge_budget,
+                options.limits, judge_limits(&options), input, &encoding, common.prefill).unwrap();
+            let prompt_bytes = common.prefill.unwrap().validate().unwrap();
+            assert_eq!(packed.total_bytes().unwrap() - plain.total_bytes().unwrap(), prompt_bytes);
+            let worker_bytes = if threads == "1" { 0 } else {
+                crate::hosted::int4_chat_prefill_team_workspace_bytes(common.compute.threads,
+                    args.group_width, 3).unwrap()
+            };
+            assert_eq!(common.compute.workspace_bytes, worker_bytes);
+            let admitted = admit_memory(&args, common, packed).unwrap();
+            let execution = packed.total_bytes().unwrap() + worker_bytes;
+            assert_eq!(admitted.minimum_memory_bytes, common.preparation_bytes + common.load.weight_payload_bytes
+                + ALLOCATOR_BYTES + common.snapshot_need.scratch_bytes.max(execution) + CLEANUP_BYTES);
+            assert_eq!(admit_memory(&args, common, plain).err(), Some(CandidateError::Identity),
+                "serial quote must not authorize packed prompt storage");
+            let mut changed = common; changed.prefill = None;
+            assert_eq!(admit_memory(&args, changed, packed).err(), Some(CandidateError::Identity));
+            let mut underpriced = packed; underpriced.native_workspace_bytes -= 1;
+            assert_eq!(admit_memory(&args, common, underpriced).err(), Some(CandidateError::Identity));
+            let mut insufficient = common; insufficient.memory_bytes = admitted.minimum_memory_bytes - 1;
+            assert_eq!(admit_memory(&args, insufficient, packed).err(), Some(CandidateError::Memory));
+            if threads != "1" {
+                let mut decode_only = common;
+                decode_only.compute = args.compute.admit(args.group_width).unwrap();
+                assert_eq!(admit_memory(&args, decode_only, packed).err(), Some(CandidateError::Identity));
+            }
+        }
+    }
+}
+
+#[test]
 fn physical_review_statistics_do_not_change_serial_payloads_or_allow_expired_publication() {
     let value = serde_json::json!({"output":{"source_task":{"result":{"semantic_support":"not_assessed"}},
         "semantic":{"same_model_correlated":true,"statements":[{"status":"unsupported"}]}}});

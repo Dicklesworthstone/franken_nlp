@@ -47,6 +47,37 @@ fn both_stages_require_the_complete_physical_context_and_one_native_workspace() 
 }
 
 #[test]
+fn peak_prompt_storage_is_charged_once_across_complete_statement_reviews_before_execution() {
+    let (host, source, judge, mut semantic, planning, input) = fixture();
+    let encoding = UntrustedEncoding::SafeBpeV1(SafeBpeLimits { max_input_bytes: 65_536,
+        max_output_tokens: 65_536, max_pair_checks: 1 << 20, max_pair_bytes: 1 << 24 });
+    for statements in [1, 4] {
+        semantic.max_statements = statements;
+        let serial = host.requirements_with_encoding(32, source, judge, semantic, planning,
+            input, &encoding).unwrap();
+        assert_eq!(serial, host.requirements_with_schedule(32, source, judge, semantic, planning,
+            input, &encoding, None).unwrap());
+        for rows in [1, 3, 64] {
+            let bytes = Int4PrefillLimits::required_extra_scratch_bytes(rows).unwrap();
+            let prefill = Int4PrefillLimits { max_batch_rows: rows, max_extra_scratch_bytes: bytes };
+            let scheduled = host.requirements_with_schedule(32, source, judge, semantic, planning,
+                input, &encoding, Some(prefill)).unwrap();
+            assert_eq!(scheduled.native, serial.native);
+            assert_eq!(scheduled.preparation_bytes, serial.preparation_bytes);
+            assert_eq!(scheduled.output_bytes, serial.output_bytes);
+            assert_eq!(scheduled.native_workspace_bytes - serial.native_workspace_bytes, bytes);
+            assert_eq!(scheduled.total_bytes().unwrap() - serial.total_bytes().unwrap(), bytes);
+            assert!(host.requirements_with_schedule(32, source, judge, semantic, planning, input,
+                &encoding, Some(Int4PrefillLimits { max_extra_scratch_bytes: bytes - 1, ..prefill })).is_err());
+        }
+    }
+    for rows in [0, 65, usize::MAX] {
+        assert!(host.requirements_with_schedule(32, source, judge, semantic, planning, input, &encoding,
+            Some(Int4PrefillLimits { max_batch_rows: rows, max_extra_scratch_bytes: u64::MAX })).is_err());
+    }
+}
+
+#[test]
 fn all_statement_plans_and_results_coexist_even_with_a_fixed_aggregate_prompt_budget() {
     let (host, source, judge, mut semantic, planning, input) = fixture();
     semantic.max_statements = 1;
@@ -238,4 +269,6 @@ fn sealed_preparation_vocabulary_and_combined_output_can_cross_one_owned_boundar
     send::<HostedInt4TeamResult<Int4SourceSemanticRun>>();
     let _entry = NlpEngine::execute_int4_semantic_source;
     let _team_entry = NlpEngine::execute_int4_semantic_source_with_threads;
+    let _prefill_entry = NlpEngine::execute_int4_semantic_source_layer_major;
+    let _prefill_team_entry = NlpEngine::execute_int4_semantic_source_layer_major_with_threads;
 }

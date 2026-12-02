@@ -41,7 +41,7 @@ fn execution_error(error: HostedError) -> CandidateError {
 pub(super) fn execute(kind: Kind, args: Int4Args, command: SemanticSourceArgs, _admitted: Int4Limits,
     input: &mut impl Read, output: &mut impl Write) -> Result<(), CandidateError> {
     if !matches!(kind, Kind::Summarize | Kind::Answer) { return Err(CandidateError::Arguments); }
-    let started = Instant::now(); let common = command.validate(&args)?;
+    let started = Instant::now(); let common = command.validate_with_prefill(&args)?;
     let deadline = Duration::from_secs(args.timeout_seconds);
     let remaining = || deadline.checked_sub(started.elapsed()).filter(|time| !time.is_zero()).ok_or(CandidateError::Timeout);
     let engine = NlpEngine::builder().resource_config(compute::resource_config(common))
@@ -64,8 +64,8 @@ pub(super) fn execute(kind: Kind, args: Int4Args, command: SemanticSourceArgs, _
     // and before source conversion or snapshot access. Actual inputs can only
     // reduce this quote; they cannot extend the admitted population or budget.
     let ceiling = input_ceiling(kind, &args, &options)?;
-    let upper = host.requirements_with_encoding(args.group_width, source_budget, judge_budget,
-        semantic_limits, planning, ceiling, &encoding)
+    let upper = host.requirements_with_schedule(args.group_width, source_budget, judge_budget,
+        semantic_limits, planning, ceiling, &encoding, common.prefill)
         .map_err(|_| CandidateError::Memory)?;
     let common = admit_memory(&args, common, upper)?;
     remaining()?;
@@ -77,8 +77,8 @@ pub(super) fn execute(kind: Kind, args: Int4Args, command: SemanticSourceArgs, _
     let request = crate::candidate_cli::source::request(kind, text, option_json.as_deref(), source_budget, args.max_input_bytes)?;
     let facts = options.input_facts(&request).map_err(planning_error)?;
     if !input_fits(facts, ceiling) { return Err(CandidateError::Identity); }
-    let quote = host.requirements_with_encoding(args.group_width, source_budget, judge_budget,
-        semantic_limits, planning, facts, &encoding)
+    let quote = host.requirements_with_schedule(args.group_width, source_budget, judge_budget,
+        semantic_limits, planning, facts, &encoding, common.prefill)
         .map_err(|_| CandidateError::Memory)?;
     if !quote_fits(quote, upper) { return Err(CandidateError::Identity); }
     let common = admit_memory(&args, common, quote)?;
@@ -103,8 +103,9 @@ pub(super) fn execute(kind: Kind, args: Int4Args, command: SemanticSourceArgs, _
         .map_err(|e| e.cancellation().map(cancelled).unwrap_or(CandidateError::Planning))?;
     let prepared = PreparedInt4SourceSemantic::new(prepared_source, request, judge, options, &mut control)
         .map_err(planning_error)?;
-    let actual = host.requirements_with_encoding(prepared.group_width(), prepared.source_budget(), prepared.judge_budget(),
-        prepared.semantic_limits(), prepared.judge_planning_limits(), prepared.input_facts(), prepared.input_encoding())
+    let actual = host.requirements_with_schedule(prepared.group_width(), prepared.source_budget(), prepared.judge_budget(),
+        prepared.semantic_limits(), prepared.judge_planning_limits(), prepared.input_facts(), prepared.input_encoding(),
+        common.prefill)
         .map_err(|_| CandidateError::Memory)?;
     if prepared.group_width() != args.group_width || prepared.source_budget() != source_budget
         || prepared.judge_budget() != judge_budget || prepared.semantic_limits() != semantic_limits
@@ -126,12 +127,18 @@ pub(super) fn execute(kind: Kind, args: Int4Args, command: SemanticSourceArgs, _
     remaining()?;
     let limits = host_limits(&args, &command, common, remaining()?);
     let vocabulary = Arc::new(vocabulary);
-    let result = if common.compute.threads > 1 {
-        compute::Completion::Team(engine.execute_int4_semantic_source_with_threads(&model, prepared,
-            vocabulary, limits, common.kernel, common.compute.threads, cancellation).map_err(execution_error)?)
-    } else {
-        compute::Completion::serial(engine.execute_int4_semantic_source(&model, prepared,
-            vocabulary, limits, common.kernel, cancellation).map_err(execution_error)?)
+    let result = match (common.compute.threads > 1, common.prefill) {
+        (true, Some(prefill)) => compute::Completion::Team(
+            engine.execute_int4_semantic_source_layer_major_with_threads(&model, prepared,
+                vocabulary, limits, common.kernel, common.compute.threads, prefill, cancellation)
+                .map_err(execution_error)?),
+        (true, None) => compute::Completion::Team(engine.execute_int4_semantic_source_with_threads(
+            &model, prepared, vocabulary, limits, common.kernel, common.compute.threads, cancellation)
+            .map_err(execution_error)?),
+        (false, Some(prefill)) => compute::Completion::serial(engine.execute_int4_semantic_source_layer_major(
+            &model, prepared, vocabulary, limits, common.kernel, prefill, cancellation).map_err(execution_error)?),
+        (false, None) => compute::Completion::serial(engine.execute_int4_semantic_source(
+            &model, prepared, vocabulary, limits, common.kernel, cancellation).map_err(execution_error)?),
     };
     check_result(result.result(), args.group_width, source_reserved, native_work, policy_digest)?;
     remaining()?;
@@ -162,7 +169,13 @@ fn host_limits(args: &Int4Args, command: &SemanticSourceArgs, common: Int4Limits
 }
 fn admit_memory(args: &Int4Args, mut common: Int4Limits, quote: Int4SourceSemanticHostRequirements)
     -> Result<Int4Limits, CandidateError> {
-    if quote.native != common.native || common.compute != args.compute.admit(args.group_width)? {
+    let prompt_bytes = common.prefill.map(Int4PrefillLimits::validate).transpose()
+        .map_err(|_| CandidateError::Arguments)?.unwrap_or(0);
+    let workspace = sum(&[common.native.rope_bytes, common.native.scratch_payload_bound,
+        ALLOCATOR_BYTES, prompt_bytes])?;
+    if quote.native != common.native || !prefill::matches(args, common)?
+        || quote.native_workspace_bytes != workspace
+        || common.compute != args.compute.admit_with_prefill(args.group_width, common.prefill)? {
         return Err(CandidateError::Identity);
     }
     let load = if common.snapshot_pin.is_some() { common.snapshot_need.scratch_bytes }

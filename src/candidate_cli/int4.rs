@@ -268,7 +268,7 @@ pub(super) fn definition() -> clap::Command {
         .subcommand(semantic::document::jobs::definition())
         .subcommand(semantic::corpus::definition())
         .subcommand(semantic::jobs::definition())
-        .subcommands(source_semantic::definitions())
+        .subcommands(source_semantic::definitions().into_iter().map(prefill::definition))
         .subcommands(source_semantic::corpus::definitions())
         .subcommands(source_semantic::jobs::definitions())
         .subcommand(compute::definition(extract_batch::definition()))
@@ -427,7 +427,7 @@ impl Int4Command {
             "summarize-semantic" | "answer-semantic" => Int4Task::SourceSemantic(
                 crate::candidate_cli::source::Kind::named(name.trim_end_matches("-semantic")).ok_or_else(||
                     clap::Error::raw(clap::error::ErrorKind::InvalidSubcommand, "source semantic task refused"))?,
-                source_semantic::SemanticSourceArgs::from_matches(matches)?),
+                source_semantic::SemanticSourceArgs::from_matches_with_prefill(matches)?),
             "summarize-semantic-batch" | "answer-semantic-batch" => Int4Task::SourceSemanticBatch(
                 source_semantic::corpus::BatchArgs::from_matches(
                     crate::candidate_cli::source::Kind::named(name.trim_end_matches("-semantic-batch")).ok_or_else(||

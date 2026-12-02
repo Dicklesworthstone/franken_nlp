@@ -3,7 +3,8 @@ use super::*;
 use crate::{
     grammar::mask::MaskWorkLimits,
     execution_identity::Sha256Digest,
-    native_engine::{constrained_int4, strict_int4::{Int4Work, STRICT_INT4_PROFILE}},
+    native_engine::{constrained_int4, strict_int4::{Int4Work, STRICT_INT4_PROFILE,
+        prefill::Int4PrefillLimits}},
     tokenizer::untrusted::{SafeBpeWork, UntrustedEncoding},
     tasks::{extract::ExtractionVocabulary, ir::TaskBudget, judge::JudgeLimits,
         extract::semantic::grouped_int4::Int4SemanticEncoding,
@@ -63,7 +64,20 @@ impl Int4SourceSemanticHostLimits {
     pub fn requirements_with_encoding(self, width: usize, source: TaskBudget, judge: TaskBudget,
         semantic: SourceSemanticLimits, planning: JudgeLimits, input: SourceSemanticInputFacts,
         encoding: &UntrustedEncoding) -> Result<Int4SourceSemanticHostRequirements, HostedError> {
+        self.requirements_with_schedule(width, source, judge, semantic, planning, input, encoding, None)
+    }
+
+    /// One bounded prompt workspace reservation covers the peak of source
+    /// generation and sequential review heads. Worker buffers remain a
+    /// separate fixed-team reservation; neither charge scales with statements.
+    #[allow(clippy::too_many_arguments)]
+    pub fn requirements_with_schedule(self, width: usize, source: TaskBudget, judge: TaskBudget,
+        semantic: SourceSemanticLimits, planning: JudgeLimits, input: SourceSemanticInputFacts,
+        encoding: &UntrustedEncoding, prefill: Option<Int4PrefillLimits>)
+        -> Result<Int4SourceSemanticHostRequirements, HostedError> {
         self.native.run.validate()?;
+        let prefill_bytes = prefill.map(Int4PrefillLimits::validate).transpose()
+            .map_err(native_error)?.unwrap_or(0);
         let encoding_bytes = match encoding {
             UntrustedEncoding::ByteFallback => 0,
             UntrustedEncoding::SafeBpeV1(limits) => limits.requirements()
@@ -105,7 +119,7 @@ impl Int4SourceSemanticHostLimits {
             product(semantic.max_total_claim_bytes as u64, 4)?, product(input.question_bytes as u64, 8)?,
             product(input.passage_count as u64, 2048)?, encoding_bytes])?;
         let native_workspace_bytes = sum(&[native.rope_bytes, native.scratch_payload_bound,
-            self.native.allocator_reserve_bytes])?;
+            self.native.allocator_reserve_bytes, prefill_bytes])?;
         let output_bytes = sum(&[product(semantic.max_output_bytes, 4)?,
             product(u64::from(source.max_output_tokens), 8)?, 4096])?;
         let requirements = Int4SourceSemanticHostRequirements { native, native_workspace_bytes, preparation_bytes, output_bytes };
@@ -128,8 +142,29 @@ impl NlpEngine {
     pub fn execute_int4_semantic_source(&self, model: &ResidentInt4, prepared: PreparedInt4SourceSemantic,
         vocabulary: Arc<ExtractionVocabulary>, limits: Int4SourceSemanticHostLimits, kernel: PackedInt4Kernel,
         cancellation: CancellationToken) -> Result<HostedOutput<Int4SourceSemanticRun>, HostedError> {
+        self.execute_int4_semantic_source_scheduled(model, prepared, vocabulary, limits, kernel, None, cancellation)
+    }
+
+    /// Run bounded layer-major prompts for source generation and all complete
+    /// statement reviews under one peak reservation on the same native engine.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_int4_semantic_source_layer_major(&self, model: &ResidentInt4,
+        prepared: PreparedInt4SourceSemantic, vocabulary: Arc<ExtractionVocabulary>,
+        limits: Int4SourceSemanticHostLimits, kernel: PackedInt4Kernel,
+        prefill: Int4PrefillLimits, cancellation: CancellationToken)
+        -> Result<HostedOutput<Int4SourceSemanticRun>, HostedError> {
+        self.execute_int4_semantic_source_scheduled(model, prepared, vocabulary, limits, kernel,
+            Some(prefill), cancellation)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_int4_semantic_source_scheduled(&self, model: &ResidentInt4,
+        prepared: PreparedInt4SourceSemantic, vocabulary: Arc<ExtractionVocabulary>,
+        limits: Int4SourceSemanticHostLimits, kernel: PackedInt4Kernel,
+        prefill: Option<Int4PrefillLimits>, cancellation: CancellationToken)
+        -> Result<HostedOutput<Int4SourceSemanticRun>, HostedError> {
         dispatch::preflight(self, limits.native.run)?;
-        let required = checked_requirements(self, model, &prepared, limits)?;
+        let required = checked_requirements(self, model, &prepared, limits, prefill)?;
         let width = prepared.group_width(); let source_work = prepared.source_reserved_work();
         let max_work = prepared.max_model_work(); let policy = prepared.policy_digest();
         let encoding = prepared.input_encoding().clone(); let initial_encoding = prepared.input_encoding_work();
@@ -152,8 +187,8 @@ impl NlpEngine {
                 }).map(|engine| engine.with_kernel(kernel)).map_err(native_error)
             })?;
             let result = allocate(output, || {
-                let run = prepared.execute_with_control(&mut engine.value, &input.value.vocabulary,
-                    limits.masks, limits.max_mask_node_visits, control).map_err(task_error)?;
+                let run = execute_prepared(prepared, &mut engine.value, &input.value.vocabulary,
+                    limits, prefill, control)?;
                 check_completion(&run, width, &task_spec, source_work, max_work, policy)?;
                 check_encoding_completion(run.input_encoding.as_ref(), &encoding, initial_encoding)?;
                 if engine.value.is_poisoned() || !engine.value.kv_cache().all_slots_have_len(0) {
@@ -178,21 +213,46 @@ impl NlpEngine {
         limits: Int4SourceSemanticHostLimits, kernel: PackedInt4Kernel, compute_threads: usize,
         cancellation: CancellationToken)
         -> Result<HostedInt4TeamResult<Int4SourceSemanticRun>, HostedError> {
+        self.execute_int4_semantic_source_team(model, prepared, vocabulary, limits, kernel,
+            compute_threads, None, cancellation)
+    }
+
+    /// The same fixed output-row workers serve packed prompt rows, source
+    /// decoding and every review. Every buffer is admitted before execution
+    /// and all workers join before the complete guarded result can return.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_int4_semantic_source_layer_major_with_threads(&self, model: &ResidentInt4,
+        prepared: PreparedInt4SourceSemantic, vocabulary: Arc<ExtractionVocabulary>,
+        limits: Int4SourceSemanticHostLimits, kernel: PackedInt4Kernel, compute_threads: usize,
+        prefill: Int4PrefillLimits, cancellation: CancellationToken)
+        -> Result<HostedInt4TeamResult<Int4SourceSemanticRun>, HostedError> {
+        self.execute_int4_semantic_source_team(model, prepared, vocabulary, limits, kernel,
+            compute_threads, Some(prefill), cancellation)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_int4_semantic_source_team(&self, model: &ResidentInt4,
+        prepared: PreparedInt4SourceSemantic, vocabulary: Arc<ExtractionVocabulary>,
+        limits: Int4SourceSemanticHostLimits, kernel: PackedInt4Kernel, compute_threads: usize,
+        prefill: Option<Int4PrefillLimits>, cancellation: CancellationToken)
+        -> Result<HostedInt4TeamResult<Int4SourceSemanticRun>, HostedError> {
         dispatch::preflight_int4_team(self, limits.native.run, compute_threads)?;
-        let required = checked_requirements(self, model, &prepared, limits)?;
+        let required = checked_requirements(self, model, &prepared, limits, prefill)?;
         let width = prepared.group_width(); let source_work = prepared.source_reserved_work();
         let max_work = prepared.max_model_work(); let policy = prepared.policy_digest();
         let encoding = prepared.input_encoding().clone(); let initial_encoding = prepared.input_encoding_work();
         let task_spec = prepared.execution_identity().task_spec.clone();
-        sum(&[required.total_bytes()?, int4_task_team_workspace_bytes(compute_threads, width)?])?;
+        let max_batch_rows = prefill.map_or(1, |limits| limits.max_batch_rows);
+        sum(&[required.total_bytes()?, dispatch::int4_prefill_team_workspace_bytes(
+            compute_threads, width, max_batch_rows)?])?;
         let lease = self.resources().acquire_lease();
         let input = allocate(Pending::reserve(&lease, MemoryClass::JobBuffers, required.preparation_bytes)?,
             || Ok(Input { prepared: Some(prepared), vocabulary }))?;
         let output = Pending::reserve(&lease, MemoryClass::JobBuffers, required.output_bytes)?;
         let kv = Pending::reserve(&lease, MemoryClass::KvPages, required.native.kv_bytes)?;
         let scratch = Pending::reserve(&lease, MemoryClass::ActivationScratch, required.native_workspace_bytes)?;
-        dispatch::run_int4_team(self, limits.native.run, cancellation, model.clone(), compute_threads,
-            kernel, move |weights, control, team| {
+        dispatch::run_int4_prefill_team(self, limits.native.run, cancellation, model.clone(), compute_threads,
+            kernel, max_batch_rows, move |weights, control, team| {
                 let mut input = input;
                 checkpoint(control)?;
                 let prepared = input.value.prepared.take().ok_or(HostedError::CompletionMissing)?;
@@ -204,8 +264,8 @@ impl NlpEngine {
                         .with_projection_executor(team).map_err(native_error)
                 })?;
                 let result = allocate(output, || {
-                    let run = prepared.execute_with_control(&mut engine.value, &input.value.vocabulary,
-                        limits.masks, limits.max_mask_node_visits, control).map_err(task_error)?;
+                    let run = execute_prepared(prepared, &mut engine.value, &input.value.vocabulary,
+                        limits, prefill, control)?;
                     check_completion(&run, width, &task_spec, source_work, max_work, policy)?;
                     check_encoding_completion(run.input_encoding.as_ref(), &encoding, initial_encoding)?;
                     if engine.value.is_poisoned() || !engine.value.kv_cache().all_slots_have_len(0) {
@@ -222,8 +282,21 @@ impl NlpEngine {
     }
 }
 
+fn execute_prepared(prepared: PreparedInt4SourceSemantic, engine: &mut StrictInt4Engine<'_>,
+    vocabulary: &ExtractionVocabulary, limits: Int4SourceSemanticHostLimits,
+    prefill: Option<Int4PrefillLimits>, control: &mut RunControl)
+    -> Result<Int4SourceSemanticRun, HostedError> {
+    match prefill {
+        None => prepared.execute_with_control(engine, vocabulary, limits.masks,
+            limits.max_mask_node_visits, control),
+        Some(prefill) => prepared.execute_layer_major_with_control(engine, vocabulary,
+            limits.masks, limits.max_mask_node_visits, prefill, control),
+    }.map_err(task_error)
+}
+
 fn checked_requirements(host: &NlpEngine, model: &ResidentInt4,
-    prepared: &PreparedInt4SourceSemantic, limits: Int4SourceSemanticHostLimits)
+    prepared: &PreparedInt4SourceSemantic, limits: Int4SourceSemanticHostLimits,
+    prefill: Option<Int4PrefillLimits>)
     -> Result<Int4SourceSemanticHostRequirements, HostedError> {
     if !Arc::ptr_eq(host.resources(), model.resources()) { return Err(HostedError::ResourceDomain); }
     for identity in [prepared.execution_identity(), prepared.judge_identity()] {
@@ -236,8 +309,9 @@ fn checked_requirements(host: &NlpEngine, model: &ResidentInt4,
         || work.forward_positions > limits.native.context_tokens as u64 || !fits(work, prepared.max_model_work()) {
         return Err(HostedError::Limits("INT4 semantic source model and complete generation reservation"));
     }
-    limits.requirements_with_encoding(width, prepared.source_budget(), prepared.judge_budget(),
-        prepared.semantic_limits(), prepared.judge_planning_limits(), prepared.input_facts(), prepared.input_encoding())
+    limits.requirements_with_schedule(width, prepared.source_budget(), prepared.judge_budget(),
+        prepared.semantic_limits(), prepared.judge_planning_limits(), prepared.input_facts(),
+        prepared.input_encoding(), prefill)
 }
 fn check_encoding_completion(report: Option<&Int4SemanticEncoding>, policy: &UntrustedEncoding,
     original: Option<SafeBpeWork>) -> Result<(), HostedError> {

@@ -326,16 +326,38 @@ impl PreparedInt4SourceSemantic {
     pub fn execute_with_control<C: DecodeStepControl>(self, engine: &mut StrictInt4Engine<'_>,
         vocabulary: &ExtractionVocabulary, masks: MaskWorkLimits, mask_visits: u64, control: &mut C)
         -> Result<Int4SourceSemanticRun, Int4SourceSemanticError> {
+        self.execute_with_prefill(engine, vocabulary, masks, mask_visits, None, control)
+    }
+
+    /// Execute bounded layer-major prompts for both source generation and
+    /// every complete-statement review. The one native engine, source work
+    /// reservation and dynamic-review admission remain unchanged.
+    pub fn execute_layer_major_with_control<C: DecodeStepControl>(self, engine: &mut StrictInt4Engine<'_>,
+        vocabulary: &ExtractionVocabulary, masks: MaskWorkLimits, mask_visits: u64,
+        prefill: Int4PrefillLimits, control: &mut C)
+        -> Result<Int4SourceSemanticRun, Int4SourceSemanticError> {
+        self.execute_with_prefill(engine, vocabulary, masks, mask_visits, Some(prefill), control)
+    }
+
+    fn execute_with_prefill<C: DecodeStepControl>(self, engine: &mut StrictInt4Engine<'_>,
+        vocabulary: &ExtractionVocabulary, masks: MaskWorkLimits, mask_visits: u64,
+        prefill: Option<Int4PrefillLimits>, control: &mut C)
+        -> Result<Int4SourceSemanticRun, Int4SourceSemanticError> {
         poll(control)?;
+        if let Some(limits) = prefill { limits.validate().map_err(Int4JudgeError::from)?; }
         if masks.max_trie_node_visits == 0 || masks.checkpoint_interval_nodes == 0 || mask_visits == 0 {
             return Err(Int4SourceSemanticError::Contract);
         }
         let kv = self.check_capacity(engine)?;
         let reserved = self.source_reserved_work();
-        let source_task = self.source_task.execute_with_control(self.execution_identity(), engine, vocabulary,
-            Int4JsonBudget { native: Int4RunBudget::exact(reserved), json: JsonWorkBudget {
-                max_forward_positions: reserved.forward_positions, max_projected_logits: reserved.projected_logits,
-                max_kv_bytes: kv, max_total_mask_node_visits: mask_visits, mask_limits: masks } }, control)?;
+        let budget = Int4JsonBudget { native: Int4RunBudget::exact(reserved), json: JsonWorkBudget {
+            max_forward_positions: reserved.forward_positions, max_projected_logits: reserved.projected_logits,
+            max_kv_bytes: kv, max_total_mask_node_visits: mask_visits, mask_limits: masks } };
+        let source_task = match prefill {
+            None => self.source_task.execute_with_control(self.execution_identity(), engine, vocabulary, budget, control),
+            Some(prefill) => self.source_task.execute_layer_major_with_control(self.execution_identity(),
+                engine, vocabulary, budget, prefill, control),
+        }?;
         self.check_capacity(engine)?;
         let review = self.prepare_review(source_task, control)?;
         for plan in &review.judges {
@@ -346,8 +368,12 @@ impl PreparedInt4SourceSemantic {
         let mut results = vector(review.judges.len())?;
         for plan in &review.judges {
             poll(control)?;
-            results.push(plan.execute_with_control(plan.execution_identity(), engine, Int4ScoringBudget {
-                native: Int4RunBudget::exact(plan.planned_work()), max_kv_bytes: kv }, control)?);
+            let budget = Int4ScoringBudget { native: Int4RunBudget::exact(plan.planned_work()), max_kv_bytes: kv };
+            results.push(match prefill {
+                None => plan.execute_with_control(plan.execution_identity(), engine, budget, control),
+                Some(prefill) => plan.execute_layer_major_with_control(plan.execution_identity(), engine,
+                    budget, prefill, control),
+            }?);
             self.check_capacity(engine)?;
         }
         self.finish(review, results, control)
