@@ -62,14 +62,18 @@ fn drained(host: &NlpEngine, baseline: &crate::MemorySnapshot) {
 }
 #[allow(clippy::too_many_arguments)]
 fn execute(host: &NlpEngine, model: &ResidentInt4, config: Int4SemanticSourceJobConfig,
-    job: JobLimits, limits: JobHostLimits, threads: usize, reader: Reader, cancellation: CancellationToken)
+    job: JobLimits, limits: JobHostLimits, threads: usize, prefill: Option<Int4PrefillLimits>,
+    reader: Reader, cancellation: CancellationToken)
     -> Result<JobProgress, HostedJobError> {
-    if threads == 1 {
-        host.job_int4_semantic_source(model, config, request(job), limits,
-            PackedInt4Kernel::scalar(), reader, cancellation)
-    } else {
-        host.job_int4_semantic_source_with_threads(model, config, request(job), limits,
-            PackedInt4Kernel::scalar(), threads, reader, cancellation)
+    match (threads, prefill) {
+        (1, None) => host.job_int4_semantic_source(model, config, request(job), limits,
+            PackedInt4Kernel::scalar(), reader, cancellation),
+        (1, Some(prefill)) => host.job_int4_semantic_source_layer_major(model, config, request(job), limits,
+            PackedInt4Kernel::scalar(), prefill, reader, cancellation),
+        (_, None) => host.job_int4_semantic_source_with_threads(model, config, request(job), limits,
+            PackedInt4Kernel::scalar(), threads, reader, cancellation),
+        (_, Some(prefill)) => host.job_int4_semantic_source_layer_major_with_threads(model, config, request(job), limits,
+            PackedInt4Kernel::scalar(), threads, prefill, reader, cancellation),
     }
 }
 fn observed_reader(host: &NlpEngine, action: Action, cancellation: &CancellationToken)
@@ -117,14 +121,16 @@ fn source_semantic_jobs_retain_actual_inputs_and_all_claims_through_serial_and_t
     let baseline = host.resources().memory_snapshot();
     use DecodeCancellationKind::*;
     for answer in [false, true] {
+    for prefill in [None, Some(prefill(3))] {
     for threads in [1, 4] {
         for cause in [User, Timeout, Deadline, PollQuota, CostBudget, FailFast, RaceLost,
             ParentCancelled, ResourceUnavailable, Shutdown, LinkedExit] {
             let (config, job, limits) = fixture(answer);
-            let required = quote(&config, job, limits, JobInputMemory::CompletePopulation, None).unwrap();
+            let required = quote_with_prefill(&config, job, limits, JobInputMemory::CompletePopulation,
+                (threads > 1).then_some(threads), prefill).unwrap();
             let stop = CancellationToken::default(); stop.cancel(cause);
             let (reader, observed) = observed_reader(&host, Action::Never, &stop);
-            let error = execute(&host, &model, config, job, limits, threads, reader, stop).err().unwrap();
+            let error = execute(&host, &model, config, job, limits, threads, prefill, reader, stop).err().unwrap();
             let HostedJobError::Host(HostedError::Stopped { stop, .. }) = error
                 else { panic!("semantic job pre-cancellation lost its original cause"); };
             assert_eq!(stop.kind, cause);
@@ -140,10 +146,11 @@ fn source_semantic_jobs_retain_actual_inputs_and_all_claims_through_serial_and_t
         }
         for action in [Action::Cancel(Deadline), Action::Panic, Action::Malformed] {
             let (config, job, limits) = fixture(answer);
-            let required = quote(&config, job, limits, JobInputMemory::CompletePopulation, None).unwrap();
+            let required = quote_with_prefill(&config, job, limits, JobInputMemory::CompletePopulation,
+                (threads > 1).then_some(threads), prefill).unwrap();
             let stop = CancellationToken::default();
             let (reader, observed) = observed_reader(&host, action, &stop);
-            let error = execute(&host, &model, config, job, limits, threads, reader, stop).err().unwrap();
+            let error = execute(&host, &model, config, job, limits, threads, prefill, reader, stop).err().unwrap();
             match action {
                 Action::Cancel(cause) => assert!(matches!(error,
                     HostedJobError::Host(HostedError::Stopped { stop, .. }) if stop.kind == cause)),
@@ -163,7 +170,7 @@ fn source_semantic_jobs_retain_actual_inputs_and_all_claims_through_serial_and_t
         }
         let (mut config, job, limits) = fixture(answer); config.options.experimental_opt_in = false;
         let stop = CancellationToken::default(); let (reader, observed) = observed_reader(&host, Action::Never, &stop);
-        assert!(matches!(execute(&host, &model, config, job, limits, threads, reader, stop),
+        assert!(matches!(execute(&host, &model, config, job, limits, threads, prefill, reader, stop),
             Err(HostedJobError::Host(HostedError::BatchSetup(_)))));
         assert_eq!(observed.reads.load(Ordering::SeqCst), 0);
         assert_eq!(observed.drops.load(Ordering::SeqCst), 1);
@@ -174,8 +181,8 @@ fn source_semantic_jobs_retain_actual_inputs_and_all_claims_through_serial_and_t
     // post-join finalizer, even though the processor/runner has already dropped.
     for threads in [1, 4] {
         let (config, job, limits) = fixture(answer);
-        let required = quote(&config, job, limits, JobInputMemory::CompletePopulation,
-            if threads == 1 { None } else { Some(threads) }).unwrap();
+        let required = quote_with_prefill(&config, job, limits, JobInputMemory::CompletePopulation,
+            (threads > 1).then_some(threads), prefill).unwrap();
         let lease = host.resources().acquire_lease();
         let owners = Arc::new(JobOwners {
             _input: Pending::reserve(&lease, MemoryClass::JobBuffers, required.input_bytes).unwrap().commit().unwrap(),
@@ -189,7 +196,7 @@ fn source_semantic_jobs_retain_actual_inputs_and_all_claims_through_serial_and_t
         let execution = JobExecution { input: JobInput { config, request: Some(request),
             vocabulary: None, compiler: None, population: None,
             reader: Cursor::new(b"{\"id\":\"retained-owner\",\"text\":\"private source\"}\n".to_vec()) },
-            limits, required, owners };
+            limits, required, prefill, owners };
         let model = model.clone();
         let completed = if threads == 1 {
             dispatch::run(&host, limits.native.run, CancellationToken::default(), move |control| {
@@ -197,8 +204,8 @@ fn source_semantic_jobs_retain_actual_inputs_and_all_claims_through_serial_and_t
                 finish_retained_assets(pending, control)
             })
         } else {
-            dispatch::run_int4_team_with_finalize(&host, limits.native.run, CancellationToken::default(),
-                model, threads, PackedInt4Kernel::scalar(), move |weights, control, team|
+            dispatch::run_int4_prefill_team_with_finalize(&host, limits.native.run, CancellationToken::default(),
+                model, threads, PackedInt4Kernel::scalar(), prefill.map_or(1, |limits| limits.max_batch_rows), move |weights, control, team|
                     Ok(execution.run(weights, PackedInt4Kernel::scalar(), Some(team), control)),
                 finish_retained_assets)
         };
@@ -208,12 +215,13 @@ fn source_semantic_jobs_retain_actual_inputs_and_all_claims_through_serial_and_t
     for checkpoints in [2, 3] {
         let (config, job, mut limits) = fixture(answer); limits.native.run.max_checkpoints = checkpoints;
         let stop = CancellationToken::default(); let (reader, observed) = observed_reader(&host, Action::Never, &stop);
-        assert!(matches!(execute(&host, &model, config, job, limits, 4, reader, stop),
+        assert!(matches!(execute(&host, &model, config, job, limits, 4, prefill, reader, stop),
             Err(HostedJobError::Host(HostedError::Stopped { stop, .. })) if stop.kind == PollQuota));
         assert_eq!(observed.reads.load(Ordering::SeqCst), 0);
         assert_eq!(observed.drops.load(Ordering::SeqCst), 1);
         assert_eq!(observed.active_at_drop.load(Ordering::SeqCst), 0);
         drained(&host, &baseline);
+    }
     }
     }
     drop(model); drained(&host, &idle);

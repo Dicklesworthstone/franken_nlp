@@ -52,6 +52,19 @@ pub fn int4_source_semantic_job_requirements(width: usize, source: TaskBudget,
     encoding: &UntrustedEncoding, work: Int4SemanticSourceBatchLimits, limits: JobHostLimits,
     job: JobLimits, population: JobInputMemory, compute_threads: Option<usize>)
     -> Result<Int4SourceSemanticJobRequirements, HostedJobError> {
+    int4_source_semantic_job_requirements_with_prefill(width, source, options, judge_planning,
+        input, encoding, work, limits, job, population, compute_threads, None)
+}
+
+/// Add one coordinator prompt workspace and the fixed team's admitted batch
+/// capacity to the complete retained-job peak. Both are physical resources;
+/// neither replaces private preparation, durable work or complete output.
+#[allow(clippy::too_many_arguments)]
+pub fn int4_source_semantic_job_requirements_with_prefill(width: usize, source: TaskBudget,
+    options: &Int4SourceSemanticOptions, judge_planning: JudgeLimits, input: SourceSemanticInputFacts,
+    encoding: &UntrustedEncoding, work: Int4SemanticSourceBatchLimits, limits: JobHostLimits,
+    job: JobLimits, population: JobInputMemory, compute_threads: Option<usize>,
+    prefill: Option<Int4PrefillLimits>) -> Result<Int4SourceSemanticJobRequirements, HostedJobError> {
     options.validate().map_err(task_error)?;
     work.validate_item(options.max_model_work).map_err(HostedError::BatchSetup)?;
     let job_buffers = limits.required_buffer_bytes_for_input(job, population)?;
@@ -65,8 +78,8 @@ pub fn int4_source_semantic_job_requirements(width: usize, source: TaskBudget,
         || input.question_bytes > job.max_input_bytes_per_item {
         return Err(HostedError::Limits("semantic source job complete record input ceiling").into());
     }
-    let semantic = semantic_host(limits, work).requirements_with_encoding(width, source,
-        options.judge_budget, options.limits, judge_planning, input, encoding)?;
+    let semantic = semantic_host(limits, work).requirements_with_schedule(width, source,
+        options.judge_budget, options.limits, judge_planning, input, encoding, prefill)?;
     // Replace only the base preparation charge. Population/index/parser, IO,
     // journal and result serialization all retain their independent owners.
     let staging = job_buffers.checked_sub(limits.preparation_reserve_bytes)
@@ -77,7 +90,8 @@ pub fn int4_source_semantic_job_requirements(width: usize, source: TaskBudget,
         preparation_bytes, input_bytes: sum(&[staging, preparation_bytes])?,
         output_reservation_bytes: semantic.output_bytes,
         team_workspace_bytes: compute_threads.map(|threads|
-            int4_task_team_workspace_bytes(threads, width)).transpose()?.unwrap_or(0),
+            int4_chat_prefill_team_workspace_bytes(threads, width,
+                prefill.map_or(1, |schedule| schedule.max_batch_rows))).transpose()?.unwrap_or(0),
     };
     required.total_bytes()?;
     Ok(required)
@@ -136,6 +150,7 @@ struct JobExecution<R> {
     input: JobInput<R>,
     limits: JobHostLimits,
     required: Int4SourceSemanticJobRequirements,
+    prefill: Option<Int4PrefillLimits>,
     owners: Arc<JobOwners>,
 }
 struct DeferredSourceSemanticJob<R> {
@@ -171,7 +186,20 @@ impl NlpEngine {
         limits: JobHostLimits, kernel: PackedInt4Kernel, reader: R, cancellation: CancellationToken)
         -> Result<JobProgress, HostedJobError>
     where R: BufRead + Send + 'static {
-        self.run_int4_source_semantic_job(model, config, request, limits, kernel, None, reader, cancellation)
+        self.run_int4_source_semantic_job(model, config, request, limits, kernel, None, None, reader, cancellation)
+    }
+
+    /// Admit bounded prompt morsels once for source generation and all full
+    /// original-source reviews across every pending item. Prompt width affects
+    /// physical storage only: authenticated recipe, attempts and work are fixed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn job_int4_semantic_source_layer_major<R>(&self, model: &ResidentInt4,
+        config: Int4SemanticSourceJobConfig, request: SourceJobRequest,
+        limits: JobHostLimits, kernel: PackedInt4Kernel, prefill: Int4PrefillLimits,
+        reader: R, cancellation: CancellationToken) -> Result<JobProgress, HostedJobError>
+    where R: BufRead + Send + 'static {
+        self.run_int4_source_semantic_job(model, config, request, limits, kernel,
+            None, Some(prefill), reader, cancellation)
     }
 
     /// One admitted output-row team spans source generation, every statement review,
@@ -185,13 +213,29 @@ impl NlpEngine {
         reader: R, cancellation: CancellationToken) -> Result<JobProgress, HostedJobError>
     where R: BufRead + Send + 'static {
         self.run_int4_source_semantic_job(model, config, request, limits, kernel,
-            Some(compute_threads), reader, cancellation)
+            Some(compute_threads), None, reader, cancellation)
+    }
+
+    /// Keep one fixed batch-capable team through every pending source task,
+    /// complete-statement review and durable acknowledgement. Prompt and worker
+    /// widths may change on resume only after fresh aggregate admission; they
+    /// never reset persisted attempts or any native/mask lifetime work axis.
+    #[allow(clippy::too_many_arguments)]
+    pub fn job_int4_semantic_source_layer_major_with_threads<R>(&self, model: &ResidentInt4,
+        config: Int4SemanticSourceJobConfig, request: SourceJobRequest,
+        limits: JobHostLimits, kernel: PackedInt4Kernel, compute_threads: usize,
+        prefill: Int4PrefillLimits, reader: R, cancellation: CancellationToken)
+        -> Result<JobProgress, HostedJobError>
+    where R: BufRead + Send + 'static {
+        self.run_int4_source_semantic_job(model, config, request, limits, kernel,
+            Some(compute_threads), Some(prefill), reader, cancellation)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn run_int4_source_semantic_job<R>(&self, model: &ResidentInt4, config: Int4SemanticSourceJobConfig,
         request: SourceJobRequest, limits: JobHostLimits, kernel: PackedInt4Kernel,
-        threads: Option<usize>, reader: R, cancellation: CancellationToken) -> Result<JobProgress, HostedJobError>
+        threads: Option<usize>, prefill: Option<Int4PrefillLimits>, reader: R,
+        cancellation: CancellationToken) -> Result<JobProgress, HostedJobError>
     where R: BufRead + Send + 'static {
         match threads {
             None => dispatch::preflight(self, limits.native.run)?,
@@ -199,9 +243,9 @@ impl NlpEngine {
         }
         if !Arc::ptr_eq(self.resources(), model.resources()) { return Err(HostedError::ResourceDomain.into()); }
         let facts = input_ceiling(&config, limits, request.limits)?;
-        let required = int4_source_semantic_job_requirements(model.model_identity().group_width(),
+        let required = int4_source_semantic_job_requirements_with_prefill(model.model_identity().group_width(),
             config.task.budget(), &config.options, config.judge_planning, facts, &config.encoding,
-            config.work, limits, request.limits, request.mode.input_memory(), threads)?;
+            config.work, limits, request.limits, request.mode.input_memory(), threads, prefill)?;
         let lease = self.resources().acquire_lease();
         let input = Pending::reserve(&lease, MemoryClass::JobBuffers, required.input_bytes)?;
         let kv = Pending::reserve(&lease, MemoryClass::KvPages, required.native.kv_bytes)?;
@@ -211,7 +255,7 @@ impl NlpEngine {
             _scratch: scratch.commit()?, _output: output.commit()?, _lease: lease });
         let execution = JobExecution { input: JobInput { config, request: Some(request), vocabulary: None,
             compiler: None, population: None, reader },
-            limits, required, owners: Arc::clone(&owners) };
+            limits, required, prefill, owners: Arc::clone(&owners) };
         // A formation failure can discard the callback. The outer owner keeps
         // the actual reader/configuration and all claims until dispatch joins.
         let queued_owner = Arc::new(Mutex::new(Some(execution)));
@@ -221,8 +265,8 @@ impl NlpEngine {
             None => dispatch::run(self, limits.native.run, cancellation, move |control| {
                 take_execution(&queued)?.run(&model.inner.loaded.value, kernel, None, control).finish(control)
             }),
-            Some(width) => dispatch::run_int4_team_with_finalize(self, limits.native.run, cancellation,
-                model, width, kernel, move |weights, control, team|
+            Some(width) => dispatch::run_int4_prefill_team_with_finalize(self, limits.native.run, cancellation,
+                model, width, kernel, prefill.map_or(1, |schedule| schedule.max_batch_rows), move |weights, control, team|
                     Ok(take_execution(&queued)?.run(weights, kernel, Some(team), control)),
                 |pending, control| pending.finish(control)),
         };
@@ -236,7 +280,7 @@ impl<R: BufRead> JobExecution<R> {
     fn run<'weights>(self, weights: &'weights Int4ModelWeights, kernel: PackedInt4Kernel,
         projection: Option<&'weights mut (dyn Int4ProjectionExecutor + 'weights)>,
         control: &mut RunControl) -> DeferredSourceSemanticJob<R> {
-        let Self { mut input, limits, required, owners } = self;
+        let Self { mut input, limits, required, prefill, owners } = self;
         // Borrow the private input owner across all fallible setup and native
         // work, retaining it outside the unwind boundary for post-join disposal.
         let result = catch_unwind(AssertUnwindSafe(|| {
@@ -276,10 +320,13 @@ impl<R: BufRead> JobExecution<R> {
                 engine = engine.with_projection_executor(team).map_err(native_error)?;
             }
             let admission = SourceSemanticJobAdmission { model: weights.identity(), config: &input.config,
-                limits, job: request.limits, required, owners: &owners };
+                limits, job: request.limits, required, prefill, owners: &owners };
             let result = (|| {
-                let processor = Int4SemanticSourceJobProcessor::new(planner, &mut engine,
-                    &vocabulary, admission).map_err(JobRunError::Processor)?;
+                let processor = match prefill {
+                    None => Int4SemanticSourceJobProcessor::new(planner, &mut engine, &vocabulary, admission),
+                    Some(prefill) => Int4SemanticSourceJobProcessor::new_layer_major(planner, &mut engine,
+                        &vocabulary, admission, prefill),
+                }.map_err(JobRunError::Processor)?;
                 run_population(request, &population, processor, control)
             })();
             drop(engine); drop(population);
@@ -295,6 +342,7 @@ struct SourceSemanticJobAdmission<'a> {
     limits: JobHostLimits,
     job: JobLimits,
     required: Int4SourceSemanticJobRequirements,
+    prefill: Option<Int4PrefillLimits>,
     owners: &'a Arc<JobOwners>,
 }
 impl Int4SemanticSourceBatchAdmission for SourceSemanticJobAdmission<'_> {
@@ -305,13 +353,13 @@ impl Int4SemanticSourceBatchAdmission for SourceSemanticJobAdmission<'_> {
             constrained_int4::check_model(identity, self.model)
                 .map_err(|_| BatchItemFailure::fatal(BatchCode::Admission))?;
         }
-        check_request(self.model.group_width(), self.config, self.limits, self.job, self.required, &request)?;
+        check_request(self.model.group_width(), self.config, self.limits, self.job, self.required, self.prefill, &request)?;
         Ok((request.identity.clone(), Arc::clone(self.owners)))
     }
 }
 fn check_request(width: usize, config: &Int4SemanticSourceJobConfig,
     limits: JobHostLimits, job: JobLimits, required: Int4SourceSemanticJobRequirements,
-    request: &Int4SemanticSourceAdmission<'_>) -> Result<(), BatchItemFailure> {
+    prefill: Option<Int4PrefillLimits>, request: &Int4SemanticSourceAdmission<'_>) -> Result<(), BatchItemFailure> {
     let fail = || BatchItemFailure::fatal(BatchCode::Admission);
     for identity in [request.identity, request.judge_identity] {
         constrained_int4::check_profile(identity, width).map_err(|_| fail())?;
@@ -345,9 +393,9 @@ fn check_request(width: usize, config: &Int4SemanticSourceJobConfig,
         || request.max_result_bytes > job.max_result_bytes as u64 {
         return Err(BatchItemFailure::fatal(BatchCode::OutputLineLimit));
     }
-    let actual = semantic_host(limits, config.work).requirements_with_encoding(width,
+    let actual = semantic_host(limits, config.work).requirements_with_schedule(width,
         request.source_budget, request.judge_budget, request.semantic_limits,
-        request.judge_planning_limits, request.input_facts, request.input_encoding).map_err(|_| fail())?;
+        request.judge_planning_limits, request.input_facts, request.input_encoding, prefill).map_err(|_| fail())?;
     if actual.native != required.native || actual.native_workspace_bytes != required.workspace_bytes
         || preparation_with_recipe(actual.preparation_bytes).map_err(|_| fail())? > required.preparation_bytes
         || actual.output_bytes > required.output_reservation_bytes {

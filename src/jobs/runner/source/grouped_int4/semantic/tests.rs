@@ -288,3 +288,50 @@ fn summary_and_qa_payload_shape_and_whole_qa_input_are_checked_in_prepare() {
 }
 
 mod storage;
+
+#[test]
+fn physical_prompt_rows_preserve_the_exact_private_recipe_and_full_attempt_quote() {
+    let (weights, _) = projection_fixture(32); let controls = pinned_controls::pinned().unwrap();
+    let vocabulary = ExtractionVocabulary::pinned(controls.template_controls()).unwrap();
+    let memory = Int4MemoryRequirement::for_context(1024, 32).unwrap();
+    let mut engine = StrictInt4Engine::new(&weights, 1024, Int4MemoryBudget { max_kv_bytes: memory.kv_bytes,
+        max_rope_bytes: memory.rope_bytes, max_scratch_payload_bytes: memory.scratch_payload_bound }).unwrap();
+    for answer in [false, true] { for encoding in [UntrustedEncoding::ByteFallback, UntrustedEncoding::SafeBpeV1(compact())] {
+        let make = || { let mut config = config(answer); config.encoding = encoding.clone();
+            Int4SemanticSourceJobPlanner::for_model(weights.identity(), config).unwrap() };
+        let p = make(); let recipe = bounded_json(&p.recipe, SEMANTIC_SOURCE_JOB_RECIPE_BYTES).unwrap();
+        let mut serial = Int4SemanticSourceJobProcessor::new(p, &mut engine, &vocabulary, NeverAdmit).unwrap();
+        let item = serial.prepare_with_control(document(answer), &mut Continue).unwrap();
+        let work = serial.durable_work(&item).unwrap(); let planned = serial.planned_work(&item);
+        drop(serial);
+        for rows in [1, 3, 64] {
+            let schedule = Int4PrefillLimits { max_batch_rows: rows,
+                max_extra_scratch_bytes: Int4PrefillLimits::required_extra_scratch_bytes(rows).unwrap() };
+            let mut packed = Int4SemanticSourceJobProcessor::new_layer_major(make(), &mut engine,
+                &vocabulary, NeverAdmit, schedule).unwrap();
+            assert_eq!(bounded_json(packed.job_recipe(), SEMANTIC_SOURCE_JOB_RECIPE_BYTES).unwrap(), recipe);
+            let item = packed.prepare_with_control(document(answer), &mut Continue).unwrap();
+            assert_eq!(packed.durable_work(&item).unwrap(), work);
+            assert_eq!(packed.planned_work(&item), planned);
+            assert_eq!(packed.native.reserved_model_work(), Int4Work::default());
+            assert_eq!(packed.native.reserved_mask_visits(), 0);
+            drop(packed);
+            assert!(!engine.is_poisoned()); assert!(engine.kv_cache().all_slots_have_len(0));
+        }
+    } }
+}
+
+#[test]
+fn invalid_prompt_geometry_refuses_without_mutating_retained_native_state() {
+    let (weights, _) = projection_fixture(32); let controls = pinned_controls::pinned().unwrap();
+    let vocabulary = ExtractionVocabulary::pinned(controls.template_controls()).unwrap();
+    let memory = Int4MemoryRequirement::for_context(1024, 32).unwrap();
+    let mut engine = StrictInt4Engine::new(&weights, 1024, Int4MemoryBudget { max_kv_bytes: memory.kv_bytes,
+        max_rope_bytes: memory.rope_bytes, max_scratch_payload_bytes: memory.scratch_payload_bound }).unwrap();
+    for (rows, bytes) in [(0, u64::MAX), (65, u64::MAX),
+        (3, Int4PrefillLimits::required_extra_scratch_bytes(3).unwrap() - 1)] {
+        assert!(Int4SemanticSourceJobProcessor::new_layer_major(planner(false), &mut engine,
+            &vocabulary, NeverAdmit, Int4PrefillLimits { max_batch_rows: rows, max_extra_scratch_bytes: bytes }).is_err());
+        assert!(!engine.is_poisoned()); assert!(engine.kv_cache().all_slots_have_len(0));
+    }
+}

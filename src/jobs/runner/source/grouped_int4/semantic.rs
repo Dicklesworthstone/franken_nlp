@@ -17,7 +17,8 @@ use crate::{
     jobs::{JobLimits, JobWork, manifest::bounded_json, runner::DurableBatchProcessor},
     native_engine::{decode::DecodeStepControl, generation::grouped_int4::bind_candidate_model,
         lmhead::scoring::ScoringLimits,
-        strict_int4::{Int4ModelIdentity, Int4Work, StrictInt4Engine, STRICT_INT4_EXECUTION}},
+        strict_int4::{Int4ModelIdentity, Int4Work, StrictInt4Engine, STRICT_INT4_EXECUTION,
+            prefill::Int4PrefillLimits}},
     tasks::{answer::{AnswerInputLimits, ANSWER_PASSAGE_LAYOUT_VERSION}, extract::ExtractionVocabulary,
         judge::{JudgeLimits, FAITHFULNESS_VERSION, JUDGE_PROMPT_VERSION,
             grouped_int4::{Int4JudgePlanner, INT4_JUDGE_EXECUTION}},
@@ -51,6 +52,9 @@ pub struct Int4SemanticSourceJobConfig {
 /// Private immutable recipe, never a deserialized executable. Serialization
 /// borrows its single configuration owner. Only the keyed commitment enters
 /// the job manifest, and both identities come from the actual model compilers.
+/// Physical prompt/worker widths are excluded, matching the ordinary INT4
+/// source job: they preserve each row's arithmetic, identities and full work
+/// debit. Hosted resume re-admits storage before touching protected job state.
 pub struct Int4SemanticSourceJobRecipe {
     config: Int4SemanticSourceJobConfig,
     source_identity: ExecutionIdentity,
@@ -269,8 +273,25 @@ pub struct Int4SemanticSourceJobProcessor<'e, 'w, 'v, A: Int4SemanticSourceBatch
 impl<'e, 'w, 'v, A: Int4SemanticSourceBatchAdmission> Int4SemanticSourceJobProcessor<'e, 'w, 'v, A> {
     pub fn new(planner: Int4SemanticSourceJobPlanner, engine: &'e mut StrictInt4Engine<'w>,
         vocabulary: &'v ExtractionVocabulary, admission: A) -> Result<Self, BatchFault> {
+        Self::scheduled(planner, engine, vocabulary, admission, None)
+    }
+    /// Reuse one bounded prompt schedule for source generation and every
+    /// complete-statement review. The authenticated recipe and six-axis
+    /// durable attempt quote remain unchanged when this physical width changes.
+    pub fn new_layer_major(planner: Int4SemanticSourceJobPlanner, engine: &'e mut StrictInt4Engine<'w>,
+        vocabulary: &'v ExtractionVocabulary, admission: A, prefill: Int4PrefillLimits)
+        -> Result<Self, BatchFault> {
+        Self::scheduled(planner, engine, vocabulary, admission, Some(prefill))
+    }
+    fn scheduled(planner: Int4SemanticSourceJobPlanner, engine: &'e mut StrictInt4Engine<'w>,
+        vocabulary: &'v ExtractionVocabulary, admission: A, prefill: Option<Int4PrefillLimits>)
+        -> Result<Self, BatchFault> {
         let Int4SemanticSourceJobPlanner { compiler, recipe } = planner;
-        let native = NativeInt4SemanticSourceBatch::new_shared(compiler, engine, vocabulary, admission)?;
+        let native = match prefill {
+            None => NativeInt4SemanticSourceBatch::new_shared(compiler, engine, vocabulary, admission),
+            Some(prefill) => NativeInt4SemanticSourceBatch::new_shared_layer_major(compiler, engine,
+                vocabulary, admission, prefill),
+        }?;
         Ok(Self { native, recipe })
     }
 }

@@ -31,12 +31,17 @@ fn drained(engine: &NlpEngine, baseline: &crate::MemorySnapshot) {
 #[allow(clippy::too_many_arguments)]
 fn execute<R: BufRead + Send + 'static>(engine: &NlpEngine, model: &ResidentInt4,
     config: Int4SemanticSourceJobConfig, request: SourceJobRequest, host: JobHostLimits,
-    threads: usize, reader: R, cancellation: CancellationToken) -> Result<JobProgress, HostedJobError> {
-    if threads == 1 {
-        engine.job_int4_semantic_source(model, config, request, host, PackedInt4Kernel::scalar(), reader, cancellation)
-    } else {
-        engine.job_int4_semantic_source_with_threads(model, config, request, host,
-            PackedInt4Kernel::scalar(), threads, reader, cancellation)
+    threads: usize, prefill: Option<Int4PrefillLimits>, reader: R, cancellation: CancellationToken)
+    -> Result<JobProgress, HostedJobError> {
+    match (threads, prefill) {
+        (1, None) => engine.job_int4_semantic_source(model, config, request, host,
+            PackedInt4Kernel::scalar(), reader, cancellation),
+        (1, Some(prefill)) => engine.job_int4_semantic_source_layer_major(model, config, request, host,
+            PackedInt4Kernel::scalar(), prefill, reader, cancellation),
+        (_, None) => engine.job_int4_semantic_source_with_threads(model, config, request, host,
+            PackedInt4Kernel::scalar(), threads, reader, cancellation),
+        (_, Some(prefill)) => engine.job_int4_semantic_source_layer_major_with_threads(model, config, request, host,
+            PackedInt4Kernel::scalar(), threads, prefill, reader, cancellation),
     }
 }
 fn complete_reviews(bytes: &[u8], answer: bool) -> u64 {
@@ -77,7 +82,7 @@ fn complete_reviews(bytes: &[u8], answer: bool) -> u64 {
 }
 
 #[test]
-#[ignore = "controller-only independent snapshot: summary/QA semantic jobs, serial/team byte/compact replay, recipe refusal and retained input"]
+#[ignore = "controller-only independent snapshot: summary/QA semantic jobs, serial/packed/team byte/compact replay, recipe refusal and retained input"]
 fn real_source_jobs_preserve_citations_reviews_and_spent_attempts_across_authenticated_resume() {
     assert!(crate::installed_process_resources().is_none(), "requires a fresh process");
     let snapshot = PathBuf::from(std::env::var("FNLP_INT4_PREFILL_SNAPSHOT").expect("explicit complete INT4 snapshot"));
@@ -159,12 +164,15 @@ fn real_source_jobs_preserve_citations_reviews_and_spent_attempts_across_authent
                 max_output_tokens: 16_384, max_pair_checks: 1 << 24, max_pair_bytes: 1 << 28 }))] {
             config.encoding = encoding;
             let mut expected = None;
-            for retained in [false, true] { for threads in [1, 4] {
-                let root = parent.join(format!("{answer}-{encoding_name}-{retained}-{threads}"));
+            for retained in [false, true] { for (threads, schedule) in [
+                (1, None), (1, Some(prefill(3))), (4, None), (4, Some(prefill(3))),
+            ] {
+                let rows = schedule.map_or(0, |limits| limits.max_batch_rows);
+                let root = parent.join(format!("{answer}-{encoding_name}-{retained}-{threads}-{rows}"));
                 fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
                 let mode = if retained { JobOpenMode::CreateRetainingInputs(retention) } else { JobOpenMode::Create };
                 let progress = execute(&engine, &model, config.clone(), request(&root, job, mode), host,
-                    threads, Cursor::new(input.to_vec()), CancellationToken::default()).unwrap();
+                    threads, schedule, Cursor::new(input.to_vec()), CancellationToken::default()).unwrap();
                 assert_eq!((progress.committed, progress.attempts), (2, 2)); assert!(progress.materialized);
                 assert_eq!(progress.reserved_work, JobWork::from_int4(
                     config.options.max_model_work.checked_add(config.options.max_model_work).unwrap(),
@@ -175,23 +183,24 @@ fn real_source_jobs_preserve_citations_reviews_and_spent_attempts_across_authent
                 else { expected = Some(bytes.clone()); }
                 drained(&engine, &baseline);
                 let next = if threads == 1 { 4 } else { 1 };
+                let next_prefill = Some(prefill(if schedule.is_none() { 1 } else { 64 }));
                 let mode = if retained { JobOpenMode::ResumeRetained { tail: TailPolicy::Refuse, retention } }
                     else { JobOpenMode::Resume(TailPolicy::Refuse) };
                 let replay = if retained {
-                    execute(&engine, &model, config.clone(), request(&root, job, mode), host, next,
+                    execute(&engine, &model, config.clone(), request(&root, job, mode), host, next, next_prefill,
                         NeverRead, CancellationToken::default())
                 } else {
-                    execute(&engine, &model, config.clone(), request(&root, job, mode), host, next,
+                    execute(&engine, &model, config.clone(), request(&root, job, mode), host, next, next_prefill,
                         Cursor::new(input.to_vec()), CancellationToken::default())
                 }.unwrap();
                 assert_eq!(replay, progress); assert_eq!(fs::read(root.join("materialized.ndjson")).unwrap(), bytes);
                 drained(&engine, &baseline);
                 let mut changed = config.clone(); changed.options.judge_policy.minimum_margin_milli += 1;
                 let altered = if retained {
-                    execute(&engine, &model, changed, request(&root, job, mode), host, next,
+                    execute(&engine, &model, changed, request(&root, job, mode), host, next, next_prefill,
                         NeverRead, CancellationToken::default())
                 } else {
-                    execute(&engine, &model, changed, request(&root, job, mode), host, next,
+                    execute(&engine, &model, changed, request(&root, job, mode), host, next, next_prefill,
                         Cursor::new(input.to_vec()), CancellationToken::default())
                 };
                 assert!(matches!(altered, Err(HostedJobError::Job(JobRunError::Storage(
@@ -200,7 +209,7 @@ fn real_source_jobs_preserve_citations_reviews_and_spent_attempts_across_authent
                 drained(&engine, &baseline);
                 let stop = CancellationToken::default(); stop.cancel(DecodeCancellationKind::ParentCancelled);
                 assert!(matches!(execute(&engine, &model, config.clone(), request(&root, job, mode),
-                    host, next, NeverRead, stop), Err(HostedJobError::Host(HostedError::Stopped { stop, .. }))
+                    host, next, next_prefill, NeverRead, stop), Err(HostedJobError::Host(HostedError::Stopped { stop, .. }))
                     if stop.kind == DecodeCancellationKind::ParentCancelled));
                 assert_eq!(fs::read(root.join("materialized.ndjson")).unwrap(), bytes);
                 drained(&engine, &baseline);

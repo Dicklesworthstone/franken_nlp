@@ -67,11 +67,19 @@ impl Int4SourceSemanticCorpusRequirements {
 }
 impl Int4SourceSemanticCorpusConfig {
     pub fn requirements(&self, width: usize) -> Result<Int4SourceSemanticCorpusRequirements, HostedError> {
-        self.requirements_for_schedule(width, None)
+        self.requirements_for_schedule(width, None, None)
     }
     pub fn requirements_with_threads(&self, width: usize, compute_threads: usize)
         -> Result<Int4SourceSemanticCorpusRequirements, HostedError> {
-        self.requirements_for_schedule(width, Some(compute_threads))
+        self.requirements_for_schedule(width, Some(compute_threads), None)
+    }
+    pub fn requirements_layer_major(&self, width: usize, prefill: Int4PrefillLimits)
+        -> Result<Int4SourceSemanticCorpusRequirements, HostedError> {
+        self.requirements_for_schedule(width, None, Some(prefill))
+    }
+    pub fn requirements_layer_major_with_threads(&self, width: usize, compute_threads: usize,
+        prefill: Int4PrefillLimits) -> Result<Int4SourceSemanticCorpusRequirements, HostedError> {
+        self.requirements_for_schedule(width, Some(compute_threads), Some(prefill))
     }
     fn input_ceiling(&self) -> Result<SourceSemanticInputFacts, HostedError> {
         self.task.validate_semantic(&self.options).map_err(HostedError::BatchSetup)?;
@@ -91,10 +99,10 @@ impl Int4SourceSemanticCorpusConfig {
             passage_count: if answer { self.planning.max_passages } else { 0 },
         })
     }
-    fn requirements_for_schedule(&self, width: usize, threads: Option<usize>)
+    fn requirements_for_schedule(&self, width: usize, threads: Option<usize>, prefill: Option<Int4PrefillLimits>)
         -> Result<Int4SourceSemanticCorpusRequirements, HostedError> {
-        int4_source_semantic_corpus_requirements(width, self.task.budget(), &self.options,
-            self.judge_planning, self.input_ceiling()?, &self.encoding, self.work, self.limits, threads)
+        int4_source_semantic_corpus_requirements_with_prefill(width, self.task.budget(), &self.options,
+            self.judge_planning, self.input_ceiling()?, &self.encoding, self.work, self.limits, threads, prefill)
     }
 }
 
@@ -108,6 +116,19 @@ pub fn int4_source_semantic_corpus_requirements(width: usize, source: TaskBudget
     encoding: &UntrustedEncoding, work: Int4SemanticSourceBatchLimits,
     limits: CorpusLimits, compute_threads: Option<usize>)
     -> Result<Int4SourceSemanticCorpusRequirements, HostedError> {
+    int4_source_semantic_corpus_requirements_with_prefill(width, source, options, judge_planning,
+        input, encoding, work, limits, compute_threads, None)
+}
+
+/// The coordinator's peak prompt storage is reserved once across generation,
+/// all reviews and all records. Worker activation capacity is charged
+/// separately at the same fixed row ceiling; no flush renews either charge.
+#[allow(clippy::too_many_arguments)]
+pub fn int4_source_semantic_corpus_requirements_with_prefill(width: usize, source: TaskBudget,
+    options: &Int4SourceSemanticOptions, judge_planning: JudgeLimits, input: SourceSemanticInputFacts,
+    encoding: &UntrustedEncoding, work: Int4SemanticSourceBatchLimits,
+    limits: CorpusLimits, compute_threads: Option<usize>, prefill: Option<Int4PrefillLimits>)
+    -> Result<Int4SourceSemanticCorpusRequirements, HostedError> {
     work.validate_item(options.max_model_work).map_err(HostedError::BatchSetup)?;
     options.validate().map_err(task_error)?;
     if options.limits.max_output_bytes > limits.transport.max_output_line_bytes as u64
@@ -116,12 +137,13 @@ pub fn int4_source_semantic_corpus_requirements(width: usize, source: TaskBudget
         return Err(HostedError::Limits("semantic source corpus document and run ceilings"));
     }
     let transport = limits.reservation_bytes()?;
-    let required = semantic_host(work, limits).requirements_with_encoding(width, source,
-        options.judge_budget, options.limits, judge_planning, input, encoding)?;
+    let required = semantic_host(work, limits).requirements_with_schedule(width, source,
+        options.judge_budget, options.limits, judge_planning, input, encoding, prefill)?;
     let staging = transport.checked_sub(limits.preparation_reserve_bytes)
         .ok_or(HostedError::Limits("semantic source corpus shared preparation arithmetic"))?;
+    let rows = prefill.map_or(1, |limits| limits.max_batch_rows);
     let team_workspace_bytes = compute_threads.map(|threads|
-        int4_task_team_workspace_bytes(threads, width)).transpose()?.unwrap_or(0);
+        int4_chat_prefill_team_workspace_bytes(threads, width, rows)).transpose()?.unwrap_or(0);
     let quote = Int4SourceSemanticCorpusRequirements {
         native: required.native, workspace_bytes: required.native_workspace_bytes,
         preparation_bytes: required.preparation_bytes,
@@ -160,6 +182,7 @@ struct StreamOwners {
 struct StreamExecution<R, W> {
     input: StreamInput<R, W>,
     required: Int4SourceSemanticCorpusRequirements,
+    prefill: Option<Int4PrefillLimits>,
     owners: Arc<StreamOwners>,
 }
 struct DeferredSourceSemanticStream<R, W> {
@@ -182,7 +205,18 @@ impl NlpEngine {
         config: Int4SourceSemanticCorpusConfig, kernel: PackedInt4Kernel,
         reader: R, writer: W, cancellation: CancellationToken) -> Result<BatchSummary, HostedError>
     where R: BufRead + Send + 'static, W: Write + Send + 'static {
-        self.run_int4_source_semantic_corpus(model, config, kernel, None, reader, writer, cancellation)
+        self.run_int4_source_semantic_corpus(model, config, kernel, None, None, reader, writer, cancellation)
+    }
+
+    /// Run bounded layer-major prompts for source generation and every
+    /// complete-statement review, reusing one native engine and peak storage
+    /// reservation throughout the stream. Records keep their exact policies.
+    #[allow(clippy::too_many_arguments)]
+    pub fn batch_int4_semantic_source_layer_major<R, W>(&self, model: &ResidentInt4,
+        config: Int4SourceSemanticCorpusConfig, kernel: PackedInt4Kernel, prefill: Int4PrefillLimits,
+        reader: R, writer: W, cancellation: CancellationToken) -> Result<BatchSummary, HostedError>
+    where R: BufRead + Send + 'static, W: Write + Send + 'static {
+        self.run_int4_source_semantic_corpus(model, config, kernel, None, Some(prefill), reader, writer, cancellation)
     }
 
     /// One fixed numerical team spans source generation and every complete
@@ -194,13 +228,28 @@ impl NlpEngine {
         config: Int4SourceSemanticCorpusConfig, kernel: PackedInt4Kernel, compute_threads: usize,
         reader: R, writer: W, cancellation: CancellationToken) -> Result<BatchSummary, HostedError>
     where R: BufRead + Send + 'static, W: Write + Send + 'static {
-        self.run_int4_source_semantic_corpus(model, config, kernel, Some(compute_threads), reader, writer, cancellation)
+        self.run_int4_source_semantic_corpus(model, config, kernel, Some(compute_threads), None, reader, writer, cancellation)
+    }
+
+    /// One fixed team serves every bounded prompt morsel, generated token and
+    /// review head across all records. Native/mask work remains cumulative;
+    /// the complete-document tokenizer allowance is shared by source and
+    /// reviews. Final publication follows physical join under the same stop.
+    #[allow(clippy::too_many_arguments)]
+    pub fn batch_int4_semantic_source_layer_major_with_threads<R, W>(&self, model: &ResidentInt4,
+        config: Int4SourceSemanticCorpusConfig, kernel: PackedInt4Kernel, compute_threads: usize,
+        prefill: Int4PrefillLimits, reader: R, writer: W, cancellation: CancellationToken)
+        -> Result<BatchSummary, HostedError>
+    where R: BufRead + Send + 'static, W: Write + Send + 'static {
+        self.run_int4_source_semantic_corpus(model, config, kernel, Some(compute_threads), Some(prefill),
+            reader, writer, cancellation)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn run_int4_source_semantic_corpus<R, W>(&self, model: &ResidentInt4,
         config: Int4SourceSemanticCorpusConfig, kernel: PackedInt4Kernel, threads: Option<usize>,
-        reader: R, writer: W, cancellation: CancellationToken) -> Result<BatchSummary, HostedError>
+        prefill: Option<Int4PrefillLimits>, reader: R, writer: W, cancellation: CancellationToken)
+        -> Result<BatchSummary, HostedError>
     where R: BufRead + Send + 'static, W: Write + Send + 'static {
         let run = config.limits.native.run;
         match threads {
@@ -208,7 +257,8 @@ impl NlpEngine {
             Some(width) => dispatch::preflight_int4_team(self, run, width)?,
         }
         if !Arc::ptr_eq(self.resources(), model.resources()) { return Err(HostedError::ResourceDomain); }
-        let required = config.requirements_for_schedule(model.model_identity().group_width(), threads)?;
+        let required = config.requirements_for_schedule(model.model_identity().group_width(), threads, prefill)?;
+        let max_batch_rows = prefill.map_or(1, |limits| limits.max_batch_rows);
         let lease = self.resources().acquire_lease();
         let input = Pending::reserve(&lease, MemoryClass::JobBuffers, required.input_bytes)?;
         let kv = Pending::reserve(&lease, MemoryClass::KvPages, required.native.kv_bytes)?;
@@ -217,7 +267,7 @@ impl NlpEngine {
         let owners = Arc::new(StreamOwners { _input: input.commit()?, _kv: kv.commit()?,
             _scratch: scratch.commit()?, _output: output.commit()?, _lease: lease });
         let execution = StreamExecution {
-            input: StreamInput { config, resident: None, reader, writer }, required, owners: Arc::clone(&owners),
+            input: StreamInput { config, resident: None, reader, writer }, required, prefill, owners: Arc::clone(&owners),
         };
         // Formation may discard its callback before joining children. Keep the
         // actual input alive until the dispatcher's physical-completion handoff.
@@ -231,8 +281,8 @@ impl NlpEngine {
                 drop(model); drop(owners);
                 result
             }),
-            Some(width) => dispatch::run_int4_team_with_finalize(self, run, cancellation,
-                model, width, kernel, move |weights, control, team| {
+            Some(width) => dispatch::run_int4_prefill_team_with_finalize(self, run, cancellation,
+                model, width, kernel, max_batch_rows, move |weights, control, team| {
                     Ok(take_execution(&queued)?.run(weights, kernel, Some(team), control))
                 }, move |pending, control| {
                     let result = pending.publish(control);
@@ -249,7 +299,7 @@ impl<R: BufRead, W: Write> StreamExecution<R, W> {
     fn run<'weights>(self, weights: &'weights Int4ModelWeights, kernel: PackedInt4Kernel,
         projection: Option<&'weights mut (dyn Int4ProjectionExecutor + 'weights)>,
         control: &mut RunControl) -> DeferredSourceSemanticStream<R, W> {
-        let Self { mut input, required, owners } = self;
+        let Self { mut input, required, prefill, owners } = self;
         // Actual IO/configuration and resident assets stay outside unwinding.
         // Their owners return for disposal after the numerical workers join.
         let completion = catch_unwind(AssertUnwindSafe(|| {
@@ -284,10 +334,13 @@ impl<R: BufRead, W: Write> StreamExecution<R, W> {
             if let Some(team) = projection {
                 engine = engine.with_projection_executor(team).map_err(native_error)?;
             }
-            let admission = SemanticAdmission { model: weights.identity(), config, required, owners: &owners };
+            let admission = SemanticAdmission { model: weights.identity(), config, required, prefill, owners: &owners };
             let result = {
-                let mut processor = NativeInt4SemanticSourceBatch::new(planner, &mut engine,
-                    &vocabulary, admission).map_err(HostedError::BatchSetup)?;
+                let mut processor = match prefill {
+                    None => NativeInt4SemanticSourceBatch::new(planner, &mut engine, &vocabulary, admission),
+                    Some(prefill) => NativeInt4SemanticSourceBatch::new_layer_major(planner, &mut engine,
+                        &vocabulary, admission, prefill),
+                }.map_err(HostedError::BatchSetup)?;
                 stream::deferred::run_ndjson_deferred(&mut input.reader, &mut input.writer,
                     &mut processor, config.limits.transport, control).map_err(HostedError::Batch)
             };
@@ -330,6 +383,7 @@ struct SemanticAdmission<'a> {
     model: &'a Int4ModelIdentity,
     config: &'a Int4SourceSemanticCorpusConfig,
     required: Int4SourceSemanticCorpusRequirements,
+    prefill: Option<Int4PrefillLimits>,
     owners: &'a Arc<StreamOwners>,
 }
 impl Int4SemanticSourceBatchAdmission for SemanticAdmission<'_> {
@@ -340,12 +394,13 @@ impl Int4SemanticSourceBatchAdmission for SemanticAdmission<'_> {
             constrained_int4::check_model(identity, self.model)
                 .map_err(|_| BatchItemFailure::fatal(BatchCode::Admission))?;
         }
-        check_request(self.model.group_width(), self.config, self.required, &request)?;
+        check_request(self.model.group_width(), self.config, self.required, self.prefill, &request)?;
         Ok((request.identity.clone(), Arc::clone(self.owners)))
     }
 }
 fn check_request(width: usize, config: &Int4SourceSemanticCorpusConfig,
-    required: Int4SourceSemanticCorpusRequirements, request: &Int4SemanticSourceAdmission<'_>)
+    required: Int4SourceSemanticCorpusRequirements, prefill: Option<Int4PrefillLimits>,
+    request: &Int4SemanticSourceAdmission<'_>)
     -> Result<(), BatchItemFailure> {
     let fail = || BatchItemFailure::fatal(BatchCode::Admission);
     for identity in [request.identity, request.judge_identity] {
@@ -377,9 +432,9 @@ fn check_request(width: usize, config: &Int4SourceSemanticCorpusConfig,
     if request.max_result_bytes != config.options.limits.max_output_bytes {
         return Err(BatchItemFailure::fatal(BatchCode::OutputLineLimit));
     }
-    let actual = semantic_host(config.work, config.limits).requirements_with_encoding(width,
+    let actual = semantic_host(config.work, config.limits).requirements_with_schedule(width,
         request.source_budget, request.judge_budget, request.semantic_limits,
-        request.judge_planning_limits, request.input_facts, request.input_encoding).map_err(|_| fail())?;
+        request.judge_planning_limits, request.input_facts, request.input_encoding, prefill).map_err(|_| fail())?;
     if actual.native != required.native || actual.native_workspace_bytes != required.workspace_bytes
         || actual.preparation_bytes > required.preparation_bytes
         || actual.output_bytes > required.output_reservation_bytes {

@@ -13,7 +13,8 @@ use crate::{
     execution_identity::{ExecutionIdentity, Sha256Digest},
     grammar::{mask::MaskWorkLimits, runtime::JsonValidationSchema},
     native_engine::{constrained_int4, decode::DecodeStepControl,
-        strict_int4::{Int4MemoryRequirement, Int4Work, StrictInt4Engine, STRICT_INT4_PROFILE}},
+        strict_int4::{Int4MemoryRequirement, Int4Work, StrictInt4Engine, STRICT_INT4_PROFILE,
+            prefill::Int4PrefillLimits}},
     tasks::{BuiltInTask, answer::{AnswerOptions, AnswerPassage},
         extract::{ExtractionVocabulary, semantic::grouped_int4::Int4SemanticEncoding},
         ir::{PlanContext, TaskBudget}, judge::{JudgeError, JudgeLimits,
@@ -231,12 +232,31 @@ impl<'p, 'e, 'w, 'v, A: Int4SemanticSourceBatchAdmission> NativeInt4SemanticSour
         vocabulary: &'v ExtractionVocabulary, admission: A) -> Result<Self, BatchFault> {
         Self::new_shared(Arc::new(compiler), engine, vocabulary, admission)
     }
+    /// One fixed physical prompt schedule covers source generation and every
+    /// complete-statement review in all records. It never changes the sealed
+    /// compiler, per-document encoding policy or cumulative native/mask work.
+    pub fn new_layer_major(compiler: Int4SemanticSourceBatchPlanner<'p>, engine: &'e mut StrictInt4Engine<'w>,
+        vocabulary: &'v ExtractionVocabulary, admission: A, prefill: Int4PrefillLimits)
+        -> Result<Self, BatchFault> {
+        Self::new_shared_layer_major(Arc::new(compiler), engine, vocabulary, admission, prefill)
+    }
     /// Retain the actual compiler assets until the embedding invocation has
     /// physically joined its workers; each processor still owns fresh native
     /// state, work counters and sealed prepared records.
     pub fn new_shared(compiler: Arc<Int4SemanticSourceBatchPlanner<'p>>, engine: &'e mut StrictInt4Engine<'w>,
         vocabulary: &'v ExtractionVocabulary, admission: A) -> Result<Self, BatchFault> {
+        Self::scheduled(compiler, engine, vocabulary, admission, None)
+    }
+    pub fn new_shared_layer_major(compiler: Arc<Int4SemanticSourceBatchPlanner<'p>>,
+        engine: &'e mut StrictInt4Engine<'w>, vocabulary: &'v ExtractionVocabulary, admission: A,
+        prefill: Int4PrefillLimits) -> Result<Self, BatchFault> {
+        Self::scheduled(compiler, engine, vocabulary, admission, Some(prefill))
+    }
+    fn scheduled(compiler: Arc<Int4SemanticSourceBatchPlanner<'p>>, engine: &'e mut StrictInt4Engine<'w>,
+        vocabulary: &'v ExtractionVocabulary, admission: A, prefill: Option<Int4PrefillLimits>)
+        -> Result<Self, BatchFault> {
         compiler.limits.validate_item(compiler.options.max_model_work)?;
+        if let Some(prefill) = prefill { prefill.validate().map_err(|_| BatchCode::InvalidLimits)?; }
         if !clean(engine) || compiler.group_width() != engine.model_identity().group_width() {
             return Err(BatchCode::InvalidExecution.into());
         }
@@ -244,7 +264,7 @@ impl<'p, 'e, 'w, 'v, A: Int4SemanticSourceBatchAdmission> NativeInt4SemanticSour
             constrained_int4::check_model(identity, engine.model_identity()).map_err(|_| BatchCode::Admission)?;
         }
         let run = RunState::new(compiler.limits);
-        Ok(Self { compiler, driver: NativeDriver { engine, vocabulary }, admission, run })
+        Ok(Self { compiler, driver: NativeDriver { engine, vocabulary, prefill }, admission, run })
     }
     pub fn reserved_model_work(&self) -> Int4Work { self.run.reserved }
     pub fn reserved_mask_visits(&self) -> u64 { self.run.masks }
@@ -402,15 +422,22 @@ trait Driver<P: Plan> {
     fn execute<C: DecodeStepControl>(&mut self, prepared: P, masks: ExtractionMaskBudget, control: &mut C)
         -> Result<P::Output, BatchItemFailure>;
 }
-struct NativeDriver<'e, 'w, 'v> { engine: &'e mut StrictInt4Engine<'w>, vocabulary: &'v ExtractionVocabulary }
+struct NativeDriver<'e, 'w, 'v> {
+    engine: &'e mut StrictInt4Engine<'w>, vocabulary: &'v ExtractionVocabulary,
+    prefill: Option<Int4PrefillLimits>,
+}
 impl Driver<PreparedInt4SourceSemantic> for NativeDriver<'_, '_, '_> {
     fn clean(&self) -> bool { clean(self.engine) }
     fn capacity(&self) -> usize { self.engine.kv_cache().capacity_positions() }
     fn group_width(&self) -> usize { self.engine.model_identity().group_width() }
     fn execute<C: DecodeStepControl>(&mut self, prepared: PreparedInt4SourceSemantic,
         masks: ExtractionMaskBudget, control: &mut C) -> Result<Int4SourceSemanticRun, BatchItemFailure> {
-        prepared.execute_with_control(self.engine, self.vocabulary, masks.per_mask, masks.max_visits_per_item, control)
-            .map_err(execution_failure)
+        match self.prefill {
+            None => prepared.execute_with_control(self.engine, self.vocabulary,
+                masks.per_mask, masks.max_visits_per_item, control),
+            Some(prefill) => prepared.execute_layer_major_with_control(self.engine, self.vocabulary,
+                masks.per_mask, masks.max_visits_per_item, prefill, control),
+        }.map_err(execution_failure)
     }
 }
 fn preflight<P: Plan, D: Driver<P>>(plan: &P, driver: &D, limits: Int4SemanticSourceBatchLimits)

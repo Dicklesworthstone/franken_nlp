@@ -77,6 +77,17 @@ fn quote(config: &Int4SemanticSourceJobConfig, job: JobLimits, host: JobHostLimi
         config.judge_planning, input_ceiling(config, host, job)?, &config.encoding,
         config.work, host, job, input, threads)
 }
+fn prefill(rows: usize) -> Int4PrefillLimits {
+    Int4PrefillLimits { max_batch_rows: rows,
+        max_extra_scratch_bytes: Int4PrefillLimits::required_extra_scratch_bytes(rows).unwrap() }
+}
+fn quote_with_prefill(config: &Int4SemanticSourceJobConfig, job: JobLimits, host: JobHostLimits,
+    input: JobInputMemory, threads: Option<usize>, prefill: Option<Int4PrefillLimits>)
+    -> Result<Int4SourceSemanticJobRequirements, HostedJobError> {
+    int4_source_semantic_job_requirements_with_prefill(WIDTH, config.task.budget(), &config.options,
+        config.judge_planning, input_ceiling(config, host, job)?, &config.encoding,
+        config.work, host, job, input, threads, prefill)
+}
 fn base(config: &Int4SemanticSourceJobConfig, job: JobLimits, host: JobHostLimits)
     -> Int4SourceSemanticHostRequirements {
     semantic_host(host, config.work).requirements_with_encoding(WIDTH, config.task.budget(),
@@ -289,7 +300,7 @@ fn dynamic_source_and_combined_review_cannot_exceed_or_change_the_admitted_job_o
             semantic_limits: config.options.limits, judge_planning_limits: config.judge_planning,
             input_facts: input_ceiling(&config, host, job).unwrap(), input_encoding: &config.encoding,
         };
-        check_request(WIDTH, &config, host, job, required, &make()).unwrap();
+        check_request(WIDTH, &config, host, job, required, None, &make()).unwrap();
         for axis in 0..19 {
             let mut request = make();
             match axis {
@@ -313,24 +324,24 @@ fn dynamic_source_and_combined_review_cannot_exceed_or_change_the_admitted_job_o
                 17 => request.input_facts.passage_count += 1,
                 _ => request.input_facts.passage_count = if answer { 0 } else { 1 },
             }
-            assert!(check_request(WIDTH, &config, host, job, required, &request).unwrap_err().stop,
+            assert!(check_request(WIDTH, &config, host, job, required, None, &request).unwrap_err().stop,
                 "admission axis {axis}");
         }
         for axis in 0..3 {
             let mut short = required;
             match axis { 0 => short.preparation_bytes -= 1, 1 => short.workspace_bytes -= 1,
                 _ => short.output_reservation_bytes -= 1 }
-            assert!(check_request(WIDTH, &config, host, job, short, &make()).is_err());
+            assert!(check_request(WIDTH, &config, host, job, short, None, &make()).is_err());
         }
         let wrong = identity("sentiment-v1");
         let mut request = make(); request.identity = &wrong;
-        assert!(check_request(WIDTH, &config, host, job, required, &request).is_err());
+        assert!(check_request(WIDTH, &config, host, job, required, None, &request).is_err());
         let mut request = make(); request.judge_identity = &wrong;
-        assert!(check_request(WIDTH, &config, host, job, required, &request).is_err());
+        assert!(check_request(WIDTH, &config, host, job, required, None, &request).is_err());
         let other_encoding = UntrustedEncoding::SafeBpeV1(SafeBpeLimits {
             max_input_bytes: 8192, max_output_tokens: 4096, max_pair_checks: 1 << 20, max_pair_bytes: 1 << 24 });
         let mut request = make(); request.input_encoding = &other_encoding;
-        assert!(check_request(WIDTH, &config, host, job, required, &request).is_err());
+        assert!(check_request(WIDTH, &config, host, job, required, None, &request).is_err());
     }
 }
 
@@ -345,7 +356,10 @@ fn actual_shared_compilers_private_inputs_and_complete_results_cross_the_owned_j
     send::<JobPopulation>();
     let _serial = NlpEngine::job_int4_semantic_source::<Cursor<Vec<u8>>>;
     let _team = NlpEngine::job_int4_semantic_source_with_threads::<Cursor<Vec<u8>>>;
+    let _packed = NlpEngine::job_int4_semantic_source_layer_major::<Cursor<Vec<u8>>>;
+    let _packed_team = NlpEngine::job_int4_semantic_source_layer_major_with_threads::<Cursor<Vec<u8>>>;
 }
 
 mod lifecycle;
 mod model;
+mod prefill;

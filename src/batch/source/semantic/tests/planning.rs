@@ -224,6 +224,61 @@ fn compact_qa_uses_one_independent_whole_record_tokenizer_ledger() {
 }
 
 #[test]
+fn prompt_schedule_keeps_sealed_records_and_nonrenewable_attempts_without_a_native_forward() {
+    struct NoAdmission;
+    impl Int4SemanticSourceBatchAdmission for NoAdmission {
+        type Guard = ();
+        fn admit(&mut self, _: Int4SemanticSourceAdmission<'_>)
+            -> Result<(ExecutionIdentity, Self::Guard), BatchItemFailure> {
+            panic!("cancellation must precede result/native admission")
+        }
+    }
+    let (weights, _) = projection_fixture(32);
+    let required = Int4MemoryRequirement::for_context(1, 32).unwrap();
+    let mut engine = StrictInt4Engine::new(&weights, 1, crate::native_engine::strict_int4::Int4MemoryBudget {
+        max_kv_bytes: required.kv_bytes, max_rope_bytes: required.rope_bytes,
+        max_scratch_payload_bytes: required.scratch_payload_bound }).unwrap();
+    let vocabulary = ExtractionVocabulary::pinned(pinned_controls::pinned().unwrap().template_controls()).unwrap();
+    let planner = source(UntrustedEncoding::SafeBpeV1(SafeBpeLimits {
+        max_input_bytes: 65_536, max_output_tokens: 65_536,
+        max_pair_checks: 1 << 20, max_pair_bytes: 1 << 24 }));
+    for answer in [false, true] {
+        let compiler = Arc::new(factory(&planner, answer));
+        for rows in [None, Some(1), Some(3), Some(64)] {
+            // Use the actual sealed compiler. The tiny identity-only model
+            // never sees this plan: the original stop precedes native entry.
+            let plan = compiler.prepare(if answer { question() } else { document() }, &mut Control::default()).unwrap();
+            let prepared = PreparedInt4SemanticBatchSource { plan, seal: Arc::clone(&compiler.seal) };
+            let mut processor = match rows {
+                None => NativeInt4SemanticSourceBatch::new_shared(Arc::clone(&compiler),
+                    &mut engine, &vocabulary, NoAdmission),
+                Some(rows) => NativeInt4SemanticSourceBatch::new_shared_layer_major(Arc::clone(&compiler),
+                    &mut engine, &vocabulary, NoAdmission, Int4PrefillLimits { max_batch_rows: rows,
+                        max_extra_scratch_bytes: Int4PrefillLimits::required_extra_scratch_bytes(rows).unwrap() }),
+            }.unwrap();
+            processor.verify_prepared(&prepared).unwrap();
+            assert_eq!(processor.reserved_model_work(), Int4Work::default());
+            let error = failure(processor.execute_with_context(prepared, context(1, 1),
+                &mut Control { calls: 0, stop: Some((1, DecodeCancellationKind::Deadline)) }));
+            assert_eq!(error.fault.cancellation, Some(DecodeCancellationKind::Deadline)); assert!(error.stop);
+            assert_eq!(processor.reserved_model_work(), compiler.options.max_model_work);
+            assert_eq!(processor.reserved_mask_visits(), compiler.limits.masks.max_visits_per_item);
+            assert!(processor.is_poisoned());
+            drop(processor);
+            assert!(clean(&engine), "the original stop must not start native work");
+        }
+        for (rows, bytes) in [(0, u64::MAX), (65, u64::MAX), (1, 0),
+            (3, Int4PrefillLimits::required_extra_scratch_bytes(3).unwrap() - 1)] {
+            let error = NativeInt4SemanticSourceBatch::new_shared_layer_major(Arc::clone(&compiler),
+                &mut engine, &vocabulary, NoAdmission, Int4PrefillLimits {
+                    max_batch_rows: rows, max_extra_scratch_bytes: bytes }).err().unwrap();
+            assert_eq!(error.code, BatchCode::InvalidLimits);
+            assert!(clean(&engine));
+        }
+    }
+}
+
+#[test]
 fn evidence_capacity_refusal_is_recoverable_and_original_cancellation_is_fatal() {
     let planner = source(UntrustedEncoding::ByteFallback); let mut options = options();
     options.judge_policy.evidence_window_bytes = 4;

@@ -204,3 +204,68 @@ fn unknown_record_policy_refuses_before_storage_but_fixed_task_shape_is_item_pre
         assert_eq!(run.progress().reserved_work, JobWork::default()); assert!(events.executed.borrow().is_empty());
     }
 }
+
+struct RefuseNativeAdmission;
+impl Int4SemanticSourceBatchAdmission for RefuseNativeAdmission {
+    type Guard = ();
+    fn admit(&mut self, _: Int4SemanticSourceAdmission<'_>) -> Result<(ExecutionIdentity, ()), BatchItemFailure> {
+        Err(BatchItemFailure::fatal(BatchCode::Admission))
+    }
+}
+fn refusing_native<'e, 'w, 'v>(planner: Int4SemanticSourceJobPlanner,
+    engine: &'e mut StrictInt4Engine<'w>, vocabulary: &'v ExtractionVocabulary, rows: Option<usize>)
+    -> Int4SemanticSourceJobProcessor<'e, 'w, 'v, RefuseNativeAdmission> {
+    match rows {
+        None => Int4SemanticSourceJobProcessor::new(planner, engine, vocabulary, RefuseNativeAdmission),
+        Some(rows) => Int4SemanticSourceJobProcessor::new_layer_major(planner, engine, vocabulary,
+            RefuseNativeAdmission, Int4PrefillLimits { max_batch_rows: rows,
+                max_extra_scratch_bytes: Int4PrefillLimits::required_extra_scratch_bytes(rows).unwrap() }),
+    }.unwrap()
+}
+
+#[test]
+fn real_semantic_processor_resumes_new_prompt_width_without_renewing_failed_attempts() {
+    // Real JobRunner, recipe and native planning; refuse admission before the
+    // incomplete projection fixture can execute. No output is synthesized.
+    let (weights, _) = projection_fixture(32); let controls = pinned_controls::pinned().unwrap();
+    let vocabulary = ExtractionVocabulary::pinned(controls.template_controls()).unwrap();
+    let memory = Int4MemoryRequirement::for_context(1024, 32).unwrap();
+    let mut engine = StrictInt4Engine::new(&weights, 1024, Int4MemoryBudget { max_kv_bytes: memory.kv_bytes,
+        max_rope_bytes: memory.rope_bytes, max_scratch_payload_bytes: memory.scratch_payload_bound }).unwrap();
+    for answer in [false, true] { for retained in [false, true] {
+        for (initial, resumed_rows) in [(None, Some(3)), (Some(1), Some(64)), (Some(3), None)] {
+            let root = Root::new(); let input = inputs(answer); let cap = limits(&config(answer));
+            let make = || Int4SemanticSourceJobPlanner::for_model(weights.identity(), config(answer)).unwrap();
+            let processor = refusing_native(make(), &mut engine, &vocabulary, initial);
+            let recipe = bounded_json(processor.job_recipe(), SEMANTIC_SOURCE_JOB_RECIPE_BYTES).unwrap();
+            let retention = InputRetentionLimits { max_spool_bytes: 1 << 20 };
+            let mut run = if retained {
+                JobRunner::create_with_retained_inputs(&root.0, key(), JobId([9; 16]), cap,
+                    retention, &input, processor, &mut Continue)
+            } else {
+                JobRunner::create(&root.0, key(), JobId([9; 16]), cap, &input, processor, &mut Continue)
+            }.unwrap();
+            assert_eq!(error(run.step(&mut Continue)), JobRunError::Processor(BatchCode::Admission.into()));
+            assert_eq!((run.progress().committed, run.progress().attempts), (0, 1));
+            assert_eq!(run.progress().reserved_work, quote(&config(answer))); drop(run);
+            assert!(!engine.is_poisoned()); assert!(engine.kv_cache().all_slots_have_len(0));
+            let processor = refusing_native(make(), &mut engine, &vocabulary, resumed_rows);
+            assert_eq!(bounded_json(processor.job_recipe(), SEMANTIC_SOURCE_JOB_RECIPE_BYTES).unwrap(), recipe);
+            let mut resumed = if retained {
+                JobRunner::resume_with_retained_inputs(&root.0, key(), JobId([9; 16]), cap,
+                    retention, processor, TailPolicy::Refuse, &mut Continue)
+            } else {
+                JobRunner::resume(&root.0, key(), JobId([9; 16]), cap, &input, processor,
+                    TailPolicy::Refuse, &mut Continue)
+            }.unwrap();
+            assert_eq!((resumed.progress().committed, resumed.progress().attempts), (0, 1));
+            assert_eq!(resumed.progress().reserved_work, quote(&config(answer)));
+            assert_eq!(error(resumed.step(&mut Continue)), JobRunError::Processor(BatchCode::Admission.into()));
+            assert_eq!((resumed.progress().committed, resumed.progress().attempts), (0, 2));
+            assert_eq!(resumed.progress().reserved_work,
+                quote(&config(answer)).checked_add(quote(&config(answer))).unwrap());
+            drop(resumed);
+            assert!(!engine.is_poisoned()); assert!(engine.kv_cache().all_slots_have_len(0));
+        }
+    } }
+}

@@ -38,6 +38,7 @@ impl Drop for Reader {
 struct Writer {
     host: Arc<NlpEngine>, observed: Arc<Mutex<Observed>>, stop: CancellationToken,
     delivery: Delivery, terminal: bool, eof: bool, job_bytes: u64,
+    scratch_bytes: u64, worker_bytes: u64,
 }
 impl Writer {
     fn charged(&self) -> bool {
@@ -53,6 +54,9 @@ impl Write for Writer {
         self.terminal = event["event"] == "run_complete";
         self.eof = event["event"] == "flush" && event["eof"] == true;
         assert!(self.charged(), "complete input/output claims must cover every delivery callback");
+        let scratch = self.host.resources().memory_snapshot().by_class[&MemoryClass::ActivationScratch].committed_bytes;
+        assert_eq!(scratch, self.scratch_bytes + self.worker_bytes,
+            "one fixed prompt/team charge covers records, flushes and post-join terminal delivery");
         assert_eq!(self.host.resources().outstanding_closure_snapshot().active_closures, 1);
         if !self.terminal && matches!(self.delivery, Delivery::PanicAtRecord) {
             panic!("injected semantic source record writer panic");
@@ -104,12 +108,17 @@ fn drained(host: &NlpEngine, baseline: &crate::MemorySnapshot) {
 #[allow(clippy::too_many_arguments)]
 fn run<R: BufRead + Send + 'static, W: Write + Send + 'static>(host: &NlpEngine,
     model: &ResidentInt4, config: Int4SourceSemanticCorpusConfig, threads: usize,
-    input: R, output: W, stop: CancellationToken) -> Result<BatchSummary, HostedError> {
-    if threads == 1 {
-        host.batch_int4_semantic_source(model, config, PackedInt4Kernel::scalar(), input, output, stop)
-    } else {
-        host.batch_int4_semantic_source_with_threads(model, config, PackedInt4Kernel::scalar(),
-            threads, input, output, stop)
+    prefill: Option<Int4PrefillLimits>, input: R, output: W, stop: CancellationToken)
+    -> Result<BatchSummary, HostedError> {
+    match (threads == 1, prefill) {
+        (true, None) => host.batch_int4_semantic_source(model, config,
+            PackedInt4Kernel::scalar(), input, output, stop),
+        (true, Some(prefill)) => host.batch_int4_semantic_source_layer_major(model, config,
+            PackedInt4Kernel::scalar(), prefill, input, output, stop),
+        (false, None) => host.batch_int4_semantic_source_with_threads(model, config,
+            PackedInt4Kernel::scalar(), threads, input, output, stop),
+        (false, Some(prefill)) => host.batch_int4_semantic_source_layer_major_with_threads(model, config,
+            PackedInt4Kernel::scalar(), threads, prefill, input, output, stop),
     }
 }
 
@@ -130,11 +139,14 @@ fn both_semantic_source_streams_keep_inputs_results_and_charges_until_physical_d
     let model = ResidentInt4 { inner: Arc::new(ResidentModel { loaded, lease }) };
     let baseline = host.resources().memory_snapshot();
     for answer in [false, true] {
-        for threads in [1, 4] {
+        for (threads, rows) in [(1, None), (4, None), (1, Some(3)), (4, Some(3))] {
+            let prefill = rows.map(|rows| Int4PrefillLimits { max_batch_rows: rows,
+                max_extra_scratch_bytes: Int4PrefillLimits::required_extra_scratch_bytes(rows).unwrap() });
             for delivery in [Delivery::Complete, Delivery::PartialTerminal, Delivery::CancelAtEof,
                 Delivery::CancelAtTerminal, Delivery::PanicAtInput, Delivery::PanicAtRecord, Delivery::PanicAtTerminal] {
                 let config = fixture(answer);
-                let required = config.requirements(WIDTH).unwrap();
+                let required = config.requirements_for_schedule(WIDTH,
+                    (threads > 1).then_some(threads), prefill).unwrap();
                 let stop = CancellationToken::default();
                 let observed = Arc::new(Mutex::new(Observed::default()));
                 // Both typed records fail before native execution: summaries
@@ -148,8 +160,9 @@ fn both_semantic_source_streams_keep_inputs_results_and_charges_until_physical_d
                     observed: Arc::clone(&observed), panic_on_read: matches!(delivery, Delivery::PanicAtInput) };
                 let output = Writer { host: Arc::clone(&host), observed: Arc::clone(&observed), stop: stop.clone(),
                     delivery, terminal: false, eof: false,
-                    job_bytes: required.input_bytes + required.output_reservation_bytes };
-                let result = run(&host, &model, config, threads, input, output, stop);
+                    job_bytes: required.input_bytes + required.output_reservation_bytes,
+                    scratch_bytes: required.workspace_bytes, worker_bytes: required.team_workspace_bytes };
+                let result = run(&host, &model, config, threads, prefill, input, output, stop);
                 match delivery {
                     Delivery::Complete => {
                         let summary = result.unwrap();
@@ -182,7 +195,7 @@ fn both_semantic_source_streams_keep_inputs_results_and_charges_until_physical_d
                 let stop = CancellationToken::default(); stop.cancel(cause);
                 let dropped = Arc::new(AtomicUsize::new(0)); let active = Arc::new(AtomicUsize::new(usize::MAX));
                 let input = NoRead { host: Arc::clone(&host), dropped: Arc::clone(&dropped), active_at_drop: Arc::clone(&active) };
-                let result = run(&host, &model, fixture(answer), threads, input, Vec::new(), stop);
+                let result = run(&host, &model, fixture(answer), threads, prefill, input, Vec::new(), stop);
                 assert!(matches!(result, Err(HostedError::Stopped { stop, .. }) if stop.kind == cause));
                 assert_eq!(dropped.load(Ordering::SeqCst), 1);
                 assert_eq!(active.load(Ordering::SeqCst), 0);
@@ -192,7 +205,7 @@ fn both_semantic_source_streams_keep_inputs_results_and_charges_until_physical_d
             let mut config = fixture(answer); config.planning.compiler.max_schema_bytes = 1;
             let dropped = Arc::new(AtomicUsize::new(0)); let active = Arc::new(AtomicUsize::new(usize::MAX));
             let input = NoRead { host: Arc::clone(&host), dropped: Arc::clone(&dropped), active_at_drop: Arc::clone(&active) };
-            let result = run(&host, &model, config, threads, input, Vec::new(), CancellationToken::default());
+            let result = run(&host, &model, config, threads, prefill, input, Vec::new(), CancellationToken::default());
             assert!(matches!(result, Err(HostedError::BatchSetup(_))),
                 "invalid fixed source schema must fail before invoking the private reader");
             assert_eq!(dropped.load(Ordering::SeqCst), 1); drained(&host, &baseline);
@@ -201,7 +214,9 @@ fn both_semantic_source_streams_keep_inputs_results_and_charges_until_physical_d
             let mut config = fixture(answer); config.limits.native.run.max_checkpoints = checkpoints;
             let dropped = Arc::new(AtomicUsize::new(0)); let active = Arc::new(AtomicUsize::new(usize::MAX));
             let input = NoRead { host: Arc::clone(&host), dropped: Arc::clone(&dropped), active_at_drop: Arc::clone(&active) };
-            let result = run(&host, &model, config, 4, input, Vec::new(), CancellationToken::default());
+            let prefill = Int4PrefillLimits { max_batch_rows: 3,
+                max_extra_scratch_bytes: Int4PrefillLimits::required_extra_scratch_bytes(3).unwrap() };
+            let result = run(&host, &model, config, 4, Some(prefill), input, Vec::new(), CancellationToken::default());
             assert!(matches!(result, Err(HostedError::Stopped { stop, .. })
                 if stop.kind == DecodeCancellationKind::PollQuota));
             assert_eq!(dropped.load(Ordering::SeqCst), 1);

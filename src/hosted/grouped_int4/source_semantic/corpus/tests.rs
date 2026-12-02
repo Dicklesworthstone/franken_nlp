@@ -181,6 +181,81 @@ fn compact_encoder_and_persistent_team_have_single_independent_charges() {
 }
 
 #[test]
+fn prompt_peak_and_fixed_worker_rows_cover_all_statements_records_and_flushes_once() {
+    for answer in [false, true] {
+        for compact in [false, true] {
+            let mut config = fixture(answer);
+            if compact {
+                config.encoding = UntrustedEncoding::SafeBpeV1(SafeBpeLimits {
+                    max_input_bytes: 8192, max_output_tokens: 4096,
+                    max_pair_checks: 1_000_000, max_pair_bytes: 4_000_000 });
+            }
+            let serial = config.requirements(WIDTH).unwrap();
+            for rows in [1, 3, 64] {
+                let bytes = Int4PrefillLimits::required_extra_scratch_bytes(rows).unwrap();
+                let prefill = Int4PrefillLimits { max_batch_rows: rows, max_extra_scratch_bytes: bytes };
+                let packed = config.requirements_layer_major(WIDTH, prefill).unwrap();
+                assert_eq!(packed.native, serial.native);
+                assert_eq!(packed.preparation_bytes, serial.preparation_bytes);
+                assert_eq!(packed.input_bytes, serial.input_bytes);
+                assert_eq!(packed.output_reservation_bytes, serial.output_reservation_bytes);
+                assert_eq!(packed.workspace_bytes, serial.workspace_bytes + bytes);
+                assert_eq!(packed.team_workspace_bytes, 0);
+                assert_eq!(packed.total_bytes().unwrap(), serial.total_bytes().unwrap() + bytes);
+                for threads in [2, 4, 64] {
+                    let team = config.requirements_layer_major_with_threads(WIDTH, threads, prefill).unwrap();
+                    assert_eq!(team.team_workspace_bytes,
+                        int4_chat_prefill_team_workspace_bytes(threads, WIDTH, rows).unwrap());
+                    assert_eq!(team, Int4SourceSemanticCorpusRequirements {
+                        team_workspace_bytes: team.team_workspace_bytes, ..packed });
+                    assert_eq!(team.total_bytes().unwrap(), packed.total_bytes().unwrap() + team.team_workspace_bytes);
+                    assert_eq!(team, int4_source_semantic_corpus_requirements_with_prefill(WIDTH,
+                        config.task.budget(), &config.options, config.judge_planning,
+                        config.input_ceiling().unwrap(), &config.encoding, config.work,
+                        config.limits, Some(threads), Some(prefill)).unwrap());
+                }
+                let mut population = config.clone();
+                population.work.max_model_work = population.work.max_model_work
+                    .checked_add(population.work.max_model_work).unwrap();
+                population.work.masks.max_visits_per_run *= 2;
+                population.limits.transport.max_requests *= 2;
+                population.limits.transport.max_input_bytes *= 2;
+                assert_eq!(population.requirements_layer_major(WIDTH, prefill).unwrap(), packed);
+                assert!(config.requirements_layer_major(WIDTH, Int4PrefillLimits {
+                    max_extra_scratch_bytes: bytes - 1, ..prefill }).is_err());
+            }
+            for rows in [0, 65, usize::MAX] {
+                let prefill = Int4PrefillLimits { max_batch_rows: rows, max_extra_scratch_bytes: u64::MAX };
+                assert!(config.requirements_layer_major(WIDTH, prefill).is_err());
+                assert!(config.requirements_layer_major_with_threads(WIDTH, 4, prefill).is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn each_record_binds_the_exact_prompt_schedule_to_its_admitted_workspace() {
+    for answer in [false, true] {
+        let config = fixture(answer);
+        let source = identity(&config.task.built_in().spec().identity());
+        let judge = identity("judge-v1");
+        let request = request(&config, &source, &judge);
+        let prefill = Int4PrefillLimits { max_batch_rows: 3,
+            max_extra_scratch_bytes: Int4PrefillLimits::required_extra_scratch_bytes(3).unwrap() };
+        let packed = config.requirements_layer_major_with_threads(WIDTH, 4, prefill).unwrap();
+        check_request(WIDTH, &config, packed, Some(prefill), &request).unwrap();
+        assert!(check_request(WIDTH, &config, packed, None, &request).unwrap_err().stop);
+        assert!(check_request(WIDTH, &config, config.requirements(WIDTH).unwrap(),
+            Some(prefill), &request).unwrap_err().stop);
+        let larger = Int4PrefillLimits { max_batch_rows: 4,
+            max_extra_scratch_bytes: Int4PrefillLimits::required_extra_scratch_bytes(4).unwrap() };
+        assert!(check_request(WIDTH, &config, packed, Some(larger), &request).unwrap_err().stop);
+        let mut short = packed; short.workspace_bytes -= 1;
+        assert!(check_request(WIDTH, &config, short, Some(prefill), &request).unwrap_err().stop);
+    }
+}
+
+#[test]
 fn fixed_options_and_every_complete_run_bound_refuse_before_io() {
     for axis in 0..19 {
         let mut config = fixture(false);
@@ -222,7 +297,7 @@ fn admission_binds_both_stages_full_result_and_qa_passage_geometry() {
         let required = config.requirements(WIDTH).unwrap();
         let admitted = request(&config, &source, &judge);
         assert!(admitted.max_result_bytes > admitted.source_budget.max_output_bytes);
-        check_request(WIDTH, &config, required, &admitted).unwrap();
+        check_request(WIDTH, &config, required, None, &admitted).unwrap();
         for axis in 0..19 {
             let mut forged = request(&config, &source, &judge);
             match axis {
@@ -246,17 +321,17 @@ fn admission_binds_both_stages_full_result_and_qa_passage_geometry() {
                 17 => forged.input_facts.passage_count = if answer { 0 } else { 1 },
                 _ => forged.max_result_bytes += 1,
             }
-            assert!(check_request(WIDTH, &config, required, &forged).unwrap_err().stop, "binding {axis}");
+            assert!(check_request(WIDTH, &config, required, None, &forged).unwrap_err().stop, "binding {axis}");
         }
         for axis in 0..3 {
             let mut short = required;
             match axis { 0 => short.preparation_bytes -= 1, 1 => short.workspace_bytes -= 1,
                 _ => short.output_reservation_bytes -= 1 }
-            assert!(check_request(WIDTH, &config, short, &admitted).unwrap_err().stop);
+            assert!(check_request(WIDTH, &config, short, None, &admitted).unwrap_err().stop);
         }
         let wrong = identity("sentiment-v1");
-        assert!(check_request(WIDTH, &config, required, &request(&config, &wrong, &judge)).is_err());
-        assert!(check_request(WIDTH, &config, required, &request(&config, &source, &wrong)).is_err());
+        assert!(check_request(WIDTH, &config, required, None, &request(&config, &wrong, &judge)).is_err());
+        assert!(check_request(WIDTH, &config, required, None, &request(&config, &source, &wrong)).is_err());
     }
 }
 
@@ -268,6 +343,8 @@ fn invocation_owners_and_public_methods_cross_the_blocking_boundary() {
     send::<DeferredSourceSemanticStream<std::io::Cursor<Vec<u8>>, Vec<u8>>>();
     let _serial = NlpEngine::batch_int4_semantic_source::<std::io::Cursor<Vec<u8>>, Vec<u8>>;
     let _team = NlpEngine::batch_int4_semantic_source_with_threads::<std::io::Cursor<Vec<u8>>, Vec<u8>>;
+    let _packed = NlpEngine::batch_int4_semantic_source_layer_major::<std::io::Cursor<Vec<u8>>, Vec<u8>>;
+    let _packed_team = NlpEngine::batch_int4_semantic_source_layer_major_with_threads::<std::io::Cursor<Vec<u8>>, Vec<u8>>;
     let shown = format!("{:?}", fixture(true));
     assert!(shown.contains("answer-v1"));
     assert!(!shown.contains("judge_policy"));
