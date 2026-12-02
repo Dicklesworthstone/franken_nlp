@@ -540,6 +540,8 @@ fn compact_no_check_results_retain_initial_context_work_and_complete_original_co
     ] {
         let prepared = compact_prepared(&request, &compact_policy());
         let initial = prepared.input_encoding_work().unwrap();
+        let source_address = prepared.evidence.source.as_ptr();
+        let question_address = prepared.evidence.question.as_ref().map(|question| question.as_ptr());
         if matches!(request, SourceTaskRequest::Answer { .. }) {
             assert!(initial.input_bytes() > prepared.evidence.source.len(), "question and manifest must remain charged");
         } else { assert_eq!(initial.input_bytes(), prepared.evidence.source.len()); }
@@ -550,7 +552,20 @@ fn compact_no_check_results_retain_initial_context_work_and_complete_original_co
         let run = prepared.finish(review, Vec::new(), &mut Continue).unwrap();
         assert_eq!(run.source_task, before); assert_eq!(run.semantic.attempted_statements, 0);
         assert_eq!(run.input_encoding.as_ref().unwrap().work, initial);
+        // Borrowed completion must retain the exact original source/context
+        // until an owning host joins its workers. Only bounded passage output
+        // metadata is copied, without replacing its IDs or coordinates.
+        assert_eq!(prepared.evidence.source.as_ptr(), source_address);
+        assert_eq!(prepared.evidence.question.as_ref().map(|question| question.as_ptr()), question_address);
+        assert_eq!(prepared.input_encoding_work(), Some(initial));
+        assert_eq!(run.semantic.evidence_layout, prepared.evidence.layout);
         if let SourceSemanticEvidenceLayout::Passages { passages, .. } = &run.semantic.evidence_layout {
+            let SourceSemanticEvidenceLayout::Passages { passages: retained, .. } = &prepared.evidence.layout
+                else { unreachable!() };
+            for (output, original) in passages.iter().zip(retained) {
+                assert_eq!(output, original);
+                assert_ne!(output.passage_id.as_ptr(), original.passage_id.as_ptr());
+            }
             let SourceTaskRequest::Answer { passages: original, .. } = request else { unreachable!() };
             assert_eq!(passages.len(), original.len());
             let joined = original.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join(PASSAGE_JOIN);

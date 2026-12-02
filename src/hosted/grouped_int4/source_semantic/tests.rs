@@ -265,10 +265,83 @@ fn cancellation_is_typed_and_private_cause_details_are_not_displayed() {
 fn sealed_preparation_vocabulary_and_combined_output_can_cross_one_owned_boundary() {
     fn send<T: Send + 'static>() {}
     send::<Input>(); send::<PreparedInt4SourceSemantic>(); send::<Int4SourceSemanticRun>();
+    send::<Arc<SourceTeamOwners<Input>>>();
     send::<Arc<ExtractionVocabulary>>();
     send::<HostedInt4TeamResult<Int4SourceSemanticRun>>();
     let _entry = NlpEngine::execute_int4_semantic_source;
     let _team_entry = NlpEngine::execute_int4_semantic_source_with_threads;
     let _prefill_entry = NlpEngine::execute_int4_semantic_source_layer_major;
     let _prefill_team_entry = NlpEngine::execute_int4_semantic_source_layer_major_with_threads;
+}
+
+#[test]
+#[ignore = "controller-only fresh process resource host; pure request ownership fixture, no inference"]
+fn source_team_retains_input_and_all_charges_across_callback_outcomes_until_handoff() {
+    use std::{panic::{catch_unwind, AssertUnwindSafe}, sync::atomic::{AtomicU64, AtomicUsize, Ordering}};
+    use crate::native_engine::decode::DecodeCancellationKind;
+    struct InputProbe {
+        resources: Arc<EngineResources>,
+        drops: Arc<AtomicUsize>,
+        charged_at_drop: Arc<AtomicU64>,
+    }
+    impl Drop for InputProbe {
+        fn drop(&mut self) {
+            self.charged_at_drop.store(self.resources.memory_snapshot().committed_bytes, Ordering::SeqCst);
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let host = NlpEngine::builder().build().unwrap();
+    let baseline = host.resources().memory_snapshot().committed_bytes;
+    for mode in 0..4 {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let charged_at_drop = Arc::new(AtomicU64::new(0));
+        let lease = host.resources().acquire_lease();
+        let preparation = Pending::reserve(&lease, MemoryClass::JobBuffers, 4096).unwrap().commit().unwrap();
+        let output = Pending::reserve(&lease, MemoryClass::JobBuffers, 1024).unwrap().commit().unwrap();
+        let kv = Pending::reserve(&lease, MemoryClass::KvPages, 2048).unwrap().commit().unwrap();
+        let scratch = Pending::reserve(&lease, MemoryClass::ActivationScratch, 8192).unwrap().commit().unwrap();
+        let owners = Arc::new(SourceTeamOwners {
+            input: Mutex::new(InputProbe { resources: Arc::clone(host.resources()),
+                drops: Arc::clone(&drops), charged_at_drop: Arc::clone(&charged_at_drop) }),
+            output: Mutex::new(Some(output)), _preparation: preparation, _kv: kv,
+            _scratch: scratch, _lease: lease,
+        });
+        let running = Arc::clone(&owners);
+        let callback = move || -> Result<(), HostedError> {
+            let _input = running.input.lock().unwrap();
+            if mode == 1 { return Err(task_error(Int4SourceSemanticError::Cancelled(DecodeCancellationKind::Deadline))); }
+            if mode == 2 { panic!("injected source callback panic before drain"); }
+            Ok(())
+        };
+        if mode == 0 { drop(callback); }
+        else {
+            let outcome = catch_unwind(AssertUnwindSafe(callback));
+            if mode == 1 { assert!(matches!(outcome, Ok(Err(HostedError::Int4(Int4HostError::SourceSemantic(
+                Int4SourceSemanticError::Cancelled(DecodeCancellationKind::Deadline))))))); }
+            else { assert_eq!(outcome.is_err(), mode == 2); }
+        }
+        // Model dispatch callback discard, cancellation, panic and success
+        // before physical handoff. The outer owner keeps actual input plus
+        // preparation, native KV/scratch and output reservations live.
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(host.resources().memory_snapshot().committed_bytes, baseline + 15_360);
+        let output = if mode == 3 {
+            let output = owners.finish(7_u32).unwrap();
+            assert!(matches!(owners.finish(8_u32), Err(HostedError::CompletionMissing)));
+            Some(output)
+        } else { None };
+        // Input dies under its preparation charge after the modeled join;
+        // only successful publication keeps its output guard beyond return.
+        drop(owners);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(charged_at_drop.load(Ordering::SeqCst), baseline + 15_360);
+        assert_eq!(host.resources().memory_snapshot().committed_bytes,
+            baseline + if mode == 3 { 1024 } else { 0 });
+        if let Some(output) = &output { assert_eq!(*output.result(), 7); }
+        drop(output);
+        let drained = host.resources().memory_snapshot();
+        assert_eq!(drained.committed_bytes, baseline);
+        assert_eq!(drained.reserved_bytes, 0);
+        assert_eq!(drained.recorded_leaks, 0);
+    }
 }

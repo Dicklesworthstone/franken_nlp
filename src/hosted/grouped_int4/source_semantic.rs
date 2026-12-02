@@ -1,5 +1,6 @@
 //! One charged native source task and explicitly selected whole-source review.
 use super::*;
+use std::sync::Mutex;
 use crate::{
     grammar::mask::MaskWorkLimits,
     execution_identity::Sha256Digest,
@@ -133,6 +134,25 @@ fn product(a: u64, b: u64) -> Result<u64, HostedError> {
 }
 struct Input { prepared: Option<PreparedInt4SourceSemantic>, vocabulary: Arc<ExtractionVocabulary> }
 
+/// An independent caller owner spans physical team join even when dispatch
+/// discards or unwinds its callback. Storage precedes its charges in drop
+/// order, and a complete output acquires its guard only after the handoff.
+struct SourceTeamOwners<T> {
+    input: Mutex<T>,
+    output: Mutex<Option<CommittedMemory>>,
+    _preparation: CommittedMemory,
+    _kv: CommittedMemory,
+    _scratch: CommittedMemory,
+    _lease: EngineLease,
+}
+impl<T> SourceTeamOwners<T> {
+    fn finish<R>(&self, result: R) -> Result<HostedOutput<R>, HostedError> {
+        let memory = self.output.lock().map_err(|_| HostedError::Panicked)?
+            .take().ok_or(HostedError::CompletionMissing)?;
+        Ok(GuardedOutput::new(result, memory))
+    }
+}
+
 impl NlpEngine {
     /// Generate a cited summary or passage answer, then run every requested
     /// complete-statement faithfulness judgment on the SAME native engine.
@@ -247,39 +267,44 @@ impl NlpEngine {
         sum(&[required.total_bytes()?, dispatch::int4_prefill_team_workspace_bytes(
             compute_threads, width, max_batch_rows)?])?;
         let lease = self.resources().acquire_lease();
-        let input = allocate(Pending::reserve(&lease, MemoryClass::JobBuffers, required.preparation_bytes)?,
-            || Ok(Input { prepared: Some(prepared), vocabulary }))?;
+        let input = Pending::reserve(&lease, MemoryClass::JobBuffers, required.preparation_bytes)?;
         let output = Pending::reserve(&lease, MemoryClass::JobBuffers, required.output_bytes)?;
         let kv = Pending::reserve(&lease, MemoryClass::KvPages, required.native.kv_bytes)?;
         let scratch = Pending::reserve(&lease, MemoryClass::ActivationScratch, required.native_workspace_bytes)?;
-        dispatch::run_int4_prefill_team(self, limits.native.run, cancellation, model.clone(), compute_threads,
+        let owners = Arc::new(SourceTeamOwners {
+            input: Mutex::new(Input { prepared: Some(prepared), vocabulary }),
+            output: Mutex::new(Some(output.commit()?)), _preparation: input.commit()?,
+            _kv: kv.commit()?, _scratch: scratch.commit()?, _lease: lease,
+        });
+        let running = Arc::clone(&owners);
+        let completed = dispatch::run_int4_prefill_team(self, limits.native.run, cancellation, model.clone(), compute_threads,
             kernel, max_batch_rows, move |weights, control, team| {
-                let mut input = input;
+                let input = running.input.lock().map_err(|_| HostedError::Panicked)?;
                 checkpoint(control)?;
-                let prepared = input.value.prepared.take().ok_or(HostedError::CompletionMissing)?;
-                let mut engine = allocate_native(kv, scratch, || {
-                    StrictInt4Engine::new(weights, limits.native.context_tokens, Int4MemoryBudget {
-                        max_kv_bytes: required.native.kv_bytes, max_rope_bytes: required.native.rope_bytes,
-                        max_scratch_payload_bytes: required.native.scratch_payload_bound,
-                    }).map_err(native_error)?.with_kernel(kernel)
-                        .with_projection_executor(team).map_err(native_error)
-                })?;
-                let result = allocate(output, || {
-                    let run = execute_prepared(prepared, &mut engine.value, &input.value.vocabulary,
-                        limits, prefill, control)?;
-                    check_completion(&run, width, &task_spec, source_work, max_work, policy)?;
-                    check_encoding_completion(run.input_encoding.as_ref(), &encoding, initial_encoding)?;
-                    if engine.value.is_poisoned() || !engine.value.kv_cache().all_slots_have_len(0) {
-                        return Err(task_error(Int4SourceSemanticError::Accounting));
-                    }
-                    checkpoint(control)?;
-                    Ok(run)
-                })?;
+                let prepared = input.prepared.as_ref().ok_or(HostedError::CompletionMissing)?;
+                let mut engine = StrictInt4Engine::new(weights, limits.native.context_tokens, Int4MemoryBudget {
+                    max_kv_bytes: required.native.kv_bytes, max_rope_bytes: required.native.rope_bytes,
+                    max_scratch_payload_bytes: required.native.scratch_payload_bound,
+                }).map_err(native_error)?.with_kernel(kernel)
+                    .with_projection_executor(team).map_err(native_error)?;
+                let run = prepared.execute_retained_with_control(&mut engine, &input.vocabulary,
+                    limits.masks, limits.max_mask_node_visits, prefill, control).map_err(task_error)?;
+                check_completion(&run, width, &task_spec, source_work, max_work, policy)?;
+                check_encoding_completion(run.input_encoding.as_ref(), &encoding, initial_encoding)?;
+                if engine.is_poisoned() || !engine.kv_cache().all_slots_have_len(0) {
+                    return Err(task_error(Int4SourceSemanticError::Accounting));
+                }
+                checkpoint(control)?;
                 drop(engine);
                 let compute = team.stats().into();
-                drop(input); drop(lease);
-                Ok(HostedInt4TeamResult::new(GuardedOutput::new(result.value, result._memory), compute))
-            })
+                Ok((run, compute))
+            });
+        // Callback completion, refusal or panic cannot release the original
+        // evidence or request reservations while a scoped child is live.
+        let result = completed.and_then(|(run, compute)|
+            owners.finish(run).map(|output| HostedInt4TeamResult::new(output, compute)));
+        drop(owners);
+        result
     }
 }
 

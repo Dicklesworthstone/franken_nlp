@@ -237,6 +237,22 @@ impl EvidenceContext {
         if source.len() != facts.source_bytes { return Err(Int4SourceSemanticError::InputMismatch); }
         Ok(Self { source, question, layout, facts })
     }
+    /// Retained hosts keep the original evidence through physical worker
+    /// drain. Copy only its bounded output metadata; source text and question
+    /// remain attached to the sealed preparation, under its separate charge.
+    fn output_layout(&self) -> Result<SourceSemanticEvidenceLayout, Int4SourceSemanticError> {
+        Ok(match &self.layout {
+            SourceSemanticEvidenceLayout::Document { span } =>
+                SourceSemanticEvidenceLayout::Document { span: *span },
+            SourceSemanticEvidenceLayout::Passages { profile, passages } => {
+                let mut output = vector(passages.len())?;
+                for passage in passages {
+                    output.push(SourceSemanticPassage { passage_id: copy(&passage.passage_id)?, span: passage.span });
+                }
+                SourceSemanticEvidenceLayout::Passages { profile: *profile, passages: output }
+            }
+        })
+    }
 }
 fn join_passages<C: DecodeStepControl>(passages: &[AnswerPassage], bytes: usize, control: &mut C)
     -> Result<(String, Vec<SourceSemanticPassage>), Int4SourceSemanticError> {
@@ -326,7 +342,7 @@ impl PreparedInt4SourceSemantic {
     pub fn execute_with_control<C: DecodeStepControl>(self, engine: &mut StrictInt4Engine<'_>,
         vocabulary: &ExtractionVocabulary, masks: MaskWorkLimits, mask_visits: u64, control: &mut C)
         -> Result<Int4SourceSemanticRun, Int4SourceSemanticError> {
-        self.execute_with_prefill(engine, vocabulary, masks, mask_visits, None, control)
+        self.execute_retained_with_control(engine, vocabulary, masks, mask_visits, None, control)
     }
 
     /// Execute bounded layer-major prompts for both source generation and
@@ -336,10 +352,14 @@ impl PreparedInt4SourceSemantic {
         vocabulary: &ExtractionVocabulary, masks: MaskWorkLimits, mask_visits: u64,
         prefill: Int4PrefillLimits, control: &mut C)
         -> Result<Int4SourceSemanticRun, Int4SourceSemanticError> {
-        self.execute_with_prefill(engine, vocabulary, masks, mask_visits, Some(prefill), control)
+        self.execute_retained_with_control(engine, vocabulary, masks, mask_visits, Some(prefill), control)
     }
 
-    fn execute_with_prefill<C: DecodeStepControl>(self, engine: &mut StrictInt4Engine<'_>,
+    /// An owned host borrows its sealed input while the independent owner
+    /// retains original source, question, passage layout and compiler state
+    /// through physical join. Public entry points still consume preparation.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_retained_with_control<C: DecodeStepControl>(&self, engine: &mut StrictInt4Engine<'_>,
         vocabulary: &ExtractionVocabulary, masks: MaskWorkLimits, mask_visits: u64,
         prefill: Option<Int4PrefillLimits>, control: &mut C)
         -> Result<Int4SourceSemanticRun, Int4SourceSemanticError> {
@@ -424,7 +444,7 @@ impl PreparedInt4SourceSemantic {
             .map_err(|_| Int4SourceSemanticError::Accounting)?;
         Ok(Review { source_task, statements, judges, work, encoding_work })
     }
-    fn finish<C: DecodeStepControl>(self, review: Review, results: Vec<Int4JudgeRun>, control: &mut C)
+    fn finish<C: DecodeStepControl>(&self, review: Review, results: Vec<Int4JudgeRun>, control: &mut C)
         -> Result<Int4SourceSemanticRun, Int4SourceSemanticError> {
         let source_reserved_work = self.source_reserved_work(); let group_width = self.group_width();
         let cap = self.max_result_bytes();
@@ -463,7 +483,7 @@ impl PreparedInt4SourceSemantic {
                 claim_rendering: SOURCE_SEMANTIC_CLAIM_VERSION, evidence_scope: SOURCE_SEMANTIC_SCOPE,
                 judge_algorithm: FAITHFULNESS_VERSION, calibration: SOURCE_SEMANTIC_CALIBRATION,
                 same_model_correlated: true, policy_digest: self.policy_digest, policy: self.options.judge_policy,
-                evidence_layout: self.evidence.layout, attempted_statements, decided_statements,
+                evidence_layout: self.evidence.output_layout()?, attempted_statements, decided_statements,
                 abstained_statements, not_checked_statements, statements, work: scoring },
             untrusted_fields: ["source_task.result", "semantic.evidence_layout", "semantic.statements"],
             input_encoding };
