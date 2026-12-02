@@ -171,6 +171,14 @@ stat_mode() {
     fi
 }
 
+stat_links() {
+    if stat -c %h "$1" >/dev/null 2>&1; then
+        stat -c %h "$1"
+    else
+        stat -f %l "$1"
+    fi
+}
+
 is_owner_controlled_dir() {
     path=$1
     [ -d "$path" ] && [ ! -L "$path" ] || return 1
@@ -184,6 +192,21 @@ is_secure_regular() {
     path=$1
     [ -f "$path" ] && [ ! -L "$path" ] || return 1
     [ "$(stat_uid "$path")" = "$(id -u)" ]
+}
+
+is_mutable_regular() {
+    # A regular, owner-held pathname can still alias a published source or an
+    # unrelated file. Only single-link inodes may be appended or truncated.
+    # Verified final cache files remain read-only and may have aliases.
+    is_secure_regular "$1" && [ "$(stat_links "$1")" = 1 ]
+}
+
+prepare_mutable_regular() {
+    if [ -e "$1" ] || [ -L "$1" ]; then
+        is_mutable_regular "$1"
+    else
+        create_exclusive_regular "$1"
+    fi
 }
 
 ensure_destination() {
@@ -260,7 +283,7 @@ remaining_download_bytes() {
         if [ -n "$TEST_BASE" ]; then space_url="${TEST_BASE%/}/$space_name"
         else space_url="$DEFAULT_BASE/$REVISION/$space_name"; fi
         retained=0
-        if is_secure_regular "$space_partial" &&
+        if is_mutable_regular "$space_partial" &&
             journal_matches "$space_journal" "$space_url" "$space_name" "$space_length" "$space_digest"; then
             retained=$(bytes "$space_partial") || return 1
             valid_byte_count "$retained" || return 1
@@ -308,6 +331,8 @@ quarantine() {
     mkdir -p "$qdir" || fail 4 "cannot create quarantine directory=$qdir"
     umask "$old_umask"
     is_owner_controlled_dir "$qdir" || fail 4 "quarantine directory is not owner-controlled: $qdir"
+    quarantine_log="$qdir/quarantine.log"
+    prepare_mutable_regular "$quarantine_log" || fail 4 "refused unsafe quarantine log=$quarantine_log"
     observed=unreadable
     if is_secure_regular "$original"; then
         observed=$(sha256 "$original")
@@ -319,7 +344,7 @@ quarantine() {
     check_interrupted
     mv "$original" "$target" || fail 4 "cannot quarantine path=$original"
     printf '%s QUARANTINE file=%s target=%s observed_sha256=%s reason=%s\n' \
-        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$original" "$target" "$observed" "$reason" >> "$qdir/quarantine.log"
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$original" "$target" "$observed" "$reason" >> "$quarantine_log" || fail 4 "cannot append quarantine log=$quarantine_log"
     log "QUARANTINE file=${original##*/} observed_sha256=$observed reason=$reason"
 }
 
@@ -346,7 +371,7 @@ create_exclusive_regular() {
     ( set -C; : > "$path" ) 2>/dev/null
     created=$?
     umask "$old_umask"
-    [ "$created" -eq 0 ] && is_secure_regular "$path"
+    [ "$created" -eq 0 ] && is_mutable_regular "$path"
 }
 
 ensure_partial_and_journal() {
@@ -363,7 +388,10 @@ ensure_partial_and_journal() {
         if [ -L "$journal" ]; then
             fail 1 "refused symlink journal=$journal"
         fi
-        if ! is_secure_regular "$partial" || ! journal_matches "$journal" "$url" "$name" "$length" "$digest"; then
+        if is_secure_regular "$partial" && ! is_mutable_regular "$partial"; then
+            quarantine "$partial" "shared-partial-inode"
+            quarantine "$journal" "shared-partial-inode"
+        elif ! is_secure_regular "$partial" || ! journal_matches "$journal" "$url" "$name" "$length" "$digest"; then
             quarantine "$partial" "unbound-or-mismatched-partial"
             quarantine "$journal" "mismatched-journal"
         fi
@@ -381,7 +409,7 @@ ensure_partial_and_journal() {
         umask "$old_umask"
         [ "$created" -eq 0 ] || fail 1 "refused to create journal=$journal"
     fi
-    is_secure_regular "$partial" && journal_matches "$journal" "$url" "$name" "$length" "$digest" || fail 1 "partial/journal binding rejected name=$name"
+    is_mutable_regular "$partial" && journal_matches "$journal" "$url" "$name" "$length" "$digest" || fail 1 "partial/journal binding rejected name=$name"
 }
 
 effective_host_ok() {
@@ -412,12 +440,6 @@ download_with_progress() {
     transfer_expected=$3
     curl_log="$JOURNAL_DIR/${transfer_partial##*/}.curl.log"
     curl_meta="$JOURNAL_DIR/${transfer_partial##*/}.curl.meta"
-    for transfer_log in "$curl_log" "$curl_meta"; do
-        if { [ -e "$transfer_log" ] || [ -L "$transfer_log" ]; } && ! is_secure_regular "$transfer_log"; then
-            log "TRANSFER_LOG_REFUSED path=$transfer_log"
-            return 90
-        fi
-    done
     transfer_attempt=1
     while [ "$transfer_attempt" -le 4 ]; do
         check_interrupted
@@ -425,6 +447,19 @@ download_with_progress() {
         transfer_hops=0
         while :; do
             check_interrupted
+            # Recheck each actual writer launch, including redirects/retries.
+            # Exclusive creation avoids following a pre-existing path on the
+            # first write; retained logs and payloads must have no hardlinks.
+            if ! is_mutable_regular "$transfer_partial"; then
+                log "TRANSFER_PARTIAL_REFUSED path=$transfer_partial"
+                return 90
+            fi
+            for transfer_log in "$curl_log" "$curl_meta"; do
+                if ! prepare_mutable_regular "$transfer_log"; then
+                    log "TRANSFER_LOG_REFUSED path=$transfer_log"
+                    return 90
+                fi
+            done
             if [ -z "$TEST_BASE" ] && ! effective_host_ok "$transfer_url"; then
                 log "REDIRECT_HOST_REFUSED phase=pre-contact activation=refused effective_url=$transfer_url"
                 return 90

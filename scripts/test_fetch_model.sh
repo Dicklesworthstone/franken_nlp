@@ -483,6 +483,170 @@ PY
     fi
 }
 
+run_mutable_file_cases() {
+    # Exercise the real writer launch, redirects and retries with a tiny fake
+    # transport. Retain every alias and quarantine; never touch external files.
+    CASES=$((CASES + 1))
+    if python3 - "$FETCH" "$WORK" "$REV" > "$WORK/mutable-tests.out" 2> "$WORK/mutable-tests.err" <<'PY'
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+fetch = Path(sys.argv[1])
+root = Path(sys.argv[2]) / "mutable-cases"
+revision = sys.argv[3]
+root.mkdir()
+shim = root / "bin"
+shim.mkdir()
+payload = b"pinned conversion source bytes\n"
+digest = hashlib.sha256(payload).hexdigest()
+catalog = root / "catalog.txt"
+catalog.write_text(f"alpha.bin|{len(payload)}|{digest}\n")
+curl = shim / "curl"
+curl.write_text(r'''#!/usr/bin/env python3
+import os
+from pathlib import Path
+import sys
+
+case = Path(os.environ["FNLP_TEST_MUTABLE_CASE"])
+mode = os.environ["FNLP_TEST_MUTABLE_MODE"]
+args = sys.argv[1:]
+output = Path(args[args.index("--output") + 1])
+with (case / "transfers").open("a") as trace:
+    trace.write(str(output.stat().st_size) + "\n")
+if mode.startswith(("redirect-", "retry-")):
+    phase, suffix = mode.split("-", 1)
+    sys.stdout.write("307\nhttps://fixture.invalid/next\n" if phase == "redirect" else "500\n\n")
+    sys.stdout.flush()
+    sys.stderr.write("retained transfer diagnostic\n")
+    sys.stderr.flush()
+    target = output if suffix == "partial" else output.parent / ".fnlp-fetch-journals" / (output.name + ".curl." + suffix)
+    os.link(target, case / "late-alias")
+    (case / "late-expected").write_bytes(target.read_bytes())
+    sys.exit(47 if phase == "redirect" else 7)
+payload = b"pinned conversion source bytes\n"
+with output.open("ab") as destination:
+    destination.write(payload[output.stat().st_size:])
+sys.stdout.write("200\n\n")
+''')
+curl.chmod(0o700)
+
+def setup(name):
+    case = root / name
+    case.mkdir(mode=0o700)
+    dest = case / "source"
+    dest.mkdir(mode=0o700)
+    journals = dest / ".fnlp-fetch-journals"
+    journals.mkdir(mode=0o700)
+    return case, dest, journals
+
+def journal(journals):
+    (journals / "alpha.bin.journal").write_text(
+        f"url=https://fixture.invalid/source/alpha.bin\nrevision={revision}\n"
+        f"name=alpha.bin\nbytes={len(payload)}\nsha256={digest}\n")
+
+def run(case, dest, mode="complete"):
+    env = dict(os.environ, PATH=str(shim) + os.pathsep + os.environ["PATH"],
+               FNLP_FETCH_ALLOW_TEST_BASE_URL="1", FNLP_TEST_MUTABLE_CASE=str(case),
+               FNLP_TEST_MUTABLE_MODE=mode)
+    result = subprocess.run([str(fetch), "--dest", str(dest), "--catalog", str(catalog),
+        "--allow-untrusted-revision", "--test-base-url", "https://fixture.invalid/source"],
+        env=env, capture_output=True, timeout=15)
+    (case / "stdout").write_bytes(result.stdout)
+    (case / "stderr").write_bytes(result.stderr)
+    assert not (dest / (".fnlp-fetch-lock-" + revision)).exists()
+    return result
+
+for size in (5, len(payload)):
+    case, dest, journals = setup(f"shared-partial-{size}")
+    backing = case / "original"
+    backing.write_bytes(payload[:size])
+    os.link(backing, dest / "alpha.bin.partial")
+    journal(journals)
+    original_journal = (journals / "alpha.bin.journal").read_bytes()
+    result = run(case, dest)
+    assert result.returncode == 0, result.stderr
+    assert backing.read_bytes() == payload[:size]
+    retained = list((dest / "quarantine").glob("alpha.bin.partial.*"))
+    assert len(retained) == 1 and os.path.samefile(retained[0], backing)
+    retained_journals = list((dest / "quarantine").glob("alpha.bin.journal.*"))
+    assert len(retained_journals) == 1 and retained_journals[0].read_bytes() == original_journal
+    assert (dest / "alpha.bin").read_bytes() == payload
+    assert (dest / "alpha.bin").stat().st_nlink == 1
+    assert (case / "transfers").read_text() == "0\n"
+    assert b"remaining=" + str(len(payload)).encode() in result.stderr
+    print(f"MUTABLE_TEST case=shared-partial-{size} RESULT=PASS")
+
+for suffix in ("log", "meta"):
+    case, dest, journals = setup("shared-" + suffix)
+    backing = case / "original"
+    backing.write_bytes(b"must never be truncated\n")
+    os.link(backing, journals / ("alpha.bin.partial.curl." + suffix))
+    result = run(case, dest)
+    assert result.returncode == 3 and b"TRANSFER_LOG_REFUSED" in result.stderr
+    assert backing.read_bytes() == b"must never be truncated\n"
+    assert not (case / "transfers").exists()
+    assert not (dest / "alpha.bin").exists()
+    print(f"MUTABLE_TEST case=shared-{suffix} RESULT=PASS")
+
+for phase in ("redirect", "retry"):
+    for suffix in ("partial", "log", "meta"):
+        mode = phase + "-" + suffix
+        case, dest, journals = setup(mode)
+        result = run(case, dest, mode)
+        assert result.returncode == 3, result.stderr
+        assert (case / "transfers").read_text() == "0\n"
+        assert (case / "late-alias").read_bytes() == (case / "late-expected").read_bytes()
+        assert not (dest / "alpha.bin").exists()
+        assert b"_REFUSED" in result.stderr
+        print(f"MUTABLE_TEST case={mode} RESULT=PASS")
+
+for link_kind in ("hardlink", "symlink"):
+    case, dest, journals = setup("quarantine-" + link_kind)
+    backing = case / "original"
+    backing.write_bytes(b"must never receive quarantine metadata\n")
+    quarantine = dest / "quarantine"
+    quarantine.mkdir(mode=0o700)
+    link = quarantine / "quarantine.log"
+    if link_kind == "hardlink":
+        os.link(backing, link)
+    else:
+        link.symlink_to(backing)
+    (dest / "alpha.bin").write_bytes(b"invalid old source\n")
+    result = run(case, dest)
+    assert result.returncode == 4 and b"refused unsafe quarantine log" in result.stderr
+    assert backing.read_bytes() == b"must never receive quarantine metadata\n"
+    assert (dest / "alpha.bin").read_bytes() == b"invalid old source\n"
+    assert not (case / "transfers").exists()
+    print(f"MUTABLE_TEST case=quarantine-{link_kind} RESULT=PASS")
+
+case, dest, journals = setup("shared-verified-final")
+backing = case / "original"
+backing.write_bytes(payload)
+os.link(backing, dest / "alpha.bin")
+result = run(case, dest)
+assert result.returncode == 0 and b"DECISION=HIT" in result.stderr
+assert os.path.samefile(backing, dest / "alpha.bin") and backing.read_bytes() == payload
+assert not (case / "transfers").exists() and not (dest / "quarantine").exists()
+print("MUTABLE_TEST case=shared-verified-final RESULT=PASS")
+PY
+    then
+        cat "$WORK/mutable-tests.out"
+        pass_case mutable-files isolated-partials-logs-quarantine-and-read-only-hits
+    else
+        cat "$WORK/mutable-tests.out"
+        cat "$WORK/mutable-tests.err" >&2
+        fail_case mutable-files isolated-partials-logs-quarantine-and-read-only-hits
+    fi
+}
+
+if [ "${1:-}" = --mutable-only ]; then
+    run_mutable_file_cases
+    exit
+fi
+
 if [ "${1:-}" = --interrupt-only ]; then
     run_interrupt_cases
     exit
@@ -823,3 +987,4 @@ done
 
 run_disk_cases
 run_interrupt_cases
+run_mutable_file_cases
