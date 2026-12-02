@@ -4,6 +4,8 @@
 //! complete results. No replacement native driver or saved-result entry exists.
 
 use std::sync::Arc;
+/// Complete original-document object reconciliation and field-review populations.
+pub mod document;
 use crate::{
     batch::{BatchCode, BatchDocument, BatchFault, BatchItemFailure, BatchProcessor,
         BatchRequestContext, BatchWork,

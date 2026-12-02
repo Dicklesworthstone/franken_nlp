@@ -169,7 +169,7 @@ fn positive_work(work: Int8Work) -> bool {
     work.forward_positions != 0 && work.projected_logits != 0 && work.attention_pairs != 0
         && work.projections.dot_products != 0 && work.projections.multiply_accumulates != 0
 }
-fn options_storage_bytes(options: &Int8SemanticOptions) -> Result<u64, HostedError> {
+pub(in crate::hosted) fn options_storage_bytes(options: &Int8SemanticOptions) -> Result<u64, HostedError> {
     let spec = &options.specification;
     let mut bytes = sum(&[std::mem::size_of::<Int8SemanticOptions>() as u64, spec.revision.capacity() as u64,
         product(spec.claims.capacity() as u64, std::mem::size_of::<crate::tasks::extract::semantic::ClaimRule>() as u64)?])?;
@@ -452,4 +452,4 @@ fn poll(control: &mut impl DecodeStepControl) -> Result<(), HostedError> {
     }
 }
 
-#[cfg(test)] mod tests;
+#[cfg(test)] pub(crate) mod tests;

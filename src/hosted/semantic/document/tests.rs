@@ -70,6 +70,9 @@ fn quote(task: TaskBudget, options: &Int8SemanticOptions, limits: Int8SemanticOb
     -> Result<Int8SemanticObjectDocumentRequirements, HostedError> {
     int8_semantic_object_document_requirements(task, options, &UntrustedEncoding::ByteFallback, limits, None, None)
 }
+pub(crate) fn population_fixture() -> (ExtractionBatchArgs, Int8SemanticOptions, Int8SemanticObjectDocumentHostLimits) {
+    fixture()
+}
 fn prefill(rows: usize) -> Int8PrefillLimits {
     Int8PrefillLimits { max_batch_rows: rows,
         max_extra_scratch_bytes: Int8PrefillLimits::required_extra_scratch_bytes(rows).unwrap() }

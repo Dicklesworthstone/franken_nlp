@@ -1,5 +1,6 @@
 //! Resident INT8 extraction and complete correlated field review for NDJSON.
 //! Fixed schemas and review policies share one compiler, engine and work ledger.
+pub mod document;
 use super::*;
 use crate::{
     batch::extract::semantic::int8::{Int8SemanticExtractionAdmission,

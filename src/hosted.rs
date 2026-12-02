@@ -107,6 +107,8 @@ pub use source_map::SourceMapConfig;
 mod stream;
 pub use stream::{ChatStreamLimits, HostedChatStream};
 pub mod corpus;
+pub use corpus::semantic::document::{Int8SemanticObjectDocumentCorpusRequirements,
+    int8_semantic_object_document_corpus_requirements};
 #[cfg(all(feature = "metadata-store", target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub use corpus::jobs::{Int8QuestionDocumentJobRequirements,

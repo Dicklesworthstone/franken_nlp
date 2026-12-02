@@ -130,6 +130,72 @@ fn prepare<'s>(source: &'s str, schema: &str, encoding: UntrustedEncoding,
         selected, judge_mapping(), &mut Continue).unwrap()
 }
 
+/// Shared population fixture retains the genuine pinned compilers and exact
+/// one-document contracts, without fabricating native execution authority.
+pub(crate) fn population_fixture(encoding: UntrustedEncoding) -> (Int8ObjectExtractionPlanner,
+    ExtractionBatchArgs, Arc<JudgePlanner>, ExecutionIdentity, JudgeLimits, Int8SemanticOptions,
+    Int8ObjectExtractionMapLimits, Int8FaithfulnessMapLimits) {
+    let object = planner(encoding.clone());
+    let (judge, identity) = judge(&object, encoding);
+    let mut extraction = extraction_limits(); extraction.mapping.mapping.reduction.map_batch_chunks = 1;
+    let mut options = options();
+    options.max_model_work = Int8Work { forward_positions: u64::MAX / 4, projected_logits: u64::MAX / 4,
+        attention_pairs: u64::MAX / 4, projections: ProjectionWork { dot_products: u64::MAX / 4, multiply_accumulates: u64::MAX / 4 } };
+    let mut review = judge_mapping(); review.chunks.max_input_bytes += options.limits.max_claim_bytes;
+    (object, request(SCHEMA, ExtractionBatchGrounding::Structural), judge, identity,
+        JudgeLimits::default(), options, extraction, review)
+}
+
+#[test]
+fn actual_population_counter_spans_prior_records_and_all_complete_source_reviews() {
+    let fixture = standard(SOURCE, UntrustedEncoding::SafeBpeV1(compact_limits()));
+    let requests = review_requests(SOURCE, &fields(&fixture), &fixture.options, &mut Continue).unwrap();
+    let baseline = reviews(&fixture, &requests);
+    let prior = baseline.encoding_work;
+    let initial = fixture.expected.initial_encoding_work;
+    let mut used = prior.checked_add(initial).unwrap();
+    let call = compact_limits();
+    let total = SafeBpeWorkLimits { max_input_bytes: 2 * call.max_input_bytes as u64,
+        max_output_tokens: 2 * call.max_output_tokens as u64,
+        max_pair_checks: 2 * call.max_pair_checks, max_pair_bytes: 2 * call.max_pair_bytes };
+    let invocation = InvocationEncoding::new(&fixture.expected.encoding, initial, &mut used, Some(total)).unwrap();
+    let actual = prepare_reviews_with_invocation(&fixture.judge, &fixture.identity, JudgeLimits::default(),
+        &requests, &fixture.expected, &fixture.options, fixture.mapping, invocation, &mut Continue).unwrap();
+    assert_eq!(used, prior.checked_add(baseline.encoding_work).unwrap());
+    assert_eq!(actual.encoding_work, baseline.encoding_work);
+    assert_eq!(actual.work, baseline.work); assert_eq!(actual.prompt_tokens, baseline.prompt_tokens);
+    assert_eq!(actual.maps.len(), baseline.maps.len());
+    for (bounded, original) in actual.maps.iter().zip(&baseline.maps) {
+        assert_eq!(bounded.preflight_metadata(), original.preflight_metadata());
+        assert_eq!(bounded.identities().unwrap(), original.identities().unwrap());
+    }
+}
+
+#[test]
+fn exhausted_population_review_keeps_every_completed_encoding_debit() {
+    let fixture = standard(SOURCE, UntrustedEncoding::SafeBpeV1(compact_limits()));
+    let requests = review_requests(SOURCE, &fields(&fixture), &fixture.options, &mut Continue).unwrap();
+    let baseline = reviews(&fixture, &requests);
+    let all = baseline.encoding_work;
+    let exact = SafeBpeWorkLimits { max_input_bytes: all.input_bytes() as u64,
+        max_output_tokens: all.output_tokens() as u64, max_pair_checks: all.pair_checks(),
+        max_pair_bytes: all.pair_bytes() };
+    for axis in 0..4 {
+        let mut total = exact;
+        match axis { 0 => total.max_input_bytes -= 1, 1 => total.max_output_tokens -= 1,
+            2 => total.max_pair_checks -= 1, _ => total.max_pair_bytes -= 1 }
+        let initial = fixture.expected.initial_encoding_work;
+        let mut used = initial;
+        let invocation = InvocationEncoding::new(&fixture.expected.encoding, initial, &mut used, Some(total)).unwrap();
+        let actual = prepare_reviews_with_invocation(&fixture.judge, &fixture.identity, JudgeLimits::default(),
+            &requests, &fixture.expected, &fixture.options, fixture.mapping, invocation, &mut Continue);
+        assert!(actual.is_err(), "axis {axis}");
+        assert!(used.checked_sub(initial).is_some(), "axis {axis}");
+        assert_ne!(used, initial, "axis {axis}");
+        assert!(encoding_fits(used, total), "axis {axis}");
+    }
+}
+
 #[test]
 fn genuine_preparation_retains_complete_source_and_both_task_contracts() {
     let prepared = prepare(SOURCE, SCHEMA, UntrustedEncoding::ByteFallback, options());

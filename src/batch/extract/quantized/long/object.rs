@@ -105,6 +105,7 @@ impl Int8ObjectExtractionPlanner {
     }
     pub fn base_execution_identity(&self) -> &ExecutionIdentity { self.inner.base_execution_identity() }
     pub fn compiler_limits(&self) -> CompileLimits { self.inner.compiler.compiler_limits }
+    pub fn source_limits(&self) -> crate::grammar::runtime::SourceRuntimeLimits { self.inner.compiler.source_limits }
     pub fn document_encoding(&self) -> &UntrustedEncoding { self.inner.document_encoding() }
     pub(crate) fn base_planner(&self) -> &Int8ExtractionBatchPlanner { &self.inner }
     /// One nonrenewable ledger covers the derived schema, rejected probes and

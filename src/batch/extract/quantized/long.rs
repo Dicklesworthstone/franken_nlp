@@ -180,6 +180,20 @@ impl Int8ExtractionBatchPlanner {
         self.map_encoding.as_ref().map(|ledger| ledger.used.try_lock().map(|used| *used)
             .map_err(|_| BatchCode::Admission.into())).transpose()
     }
+    /// Compose later task-owned planning with the exact map invocation ledger.
+    /// The guard survives success, refusal and unwind; no copied counter can
+    /// replace completed debits or permit concurrent/reentrant preparation.
+    pub(crate) fn with_map_document_encoding_work<T>(&self,
+        run: impl FnOnce(&mut SafeBpeWork, Option<SafeBpeWorkLimits>) -> T) -> Result<T, BatchFault> {
+        self.map_document_encoding_workspace_bytes()?;
+        match &self.map_encoding {
+            Some(ledger) => {
+                let mut used = ledger.used.try_lock().map_err(|_| BatchCode::Admission)?;
+                Ok(run(&mut used, Some(ledger.limits)))
+            }
+            None => Ok(run(&mut SafeBpeWork::default(), None)),
+        }
+    }
     /// Extra transient encoder and ledger storage, beside all retained plans.
     /// A record-local policy alone cannot authorize repeated document probes.
     pub fn map_document_encoding_workspace_bytes(&self) -> Result<u64, BatchFault> {

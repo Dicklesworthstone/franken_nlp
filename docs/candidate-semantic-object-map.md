@@ -142,6 +142,33 @@ All entry points use real constrained extraction and real full-vocabulary
 faithfulness heads. There is no synthetic success path, hidden retry, automatic
 model download, sampling, tool execution, or field repair.
 
+### Resident complete-document processing
+
+`batch::extract::semantic::int8::document::Int8SemanticObjectDocumentBatchPlanner`
+binds one original schema, extraction compiler, review policy and judge to a
+resident document population. `NativeInt8SemanticObjectDocumentBatch` runs each
+complete original document through the same reconciliation and full-source
+review task. A prepared document is opaque and bound to its originating factory
+and exact source allocation; a different factory or stale prepared source is
+refused. Each factory can authorize one processor invocation, preventing a new
+processor from resetting its native or tokenizer counters.
+
+`NlpEngine::corpus_int8_semantic_object_documents_scheduled` retains the model,
+compilers, vocabulary, native context and optional numerical team across ordered
+NDJSON records. `int8_semantic_object_document_corpus_requirements` quotes the
+complete retained extraction/review frontier plus transport and output storage
+before private input or model IO. Its result is
+`Int8SemanticObjectDocumentCorpusRequirements`.
+
+`Int8SemanticObjectDocumentBatchLimits` separately caps the whole invocation's
+five native work axes, grammar-mask visits and independent source verification.
+Every admitted attempt reserves its complete declared extraction-and-review
+ceiling. Failed execution, early EOS, record boundaries and flush controls never
+return that authority. Compact encoding uses one actual shared ledger for
+initial chunk planning, reconstruction and every later field-review map;
+failed encoding work remains spent. Original source ownership survives worker
+drain, and a successful stream footer follows physical team completion.
+
 ## Verification status
 
 The implementation includes model-free regression cases for exact object

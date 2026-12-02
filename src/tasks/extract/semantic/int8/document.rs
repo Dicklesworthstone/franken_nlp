@@ -191,17 +191,32 @@ impl<'s> PreparedInt8SemanticObjectDocument<'s> {
     pub fn execute_with_control<C: DecodeStepControl>(self, admitted: &[ExecutionIdentity],
         engine: &mut StrictInt8Engine<'_>, vocabulary: &ExtractionVocabulary, control: &mut C)
         -> Result<Int8SemanticObjectDocumentRun, Int8SemanticObjectDocumentError> {
-        self.execute_with_prefill(admitted, engine, vocabulary, None, control)
+        self.execute_with_prefill(admitted, engine, vocabulary, None, None, control)
     }
     pub fn execute_layer_major_with_control<C: DecodeStepControl>(self, admitted: &[ExecutionIdentity],
         engine: &mut StrictInt8Engine<'_>, vocabulary: &ExtractionVocabulary,
         prefill: Int8PrefillLimits, control: &mut C)
         -> Result<Int8SemanticObjectDocumentRun, Int8SemanticObjectDocumentError> {
-        self.execute_with_prefill(admitted, engine, vocabulary, Some(prefill), control)
+        self.execute_with_prefill(admitted, engine, vocabulary, Some(prefill), None, control)
     }
+    /// The resident factory retains the actual map ledger through all later
+    /// review planning. Already charged preparation is not debited again;
+    /// failed or cancelled review work remains spent by the original run.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_with_invocation_encoding_work<C: DecodeStepControl>(self,
+        admitted: &[ExecutionIdentity], engine: &mut StrictInt8Engine<'_>,
+        vocabulary: &ExtractionVocabulary, prefill: Option<Int8PrefillLimits>,
+        used: &mut SafeBpeWork, total: Option<SafeBpeWorkLimits>, control: &mut C)
+        -> Result<Int8SemanticObjectDocumentRun, Int8SemanticObjectDocumentError> {
+        poll_document(control)?;
+        let invocation = InvocationEncoding::new(self.input_encoding(),
+            self.input_encoding_work().unwrap_or_default(), used, total)?;
+        self.execute_with_prefill(admitted, engine, vocabulary, prefill, invocation, control)
+    }
+    #[allow(clippy::too_many_arguments)]
     fn execute_with_prefill<C: DecodeStepControl>(self, admitted: &[ExecutionIdentity],
         engine: &mut StrictInt8Engine<'_>, vocabulary: &ExtractionVocabulary,
-        prefill: Option<Int8PrefillLimits>, control: &mut C)
+        prefill: Option<Int8PrefillLimits>, invocation: Option<InvocationEncoding<'_>>, control: &mut C)
         -> Result<Int8SemanticObjectDocumentRun, Int8SemanticObjectDocumentError> {
         poll_document(control)?;
         if let Some(limits) = prefill {
@@ -214,8 +229,8 @@ impl<'s> PreparedInt8SemanticObjectDocument<'s> {
             admitted, engine, vocabulary, prefill, control)?;
         let fields = prepare_fields(&schema, &extraction, &expected, &options, control)?;
         let requests = review_requests(source, &fields, &options, control)?;
-        let reviews = prepare_reviews(&judge, &judge_identity, judge_limits, &requests,
-            &expected, &options, judge_mapping, control)?;
+        let reviews = prepare_reviews_with_invocation(&judge, &judge_identity, judge_limits, &requests,
+            &expected, &options, judge_mapping, invocation, control)?;
         reviews.preflight(engine, options.specification.judge_budget.max_kv_bytes, control)?;
         let mut outputs = vector(reviews.maps.len())?;
         for plan in &reviews.maps {
@@ -286,9 +301,19 @@ struct PreparedReviews<'a> {
     encoding_work: SafeBpeWork,
 }
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn prepare_reviews<'a, C: DecodeStepControl>(judge: &JudgePlanner, identity: &ExecutionIdentity,
     planning: JudgeLimits, requests: &'a [JudgeRequest], expected: &Int8SemanticObjectDocumentPreflight,
     options: &Int8SemanticOptions, mapping: Int8FaithfulnessMapLimits, control: &mut C)
+    -> Result<PreparedReviews<'a>, Int8SemanticObjectDocumentError> {
+    prepare_reviews_with_invocation(judge, identity, planning, requests, expected, options,
+        mapping, None, control)
+}
+#[allow(clippy::too_many_arguments)]
+fn prepare_reviews_with_invocation<'a, C: DecodeStepControl>(judge: &JudgePlanner, identity: &ExecutionIdentity,
+    planning: JudgeLimits, requests: &'a [JudgeRequest], expected: &Int8SemanticObjectDocumentPreflight,
+    options: &Int8SemanticOptions, mapping: Int8FaithfulnessMapLimits,
+    mut invocation: Option<InvocationEncoding<'_>>, control: &mut C)
     -> Result<PreparedReviews<'a>, Int8SemanticObjectDocumentError> {
     let context = PlanContext::new(identity, options.specification.judge_budget)
         .map_err(|_| Int8SemanticObjectDocumentError::Contract)?;
@@ -296,8 +321,18 @@ fn prepare_reviews<'a, C: DecodeStepControl>(judge: &JudgePlanner, identity: &Ex
         prompt_tokens: 0, encoding_work: expected.initial_encoding_work };
     for request in requests {
         poll_document(control)?;
-        let plan = judge.plan_int8_faithfulness_document_with_encoding_work(request,
-            &context, planning, mapping, control, &mut review.encoding_work)?;
+        let plan = match invocation.as_mut() {
+            None => judge.plan_int8_faithfulness_document_with_encoding_work(request,
+                &context, planning, mapping, control, &mut review.encoding_work),
+            Some(invocation) => {
+                let effective = invocation.remaining_policy(&expected.encoding, review.encoding_work)?;
+                let mut delta = SafeBpeWork::default();
+                let result = judge.plan_int8_faithfulness_document_with_encoding_budget(request,
+                    &context, planning, mapping, control, &effective, &mut delta);
+                invocation.debit(&mut review.encoding_work, delta)?;
+                result
+            }
+        }?;
         if plan.preflight_metadata().source_span() != expected.extraction.source_span() {
             return Err(Int8SemanticObjectDocumentError::Accounting);
         }
@@ -627,4 +662,4 @@ impl<C: DecodeStepControl> std::io::Write for ControlledDigest<'_, C> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
