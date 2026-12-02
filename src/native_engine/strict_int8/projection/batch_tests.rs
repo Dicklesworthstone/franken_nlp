@@ -13,10 +13,11 @@ impl DecodeStepControl for Continue {
 struct BatchExecutor<'view, 'weights> {
     weights: &'view Int8WeightView<'weights>, capacity: usize, batch_calls: usize,
     stop: Option<DecodeCancellationKind>, stats: Int8ProjectionStats,
+    head_calls: usize, stop_head: Option<(usize, DecodeCancellationKind)>,
 }
 impl<'view, 'weights> BatchExecutor<'view, 'weights> {
     fn new(weights: &'view Int8WeightView<'weights>, capacity: usize) -> Self {
-        Self { weights, capacity, batch_calls: 0, stop: None,
+        Self { weights, capacity, batch_calls: 0, stop: None, head_calls: 0, stop_head: None,
             stats: Int8ProjectionStats { team_width: 2, ..Default::default() } }
     }
     fn completed(&mut self, rows: usize) {
@@ -36,6 +37,10 @@ impl Int8ProjectionExecutor for BatchExecutor<'_, '_> {
     }
     fn project_f32_into(&mut self, op: Int8ProjectionOp, input: &ActivationBuffer,
         rows: LinearRows<'_>, output: &mut [f32], control: &mut dyn DecodeStepControl) -> Result<(), StrictInt8Error> {
+        self.head_calls += 1;
+        if let Some((call, cause)) = self.stop_head {
+            if self.head_calls == call { return Err(StrictInt8Error::Cancelled(cause)); }
+        }
         let matrix = self.weights.projection(op)?; let count = rows.checked_count(matrix.rows())?;
         matrix.project_f32_range_into(input.values()?, input.scale()?, rows, 0..count, output, control)?;
         self.completed(count); Ok(())
@@ -54,6 +59,114 @@ impl Int8ProjectionExecutor for BatchExecutor<'_, '_> {
         }
         self.completed(inputs.len() * count); Ok(())
     }
+}
+
+#[test]
+fn cohort_heads_keep_sequence_order_exact_bits_and_one_complete_debit() {
+    let fixture = ProjectionFixture::new(17); let weights = fixture.weights();
+    for count in [1, 3, 5] { for rows in [LinearRows::All, LinearRows::Selected(&[0, 3, 9])] {
+        let mut inputs = inputs(count); inputs.reverse();
+        let n = rows.checked_count(weights.head.rows()).unwrap();
+        let work = ProjectionWork::for_shape(count * n, weights.head.columns()).unwrap();
+        let mut expected = vec![0.0; count * n]; let mut actual = vec![f32::NAN; count * n];
+        let mut serial = ProjectionLedger::new(work); let mut ledger = ProjectionLedger::new(work);
+        project_cohort_f32(&mut None, weights.head, &inputs, rows,
+            &mut expected, &mut serial, &mut Continue).unwrap();
+        let mut executor = BatchExecutor::new(&weights, count);
+        {
+            let mut installed: Option<&mut dyn Int8ProjectionExecutor> = Some(&mut executor);
+            project_cohort_f32(&mut installed, weights.head, &inputs, rows,
+                &mut actual, &mut ledger, &mut Continue).unwrap();
+            assert_eq!(project_cohort_f32(&mut installed, weights.head, &inputs, rows,
+                &mut actual, &mut ledger, &mut Continue),
+                Err(StrictInt8Error::Linear(LinearError::WorkBudget)));
+        }
+        assert_eq!(actual.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
+            expected.iter().map(|value| value.to_bits()).collect::<Vec<_>>());
+        assert_eq!(ledger.reserved(), serial.reserved()); assert_eq!(ledger.reserved(), work);
+        assert_eq!(executor.head_calls, count); assert_eq!(executor.batch_calls, 0);
+        assert_eq!(executor.stats.completed_rows, (count * n) as u64);
+    } }
+}
+
+#[test]
+fn cohort_head_preflight_checks_every_sequence_before_any_dispatch() {
+    let fixture = ProjectionFixture::new(19); let weights = fixture.weights();
+    let work = ProjectionWork::for_shape(30, 6).unwrap();
+    for case in 0..7 {
+        let mut inputs = inputs(3); let mut cap = work; let mut length = 30; let mut capacity = 3;
+        let mut rows = LinearRows::All;
+        match case {
+            0 => { assert!(inputs[2].encode_f32(&[f32::NAN; 6]).is_err()); },
+            1 => cap.dot_products -= 1,
+            2 => cap.multiply_accumulates -= 1,
+            3 => length -= 1,
+            4 => capacity -= 1,
+            5 => { rows = LinearRows::Selected(&[10]); length = 3; },
+            _ => inputs.clear(),
+        }
+        let mut executor = BatchExecutor::new(&weights, capacity);
+        let mut ledger = ProjectionLedger::new(cap); let mut output = vec![91.0; length];
+        {
+            let mut installed: Option<&mut dyn Int8ProjectionExecutor> = Some(&mut executor);
+            assert!(project_cohort_f32(&mut installed, weights.head, &inputs, rows,
+                &mut output, &mut ledger, &mut Continue).is_err(), "case {case}");
+        }
+        assert_eq!(executor.head_calls, 0); assert_eq!(ledger.reserved(), ProjectionWork::default());
+        assert!(output.iter().all(|value| *value == 91.0));
+    }
+}
+
+#[test]
+fn a_late_cohort_head_stop_keeps_its_cause_and_the_complete_nonrefundable_debit() {
+    use DecodeCancellationKind::*;
+    let fixture = ProjectionFixture::new(23); let weights = fixture.weights(); let inputs = inputs(3);
+    let work = ProjectionWork::for_shape(30, 6).unwrap();
+    for cause in [User, Timeout, Deadline, PollQuota, CostBudget, FailFast, RaceLost,
+        ParentCancelled, ResourceUnavailable, Shutdown, LinkedExit] {
+        let mut executor = BatchExecutor::new(&weights, 3); executor.stop_head = Some((2, cause));
+        let mut ledger = ProjectionLedger::new(work); let mut output = [91.0; 30];
+        {
+            let mut installed: Option<&mut dyn Int8ProjectionExecutor> = Some(&mut executor);
+            assert_eq!(project_cohort_f32(&mut installed, weights.head, &inputs, LinearRows::All,
+                &mut output, &mut ledger, &mut Continue), Err(StrictInt8Error::Cancelled(cause)));
+        }
+        assert_eq!(ledger.reserved(), work); assert_eq!(executor.head_calls, 2);
+        assert_eq!(executor.stats.completed_rows, 10); assert_eq!(&output[10..], &[91.0; 20]);
+    }
+}
+
+#[test]
+fn cohort_team_binding_and_packed_capacity_refuse_without_native_mutation() {
+    use crate::native_engine::strict_int8::cohort::{Int8CohortEngine, packed::CohortTokenRun};
+    let fixture = ProjectionFixture::new(29); let foreign = ProjectionFixture::new(30);
+    let weights = fixture.weights();
+    let required = Int8MemoryRequirement::for_cohort(&[3, 3]).unwrap();
+    let memory = Int8MemoryBudget { max_kv_bytes: required.kv_bytes, max_rope_bytes: required.rope_bytes,
+        max_scratch_payload_bytes: required.scratch_payload_bound };
+    for (view, capacity) in [(foreign.weights(), 2), (fixture.weights(), 1)] {
+        let mut executor = BatchExecutor::new(&view, capacity);
+        assert!(matches!(Int8CohortEngine::new(fixture.weights(), &[3, 3], memory).unwrap()
+            .with_projection_executor(&mut executor), Err(StrictInt8Error::ProjectionExecutor)));
+        assert_eq!(executor.batch_calls, 0); assert_eq!(executor.head_calls, 0);
+    }
+    let mut executor = BatchExecutor::new(&weights, 2);
+    let mut engine = Int8CohortEngine::new(fixture.weights(), &[3, 3], memory).unwrap()
+        .with_projection_executor(&mut executor).unwrap();
+    let prefill = Int8PrefillLimits { max_batch_rows: 3,
+        max_extra_scratch_bytes: Int8PrefillLimits::required_extra_scratch_bytes(3).unwrap() };
+    {
+        let mut control = Continue;
+        let mut session = engine.session(&[Int8RunBudget::exact(Int8Work::default()); 2], &mut control).unwrap();
+        assert_eq!(session.append_packed(&[CohortTokenRun { sequence: 0, tokens: &[1, 2] },
+            CohortTokenRun { sequence: 1, tokens: &[3] }], prefill), Err(StrictInt8Error::ProjectionExecutor));
+        for sequence in 0..2 {
+            assert_eq!(session.position(sequence).unwrap(), 0);
+            assert_eq!(session.work(sequence).unwrap(), Int8Work::default());
+        }
+    }
+    assert!(!engine.is_poisoned()); engine.check_idle().unwrap();
+    drop(engine); assert_eq!(executor.batch_calls, 0); assert_eq!(executor.head_calls, 0);
 }
 fn inputs(rows: usize) -> Vec<ActivationBuffer> {
     (0..rows).map(|index| {

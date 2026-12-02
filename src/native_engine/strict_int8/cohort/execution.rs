@@ -2,16 +2,17 @@
 use super::*;
 use crate::native_engine::looprun::GroupLayerExecutor;
 
-pub(super) struct Executor<'a, C> {
+pub(super) struct Executor<'a, 'executor, C> {
     pub(super) final_norm: &'a [Bf16], pub(super) rope: &'a RopeTablesF32,
     pub(super) sequences: &'a mut [Sequence], pub(super) activations: &'a mut [ActivationBuffer],
     pub(super) normalized: &'a mut [Bf16], pub(super) attention: &'a mut [f32],
     pub(super) projected: &'a mut prefill::PrefillProjectionWorkspace,
+    pub(super) projection: &'a mut Option<&'executor mut (dyn Int8ProjectionExecutor + 'executor)>,
     pub(super) steps: &'a [CohortToken], pub(super) positions: &'a [usize],
     pub(super) ledger: &'a mut ProjectionLedger, pub(super) control: &'a mut C,
     pub(super) completed: usize, pub(super) norms: usize,
 }
-impl<'w, C: DecodeStepControl> GroupLayerExecutor<Int8Layer<'w>> for Executor<'_, C> {
+impl<'w, C: DecodeStepControl> GroupLayerExecutor<Int8Layer<'w>> for Executor<'_, '_, C> {
     type HiddenGroup = Vec<Vec<Bf16>>;
     type Error = StrictInt8Error;
     fn layer_group(&mut self, binding: &LayerBinding<'_, Int8Layer<'w>>, hidden: &mut Self::HiddenGroup)
@@ -20,25 +21,33 @@ impl<'w, C: DecodeStepControl> GroupLayerExecutor<Int8Layer<'w>> for Executor<'_
             || binding.kv_slot() != self.completed || hidden.len() != self.steps.len()
             || hidden.iter().any(|row| row.len() != H) { return Err(StrictInt8Error::Boundary); }
         let layer = binding.weights();
+        let operation = |kind| Int8ProjectionOp::Layer { layer: binding.layer_index(), kind };
         let rails = self.projected.active(self.steps.len())?;
         encode_norms(hidden, layer.norm1, self.activations, self.normalized, self.control)?;
-        project_group(layer.q, self.activations, rails.query, self.ledger, self.control)?;
-        project_group(layer.k, self.activations, rails.key, self.ledger, self.control)?;
-        project_group(layer.v, self.activations, rails.value, self.ledger, self.control)?;
+        projection::project_batch_bf16(self.projection, operation(Int8ProjectionKind::Query),
+            layer.q, self.activations, LinearRows::All, rails.query, self.ledger, self.control)?;
+        projection::project_batch_bf16(self.projection, operation(Int8ProjectionKind::Key),
+            layer.k, self.activations, LinearRows::All, rails.key, self.ledger, self.control)?;
+        projection::project_batch_bf16(self.projection, operation(Int8ProjectionKind::Value),
+            layer.v, self.activations, LinearRows::All, rails.value, self.ledger, self.control)?;
         attend_sequences(rails.query, rails.key, rails.value, self.steps, self.positions,
             binding.kv_slot(), self.rope, self.sequences, self.attention, self.control)?;
         for (input, row) in self.activations.iter_mut().zip(rails.query.chunks_exact(Q)) { input.encode_bf16(row)?; }
-        project_group(layer.o, self.activations, rails.update, self.ledger, self.control)?;
+        projection::project_batch_bf16(self.projection, operation(Int8ProjectionKind::AttentionOutput),
+            layer.o, self.activations, LinearRows::All, rails.update, self.ledger, self.control)?;
         add_rows(hidden, rails.update, self.control)?;
         encode_norms(hidden, layer.norm2, self.activations, self.normalized, self.control)?;
-        project_group(layer.gate, self.activations, rails.gate, self.ledger, self.control)?;
-        project_group(layer.up, self.activations, rails.up, self.ledger, self.control)?;
+        projection::project_batch_bf16(self.projection, operation(Int8ProjectionKind::Gate),
+            layer.gate, self.activations, LinearRows::All, rails.gate, self.ledger, self.control)?;
+        projection::project_batch_bf16(self.projection, operation(Int8ProjectionKind::Up),
+            layer.up, self.activations, LinearRows::All, rails.up, self.ledger, self.control)?;
         for ((input, gate), up) in self.activations.iter_mut().zip(rails.gate.chunks_exact_mut(I)).zip(rails.up.chunks_exact(I)) {
             poll(self.control)?;
             swiglu_f32_cast_back_in_place(gate, up).map_err(|_| StrictInt8Error::Primitive)?;
             input.encode_bf16(gate)?;
         }
-        project_group(layer.down, self.activations, rails.update, self.ledger, self.control)?;
+        projection::project_batch_bf16(self.projection, operation(Int8ProjectionKind::Down),
+            layer.down, self.activations, LinearRows::All, rails.update, self.ledger, self.control)?;
         add_rows(hidden, rails.update, self.control)?;
         self.completed += 1; Ok(())
     }
@@ -71,11 +80,6 @@ fn encode_norms<C: DecodeStepControl>(hidden: &[Vec<Bf16>], scale: &[Bf16],
     }
     Ok(())
 }
-fn project_group<C: DecodeStepControl>(matrix: QuantizedLinear<'_>, inputs: &[ActivationBuffer],
-    output: &mut [Bf16], ledger: &mut ProjectionLedger, control: &mut C) -> Result<(), StrictInt8Error> {
-    matrix.project_batch_bf16_into(inputs, LinearRows::All, output, ledger, control)?; Ok(())
-}
-
 /// Check a complete address program before its first append. Repeated sequence
 /// slots are permitted ONLY for consecutive positions in one contiguous run.
 /// Neither positions nor documents are padded, broadcast, sorted or repaired.
@@ -179,7 +183,7 @@ mod workspace_tests {
         // writes or projections are simulated by the empty execution rails.
         let mut executor = Executor { final_norm: &scale, rope: &rope,
             sequences: &mut [], activations: &mut [], normalized: &mut normalized,
-            attention: &mut [], projected: &mut projected, steps: &steps, positions: &[],
+            attention: &mut [], projected: &mut projected, projection: &mut None, steps: &steps, positions: &[],
             ledger: &mut ledger, control: &mut Control, completed: 0, norms: 0 };
         assert_eq!(executor.final_norm_group(&mut hidden), Err(StrictInt8Error::Boundary));
         assert_eq!(hidden, expected);

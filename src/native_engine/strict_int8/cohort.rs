@@ -48,6 +48,9 @@ pub struct Int8CohortEngine<'weights> {
     weights: Int8WeightView<'weights>, rope: RopeTablesF32,
     sequences: Vec<Sequence>, activations: Vec<ActivationBuffer>, state: RunState,
     normalized: Vec<Bf16>, attention: Vec<f32>, projected: prefill::PrefillProjectionWorkspace,
+    // Exclusive get_mut() access preserves Send + Sync without taking a lock
+    // across native work or the hosted blocking/scoped-team boundary.
+    projection: Mutex<Option<&'weights mut (dyn Int8ProjectionExecutor + 'weights)>>,
 }
 impl<'weights> Int8CohortEngine<'weights> {
     pub fn new(weights: Int8WeightView<'weights>, contexts: &[usize], memory: Int8MemoryBudget)
@@ -64,7 +67,32 @@ impl<'weights> Int8CohortEngine<'weights> {
         Ok(Self { weights, rope: RopeTablesF32::nanbeige(longest).map_err(|_| StrictInt8Error::Rope)?,
             sequences, activations, state: RunState::default(),
             normalized: filled(H, Bf16::from_bits(0))?, attention: filled(longest, 0.0_f32)?,
-            projected: prefill::PrefillProjectionWorkspace::try_new(contexts.len())? })
+            projected: prefill::PrefillProjectionWorkspace::try_new(contexts.len())?,
+            projection: Mutex::new(None) })
+    }
+    /// Apply one hardware-checked kernel before the cohort enters its session.
+    pub fn with_kernel(mut self, kernel: Int8Kernel) -> Self {
+        self.weights = self.weights.with_kernel(kernel); self
+    }
+    /// Only the hosted fixed team may supply this separately admitted owner.
+    /// Its activation capacity must cover all resident rows; packed prompts
+    /// additionally check their complete token capacity before native work.
+    #[cfg(any(feature = "asupersync-runtime", test))]
+    pub(crate) fn with_projection_executor(mut self,
+        executor: &'weights mut (dyn Int8ProjectionExecutor + 'weights)) -> Result<Self, StrictInt8Error> {
+        projection::check_binding(self.weights.artifact_identity(), self.weights.kernel_kind(), executor)?;
+        if executor.max_batch_rows() < self.sequences.len() {
+            return Err(StrictInt8Error::ProjectionExecutor);
+        }
+        *self.projection.get_mut().map_err(|_| StrictInt8Error::ProjectionExecutor)? = Some(executor);
+        Ok(self)
+    }
+    fn check_projection_capacity(&mut self, rows: usize) -> Result<(), StrictInt8Error> {
+        if let Some(executor) = self.projection.get_mut().map_err(|_| StrictInt8Error::ProjectionExecutor)?.as_ref() {
+            projection::check_binding(self.weights.artifact_identity(), self.weights.kernel_kind(), &**executor)?;
+            if rows > executor.max_batch_rows() { return Err(StrictInt8Error::ProjectionExecutor); }
+        }
+        Ok(())
     }
     pub fn artifact_identity(&self) -> &ArtifactIdentity { self.weights.identity }
     pub fn sequence_count(&self) -> usize { self.sequences.len() }
@@ -85,6 +113,7 @@ impl<'weights> Int8CohortEngine<'weights> {
         -> Result<Int8CohortSession<'run, 'weights, C>, StrictInt8Error> {
         self.check_idle()?;
         if budgets.len() != self.sequences.len() { return Err(StrictInt8Error::Input); }
+        self.check_projection_capacity(self.sequences.len())?;
         let mut accounts = reserve(budgets.len())?;
         let mut projections = ProjectionWork::default();
         for &budget in budgets {
@@ -161,6 +190,7 @@ impl<C: DecodeStepControl> Int8CohortSession<'_, '_, C> {
     pub fn append_group(&mut self, steps: &[CohortToken]) -> Result<(), StrictInt8Error> {
         self.engine.state.check()?;
         check_indices(steps.iter().map(|step| step.sequence), self.accounts.len())?;
+        self.engine.check_projection_capacity(steps.len())?;
         if steps.iter().any(|step| step.token as usize >= V) { return Err(StrictInt8Error::Input); }
         let mut positions = reserve(steps.len())?;
         let mut quotes = reserve(steps.len())?;
@@ -185,6 +215,7 @@ impl<C: DecodeStepControl> Int8CohortSession<'_, '_, C> {
         let mut executor = execution::Executor { final_norm: engine.weights.final_norm, rope: &engine.rope,
             sequences: &mut engine.sequences, activations: &mut engine.activations[..steps.len()],
             normalized: &mut engine.normalized, attention: &mut engine.attention, projected: &mut engine.projected,
+            projection: engine.projection.get_mut().map_err(|_| StrictInt8Error::ProjectionExecutor)?,
             steps, positions: &positions, ledger: &mut self.ledger, control: &mut *self.control, completed: 0, norms: 0 };
         runner.run_group(&mut executor, &mut hidden)?;
         if executor.completed != KV_SLOT_COUNT || executor.norms != 2 { return Err(StrictInt8Error::Boundary); }
@@ -202,6 +233,7 @@ impl<C: DecodeStepControl> Int8CohortSession<'_, '_, C> {
     pub fn logits_group(&mut self, sequences: &[usize], rows: LinearRows<'_>) -> Result<Vec<f32>, StrictInt8Error> {
         self.engine.state.check()?;
         check_indices(sequences.iter().copied(), self.accounts.len())?;
+        self.engine.check_projection_capacity(sequences.len())?;
         let count = rows.checked_count(V)?;
         let mut quotes = reserve(sequences.len())?;
         let mut total = ProjectionWork::default();
@@ -218,7 +250,9 @@ impl<C: DecodeStepControl> Int8CohortSession<'_, '_, C> {
             poll(self.control)?;
             input.encode_bf16(self.engine.sequences[sequence].hidden.as_deref().ok_or(StrictInt8Error::EmptyHidden)?)?;
         }
-        self.engine.weights.head.project_batch_f32_into(&self.engine.activations[..sequences.len()],
+        projection::project_cohort_f32(
+            self.engine.projection.get_mut().map_err(|_| StrictInt8Error::ProjectionExecutor)?,
+            self.engine.weights.head, &self.engine.activations[..sequences.len()],
             rows, &mut output, &mut self.ledger, &mut *self.control)?;
         for (&sequence, quote) in sequences.iter().zip(quotes) {
             self.accounts[sequence].work = self.accounts[sequence].work.checked_add(quote)?;

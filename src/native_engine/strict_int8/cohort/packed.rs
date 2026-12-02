@@ -24,6 +24,9 @@ impl<C: DecodeStepControl> Int8CohortSession<'_, '_, C> {
         -> Result<(), StrictInt8Error> {
         self.engine.state.check()?;
         let count = check_runs(runs, self.accounts.len(), limits)?;
+        // Refuse the entire physical pack before allocating its extra rails,
+        // charging work or touching any sequence's KV/hidden state.
+        self.engine.check_projection_capacity(count)?;
         let mut steps = reserve(count)?;
         let mut positions = reserve(count)?;
         let mut quotes = reserve(runs.len())?;
@@ -63,6 +66,7 @@ impl<C: DecodeStepControl> Int8CohortSession<'_, '_, C> {
             final_norm: engine.weights.final_norm, rope: &engine.rope,
             sequences: &mut engine.sequences, activations: &mut activations,
             normalized: &mut engine.normalized, attention: &mut engine.attention, projected: &mut projected,
+            projection: engine.projection.get_mut().map_err(|_| StrictInt8Error::ProjectionExecutor)?,
             steps: &steps, positions: &positions, ledger: &mut self.ledger,
             control: &mut *self.control, completed: 0, norms: 0,
         };

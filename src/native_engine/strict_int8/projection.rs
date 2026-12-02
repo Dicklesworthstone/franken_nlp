@@ -165,6 +165,33 @@ pub(super) fn project_batch_bf16<'executor, C: DecodeStepControl>(
     }
 }
 
+/// The cohort's complete head is charged once before any sequence projects.
+/// A persistent team reuses its existing single-activation f32 stripes for
+/// each independent sequence, keeping child storage independent of M*V.
+/// Decoder projections still batch their activation rows. With no executor,
+/// retain the existing shared-weight, activation-batched scalar/SIMD head.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn project_cohort_f32<'executor, C: DecodeStepControl>(
+    executor: &mut Option<&'executor mut (dyn Int8ProjectionExecutor + 'executor)>,
+    matrix: QuantizedLinear<'_>, inputs: &[ActivationBuffer], rows: LinearRows<'_>,
+    output: &mut [f32], ledger: &mut ProjectionLedger, control: &mut C)
+    -> Result<(), StrictInt8Error> {
+    match executor {
+        Some(executor) => {
+            if inputs.len() > executor.max_batch_rows() {
+                return Err(StrictInt8Error::ProjectionExecutor);
+            }
+            let count = rows.checked_count(matrix.rows())?;
+            matrix.reserve_batch_projection(inputs, rows, output.len(), ledger)?;
+            for (input, output) in inputs.iter().zip(output.chunks_exact_mut(count)) {
+                executor.project_f32_into(Int8ProjectionOp::Head, input, rows, output, control)?;
+            }
+            Ok(())
+        }
+        None => matrix.project_batch_f32_into(inputs, rows, output, ledger, control).map_err(Into::into),
+    }
+}
+
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
