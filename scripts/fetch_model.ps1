@@ -291,15 +291,28 @@ function Test-EffectiveHost([Uri]$Uri) {
     return $downloadHost -eq 'huggingface.co' -or $downloadHost -eq 'cdn-lfs.huggingface.co' -or $downloadHost -like '*.xethub.hf.co' -or $downloadHost -like '*.cdn.hf.co'
 }
 
-function Wait-FetchTask([Threading.Tasks.Task]$Task) {
+function Wait-FetchTask([Threading.Tasks.Task]$Task, [TimeSpan]$IdleTimeout = [TimeSpan]::FromSeconds(60)) {
     # Blocking GetResult on a silent HTTP body prevents PowerShell from
     # observing Ctrl+C / Stop. Yield at a bounded interval until the owned
-    # operation finishes; the transfer's finally cancels and drains on Stop.
-    while (-not $Task.IsCompleted) { Start-Sleep -Milliseconds 100 }
+    # operation finishes; the transfer's finally cancels and drains on Stop
+    # or timeout. HttpClient.Timeout does not cover the response body when
+    # ResponseHeadersRead is selected, so every body read needs this bound.
+    if ($IdleTimeout -le [TimeSpan]::Zero) { throw [ArgumentOutOfRangeException]::new('IdleTimeout') }
+    $idle = [Diagnostics.Stopwatch]::StartNew()
+    while (-not $Task.IsCompleted) {
+        if ($idle.Elapsed -ge $IdleTimeout) {
+            throw [TimeoutException]::new("source transfer made no progress within $($IdleTimeout.TotalSeconds) seconds")
+        }
+        Start-Sleep -Milliseconds 100
+    }
     return $Task.GetAwaiter().GetResult()
 }
 
-function Download-Partial([string]$Url, [string]$Partial, [string]$Journal, $Entry) {
+function Download-Partial([string]$Url, [string]$Partial, [string]$Journal, $Entry,
+    [TimeSpan]$IdleTimeout = [TimeSpan]::FromSeconds(60)) {
+    # True means transport completed, pending the caller's digest check. False
+    # means an HTTP 200 refused a nonempty Range before any body was consumed;
+    # the caller may quarantine/re-admit one fresh transfer after cleanup.
     $lastError = $null
     for ($attempt = 1; $attempt -le 4; $attempt++) {
         try {
@@ -313,7 +326,7 @@ function Download-Partial([string]$Url, [string]$Partial, [string]$Journal, $Ent
             # A prior body may have completed just before its transport failed.
             # Its bound journal and the caller's SHA-256 verification decide
             # whether it can activate; never issue an un-ranged second GET.
-            if ($start -eq $Entry.Length) { return }
+            if ($start -eq $Entry.Length) { return $true }
             $expectedBodyBytes = $Entry.Length - $start
             $requestedUri = [Uri]$Url
             $handler = [Net.Http.HttpClientHandler]::new()
@@ -327,6 +340,7 @@ function Download-Partial([string]$Url, [string]$Partial, [string]$Journal, $Ent
             $pendingTransfer = $null
             $transferCancellation = [Threading.CancellationTokenSource]::new()
             $cleanupError = $null
+            $rangeRefused = $false
             try {
                 for ($redirects = 0; ; $redirects++) {
                     if (-not $TestBaseUrl -and -not (Test-EffectiveHost $requestedUri)) {
@@ -337,7 +351,7 @@ function Download-Partial([string]$Url, [string]$Partial, [string]$Journal, $Ent
                     $request.Headers.UserAgent.ParseAdd($UserAgent)
                     if ($start -gt 0) { $request.Headers.Range = [Net.Http.Headers.RangeHeaderValue]::Parse("bytes=$start-") }
                     $pendingTransfer = $client.SendAsync($request, [Net.Http.HttpCompletionOption]::ResponseHeadersRead, $transferCancellation.Token)
-                    $response = Wait-FetchTask $pendingTransfer
+                    $response = Wait-FetchTask $pendingTransfer $IdleTimeout
                     $pendingTransfer = $null
                     if ([int]$response.StatusCode -notin @(301, 302, 303, 307, 308)) { break }
                     if ($redirects -ge 8) { throw 'redirect limit exceeded maximum=8' }
@@ -351,7 +365,9 @@ function Download-Partial([string]$Url, [string]$Partial, [string]$Journal, $Ent
                     $request.Dispose(); $request = $null
                 }
                 if (-not $response.IsSuccessStatusCode) { throw "HTTP status $([int]$response.StatusCode)" }
-                if ($start -gt 0) {
+                if ($start -gt 0 -and $response.StatusCode -eq [Net.HttpStatusCode]::OK) {
+                    $rangeRefused = $true
+                } elseif ($start -gt 0) {
                     if ($response.StatusCode -ne [Net.HttpStatusCode]::PartialContent) { throw 'server refused secure Range resume' }
                     $contentRange = $response.Content.Headers.ContentRange
                     $expectedEnd = $Entry.Length - 1
@@ -359,33 +375,35 @@ function Download-Partial([string]$Url, [string]$Partial, [string]$Journal, $Ent
                         throw "server returned mismatched Content-Range expected=bytes $start-$expectedEnd/$($Entry.Length) actual=$contentRange"
                     }
                 }
-                $contentLength = $response.Content.Headers.ContentLength
-                if ($null -ne $contentLength -and $contentLength -ne $expectedBodyBytes) {
-                    throw "server returned mismatched Content-Length expected=$expectedBodyBytes actual=$contentLength"
-                }
-                $pendingTransfer = $response.Content.ReadAsStreamAsync()
-                $input = Wait-FetchTask $pendingTransfer
-                $pendingTransfer = $null
-                $output = [IO.File]::Open($Partial, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::None)
-                $buffer = New-Object byte[] 1048576
-                $nextLog = [DateTime]::UtcNow
-                $receivedBytes = [int64]0
-                while ($true) {
-                    $pendingTransfer = $input.ReadAsync($buffer, 0, $buffer.Length, $transferCancellation.Token)
-                    $read = Wait-FetchTask $pendingTransfer
-                    $pendingTransfer = $null
-                    if ($read -eq 0) { break }
-                    if ([int64]$read -gt ($expectedBodyBytes - $receivedBytes)) {
-                        throw "response body exceeds expected length expected=$expectedBodyBytes observed_at_least=$($receivedBytes + $read)"
+                if (-not $rangeRefused) {
+                    $contentLength = $response.Content.Headers.ContentLength
+                    if ($null -ne $contentLength -and $contentLength -ne $expectedBodyBytes) {
+                        throw "server returned mismatched Content-Length expected=$expectedBodyBytes actual=$contentLength"
                     }
-                    $output.Write($buffer, 0, $read)
-                    $receivedBytes += $read
-                    if ([DateTime]::UtcNow -ge $nextLog) { Write-Log "PROGRESS file=$($Entry.Name) bytes=$($output.Length) expected_bytes=$($Entry.Length)"; $nextLog = [DateTime]::UtcNow.AddSeconds(5) }
+                    $pendingTransfer = $response.Content.ReadAsStreamAsync()
+                    $input = Wait-FetchTask $pendingTransfer $IdleTimeout
+                    $pendingTransfer = $null
+                    $output = [IO.File]::Open($Partial, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                    $buffer = New-Object byte[] 1048576
+                    $nextLog = [DateTime]::UtcNow
+                    $receivedBytes = [int64]0
+                    while ($true) {
+                        $pendingTransfer = $input.ReadAsync($buffer, 0, $buffer.Length, $transferCancellation.Token)
+                        $read = Wait-FetchTask $pendingTransfer $IdleTimeout
+                        $pendingTransfer = $null
+                        if ($read -eq 0) { break }
+                        if ([int64]$read -gt ($expectedBodyBytes - $receivedBytes)) {
+                            throw "response body exceeds expected length expected=$expectedBodyBytes observed_at_least=$($receivedBytes + $read)"
+                        }
+                        $output.Write($buffer, 0, $read)
+                        $receivedBytes += $read
+                        if ([DateTime]::UtcNow -ge $nextLog) { Write-Log "PROGRESS file=$($Entry.Name) bytes=$($output.Length) expected_bytes=$($Entry.Length)"; $nextLog = [DateTime]::UtcNow.AddSeconds(5) }
+                    }
+                    if ($receivedBytes -ne $expectedBodyBytes) {
+                        throw "response body length mismatch expected=$expectedBodyBytes actual=$receivedBytes"
+                    }
+                    $output.Flush($true)
                 }
-                if ($receivedBytes -ne $expectedBodyBytes) {
-                    throw "response body length mismatch expected=$expectedBodyBytes actual=$receivedBytes"
-                }
-                $output.Flush($true)
             } finally {
                 # Only this pipeline writes the partial, synchronously. Stop
                 # network work, close every owned handle, then observe the
@@ -412,7 +430,7 @@ function Download-Partial([string]$Url, [string]$Partial, [string]$Journal, $Ent
                 $transferCancellation.Dispose()
             }
             if ($null -ne $cleanupError) { throw $cleanupError }
-            return
+            return (-not $rangeRefused)
         } catch [Management.Automation.PipelineStoppedException] {
             # Cancellation is never converted into another mirror/retry.
             throw
@@ -465,7 +483,19 @@ function Download-One($Entry, $Entries) {
         # before deciding whether a new download fits on this filesystem.
         Assert-Preflight $Entries
         Write-Log ("DECISION={0} file={1} existing_bytes={2} expected_bytes={3}" -f $(if ($start -gt 0) {'RESUME'} else {'MISS'}), $Entry.Name, $start, $Entry.Length)
-        Download-Partial $url $partial $journal $Entry
+        if (-not (Download-Partial $url $partial $journal $Entry)) {
+            # No response bytes were appended. Keep the rejected prefix and
+            # its exact authority; a fresh download needs its full disk cost
+            # in addition to the quarantine that remains on this filesystem.
+            Write-Log "DECISION=RESTART file=$($Entry.Name) reason=server-refused-range-resume"
+            Quarantine $partial 'server-refused-range-resume'
+            Quarantine $journal 'server-refused-range-resume'
+            Ensure-PartialAndJournal $partial $journal $url $Entry
+            Assert-Preflight $Entries
+            if (-not (Download-Partial $url $partial $journal $Entry)) {
+                Exit-Fetch 3 "server refused Range after the single fresh restart file=$($Entry.Name); retaining partial and journal"
+            }
+        }
         if (-not (Test-VerifiedFile $partial $Entry.Length $Entry.Sha256)) {
             # Do not trap every future invocation behind a full-length bad
             # prefix. Preserve its bytes and binding; the next attempt must

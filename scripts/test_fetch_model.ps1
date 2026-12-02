@@ -36,7 +36,7 @@ function Stop-RetryServer {
         $script:RetryServer = $null
     }
 }
-function Start-InterruptedResumeServer([switch]$MalformedRange, [switch]$OverlongBody, [switch]$SilentHeaders, [switch]$SilentBody, [string]$SourceDirectory = $Fixture) {
+function Start-InterruptedResumeServer([switch]$MalformedRange, [switch]$OverlongBody, [switch]$SilentHeaders, [switch]$SilentBody, [switch]$RefuseRange, [string]$SourceDirectory = $Fixture) {
     $runId = [Guid]::NewGuid().ToString('N')
     $ready = Join-Path $Work ("retry-$runId.ready")
     $trace = Join-Path $Work ("retry-$runId.trace")
@@ -94,6 +94,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.connection.shutdown(socket.SHUT_RDWR)
             return
         if candidate.name == "alpha.bin":
+            if mode == "refuse-range":
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
             start = 5
             if mode in ("silent-headers", "silent-body"):
                 if not range_header:
@@ -141,7 +147,7 @@ with open(ready_path, "w", encoding="ascii") as ready:
 server.serve_forever()
 '@
     Set-Content -LiteralPath $serverScript -NoNewline -Encoding utf8 -Value $serverCode
-    $mode = if ($SilentHeaders) { 'silent-headers' } elseif ($SilentBody) { 'silent-body' } elseif ($MalformedRange) { 'malformed-range' } elseif ($OverlongBody) { 'overlong-body' } else { 'exact-range' }
+    $mode = if ($SilentHeaders) { 'silent-headers' } elseif ($SilentBody) { 'silent-body' } elseif ($RefuseRange) { 'refuse-range' } elseif ($MalformedRange) { 'malformed-range' } elseif ($OverlongBody) { 'overlong-body' } else { 'exact-range' }
     $script:RetryServer = Start-Process -FilePath python3 -ArgumentList @($serverScript, $SourceDirectory, $ready, $trace, $mode) -PassThru -RedirectStandardOutput (Join-Path $Work ("retry-$runId.out")) -RedirectStandardError (Join-Path $Work ("retry-$runId.err"))
     for ($attempt = 0; $attempt -lt 30; $attempt++) {
         if (Test-Path -LiteralPath $ready) {
@@ -337,11 +343,16 @@ function Test-DiskAdmission {
     function Download-Partial([string]$Url, [string]$Partial, [string]$Journal, $Entry) {
         $script:TestTransfers++
         $retained = Get-Length $Partial
+        if ($script:RefuseRange -gt 0) {
+            $script:RefuseRange--
+            return $false
+        }
         $payload = [IO.File]::ReadAllBytes((Join-Path $diskFixture $Entry.Name))
         $stream = [IO.File]::Open($Partial, [IO.FileMode]::Append, [IO.FileAccess]::Write)
         try { $stream.Write($payload, [int]$retained, $payload.Length - [int]$retained) }
         finally { $stream.Dispose() }
         $script:TestFreeBytes -= $Entry.Length - $retained
+        return $true
     }
     function Assert-Disk([bool]$Condition, [string]$Label) {
         if (-not $Condition) { throw "disk admission assertion failed: $Label" }
@@ -362,6 +373,7 @@ function Test-DiskAdmission {
         $script:VerifiedNames = @{}
         $script:SpaceProbes = 0
         $script:TestTransfers = 0
+        $script:RefuseRange = 0
         return $path
     }
     $MarginBytes = [int64]67108864
@@ -479,6 +491,45 @@ function Test-DiskAdmission {
     Assert-Disk ($script:TestTransfers -eq 2 -and $script:TestFreeBytes -eq $MarginBytes) 'later retry starts clean with a new admission'
     Assert-Disk ((Get-Sha256 (Join-Path $Dest 'alpha.bin')) -eq $entries[0].Sha256) 'later retry escapes corrupt completed-prefix trap'
 
+    $Dest = New-DiskCase range-restart
+    $partial = Join-Path $Dest 'alpha.bin.partial'
+    [IO.File]::WriteAllBytes($partial, [IO.File]::ReadAllBytes((Join-Path $diskFixture 'alpha.bin'))[0..4])
+    Write-Journal $Dest 'alpha.bin' $entries[0].Length $entries[0].Sha256 ($TestBaseUrl + '/alpha.bin')
+    $prefix = Join-Path $Work 'range-restart-original-prefix'
+    [IO.File]::Copy($partial, $prefix)
+    $journalText = [IO.File]::ReadAllText((Join-Path $script:JournalDir 'alpha.bin.journal'))
+    $script:TestFreeBytes = $total + $MarginBytes
+    $script:RefuseRange = 1
+    Download-One $entries[0] $entries
+    Assert-Disk ($script:TestTransfers -eq 2 -and $script:SpaceProbes -eq 2) 'range refusal allows one newly admitted fresh transfer'
+    Assert-Disk ((Get-Sha256 (Join-Path $Dest 'alpha.bin')) -eq $entries[0].Sha256) 'fresh restart verifies the exact complete payload'
+    Assert-Quarantined $prefix $journalText
+
+    $Dest = New-DiskCase range-restart-space
+    $partial = Join-Path $Dest 'alpha.bin.partial'
+    [IO.File]::WriteAllBytes($partial, [IO.File]::ReadAllBytes((Join-Path $diskFixture 'alpha.bin'))[0..4])
+    Write-Journal $Dest 'alpha.bin' $entries[0].Length $entries[0].Sha256 ($TestBaseUrl + '/alpha.bin')
+    $journalText = [IO.File]::ReadAllText((Join-Path $script:JournalDir 'alpha.bin.journal'))
+    $script:TestFreeBytes = $total + $MarginBytes - 5
+    $script:RefuseRange = 1
+    $refused = $false
+    try { Download-One $entries[0] $entries }
+    catch { $refused = $_.Exception.Message -match '^disk-test-exit:4 ' }
+    Assert-Disk ($refused -and $script:TestTransfers -eq 1) 'restart cannot reuse the quarantined prefix disk credit'
+    Assert-Disk ((Get-Length $partial) -eq 0 -and -not (Test-Path -LiteralPath (Join-Path $Dest 'alpha.bin'))) 'insufficient restart space preserves empty replacement without publication'
+    Assert-Quarantined $prefix $journalText
+
+    $Dest = New-DiskCase repeated-range-refusal
+    $script:TestFreeBytes = $total + $MarginBytes
+    $script:RefuseRange = 2
+    $refused = $false
+    try { Download-One $entries[0] $entries }
+    catch { $refused = $_.Exception.Message -match '^disk-test-exit:3 ' }
+    Assert-Disk ($refused -and $script:TestTransfers -eq 2) 'repeated resume refusal does not create an unbounded restart loop'
+    Assert-Disk ((Test-Path -LiteralPath (Join-Path $Dest 'alpha.bin.partial')) -and
+        (Test-Path -LiteralPath (Join-Path $script:JournalDir 'alpha.bin.journal')) -and
+        -not (Test-Path -LiteralPath (Join-Path $Dest 'alpha.bin'))) 'failed restart retains its journal and partial without publication'
+
     $Dest = New-DiskCase insufficient
     $script:TestFreeBytes = $total + $MarginBytes - 1
     $refused = $false
@@ -498,7 +549,83 @@ function Test-DiskAdmission {
     try { Get-Catalog | Out-Null }
     catch { $refused = $_.Exception.Message -match '^disk-test-exit:2 ' }
     Assert-Disk $refused 'catalog plus margin overflow refuses'
-    Pass 'disk-admission' 'twelve cache-recovery-resume-capacity-and-overflow scenarios without network'
+    Pass 'disk-admission' 'fifteen cache-recovery-resume-restart-capacity-and-overflow scenarios without network'
+}
+
+function Test-IdleWait {
+    $script:Cases++
+    $tokens = $null; $parseErrors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseFile($Fetch, [ref]$tokens, [ref]$parseErrors)
+    if ($parseErrors.Count -ne 0) { throw 'fetcher has PowerShell parse errors' }
+    $definition = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Wait-FetchTask' }, $true)
+    . ([scriptblock]::Create($definition.Extent.Text))
+    $pending = [Threading.Tasks.TaskCompletionSource[object]]::new()
+    $elapsed = [Diagnostics.Stopwatch]::StartNew()
+    $timedOut = $false
+    try { Wait-FetchTask $pending.Task ([TimeSpan]::FromMilliseconds(50)) | Out-Null }
+    catch [TimeoutException] { $timedOut = $true }
+    finally { [void]$pending.TrySetResult('owner drains after timeout') }
+    if (-not $timedOut -or $elapsed.Elapsed.TotalSeconds -gt 5) { throw 'silent task did not reach its bounded idle timeout' }
+    $completed = [Threading.Tasks.TaskCompletionSource[object]]::new()
+    $completed.SetResult('exact task result')
+    if ((Wait-FetchTask $completed.Task) -cne 'exact task result') { throw 'completed task result changed' }
+    $faulted = [Threading.Tasks.TaskCompletionSource[object]]::new()
+    $faulted.SetException([IO.IOException]::new('original transport failure'))
+    $originalFailure = $false
+    try { Wait-FetchTask $faulted.Task | Out-Null }
+    catch { $originalFailure = $_.Exception.GetBaseException().Message -eq 'original transport failure' }
+    if (-not $originalFailure) { throw 'task failure became an idle timeout' }
+    Pass 'idle-wait' 'monotonic-timeout-preserves-completed-results-and-original-failures'
+}
+
+function Test-TransferIdleTimeout([string]$Stage) {
+    $script:Cases++
+    # Use the production transport with a short private wait bound. The local
+    # server holds one header/body open, then permits an exact Range retry.
+    $tokens = $null; $parseErrors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseFile($Fetch, [ref]$tokens, [ref]$parseErrors)
+    if ($parseErrors.Count -ne 0) { throw 'fetcher has PowerShell parse errors' }
+    foreach ($definition in $ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+        . ([scriptblock]::Create($definition.Extent.Text))
+    }
+    function Exit-Fetch([int]$Code, [string]$Message = '') { throw "timeout-test-exit:$Code $Message" }
+    $destination = Join-Path $Work ("idle-timeout-" + $Stage)
+    $fixtureRoot = Join-Path $Work ("idle-fixture-" + $Stage)
+    New-Item -ItemType Directory -Path $destination, $fixtureRoot | Out-Null
+    $source = Join-Path $fixtureRoot 'alpha.bin'
+    [IO.File]::WriteAllBytes($source, [Text.Encoding]::UTF8.GetBytes('bounded silent source ' * 4096))
+    $entry = [PSCustomObject]@{ Name = 'alpha.bin'; Length = (Get-Length $source); Sha256 = (Get-Sha256 $source) }
+    $partial = Join-Path $destination 'alpha.bin.partial'
+    [IO.File]::WriteAllBytes($partial, [byte[]]@())
+    $journal = Join-Path $destination 'alpha.bin.journal'
+    $server = if ($Stage -eq 'headers') {
+        Start-InterruptedResumeServer -SilentHeaders -SourceDirectory $fixtureRoot
+    } else { Start-InterruptedResumeServer -SilentBody -SourceDirectory $fixtureRoot }
+    if (-not $server) { throw "could not start idle-$Stage fixture" }
+    $TestBaseUrl = $server.Base
+    $UserAgent = 'franken_nlp-agent (+https://github.com/Dicklesworthstone/franken_nlp)'
+    $url = $server.Base + '/alpha.bin'
+    $journalText = Get-JournalText $url $entry
+    Write-NewUtf8File $journal $journalText
+    try {
+        $elapsed = [Diagnostics.Stopwatch]::StartNew()
+        if (-not (Download-Partial $url $partial $journal $entry ([TimeSpan]::FromSeconds(1)))) { throw 'idle timeout unexpectedly refused Range' }
+        if ($elapsed.Elapsed.TotalSeconds -gt 10 -or -not (Test-VerifiedFile $partial $entry.Length $entry.Sha256)) {
+            throw 'idle timeout did not recover promptly to the exact source bytes'
+        }
+        if ([IO.File]::ReadAllText($journal) -cne $journalText) { throw 'timeout changed the retained journal authority' }
+        $exclusive = [IO.File]::Open($partial, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        $exclusive.Dispose()
+        $deadline = [DateTime]::UtcNow.AddSeconds(3)
+        while ([IO.File]::ReadAllText($server.Trace) -notmatch 'stall-closed=True' -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 50 }
+        $trace = [IO.File]::ReadAllText($server.Trace)
+        $requests = @($trace -split [char]10 | Where-Object { $_ -like 'alpha.bin range=*' })
+        $expectedRange = if ($Stage -eq 'headers') { '' } else { 'bytes=8192-' }
+        if ($trace -notmatch 'stall-closed=True' -or $requests.Count -ne 2 -or $requests[1] -cne "alpha.bin range=$expectedRange") {
+            throw 'idle timeout did not close and rebind the exact retained prefix'
+        }
+        Pass ("idle-" + $Stage) 'timed-out-transport-drains-then-exact-range-retry-completes'
+    } finally { Stop-RetryServer }
 }
 
 function Test-InterruptedTransfer([string]$Stage) {
@@ -650,6 +777,7 @@ try {
     $script:PwshPath = (Get-Command pwsh -ErrorAction Stop).Source
     if ($DiskOnly) {
         New-Item -ItemType Directory -Path $Work | Out-Null
+        Test-IdleWait
         Test-DiskAdmission
         Test-UnexpectedFailureCleanup
         return
@@ -678,7 +806,10 @@ try {
     }
     New-Item -ItemType Directory -Path $Work | Out-Null
     if ($LifecycleOnly) {
+        Test-IdleWait
         Test-UnexpectedFailureCleanup
+        Test-TransferIdleTimeout 'headers'
+        Test-TransferIdleTimeout 'body'
         Test-InterruptedTransfer 'headers'
         Test-InterruptedTransfer 'body'
         return
@@ -738,6 +869,25 @@ try {
     } else {
         Fail '8retry' 'retry-server'
     }
+    Stop-RetryServer
+
+    $script:Cases++; $d8norange = Join-Path $Work 'case8norange'; $norange = Start-InterruptedResumeServer -RefuseRange
+    if ($norange) {
+        $env:FNLP_FETCH_ALLOW_TEST_BASE_URL = '1'; & pwsh -NoProfile -File $Fetch -Dest $d8norange -Catalog $script:Catalog -TestBaseUrl $norange.Base -AllowUntrustedRevision 2> (Join-Path $Work 'case8norange.err'); $status = $LASTEXITCODE
+        $quarantined = @(Get-ChildItem -LiteralPath (Join-Path $d8norange 'quarantine') -File | Where-Object { $_.Name -like 'alpha.bin.partial.*' })
+        $journals = @(Get-ChildItem -LiteralPath (Join-Path $d8norange 'quarantine') -File | Where-Object { $_.Name -like 'alpha.bin.journal.*' })
+        $requests = @(Get-Content -LiteralPath $norange.Trace | Where-Object { $_ -like 'alpha.bin range=*' })
+        $prefixMatches = $quarantined.Count -eq 1 -and
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($quarantined[0].FullName)) -ceq
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($alpha)[0..4])
+        if ($status -eq 0 -and $prefixMatches -and $journals.Count -eq 1 -and $requests.Count -eq 3 -and
+            $requests[0] -ceq 'alpha.bin range=' -and $requests[1] -ceq 'alpha.bin range=bytes=5-' -and
+            $requests[2] -ceq 'alpha.bin range=' -and
+            (Get-FileHash (Join-Path $d8norange 'alpha.bin') -Algorithm SHA256).Hash.ToLowerInvariant() -eq $alphaSha -and
+            (Get-Content -LiteralPath (Join-Path $Work 'case8norange.err') -Raw) -match 'reason=server-refused-range-resume') {
+            Pass '8norange' 'range-200-body-discarded-prefix-quarantined-and-single-fresh-transfer-verifies'
+        } else { Fail '8norange' "fresh-retry-after-server-refused-range exit=$status" }
+    } else { Fail '8norange' 'range-refusal-server' }
     Stop-RetryServer
 
     $script:Cases++; $d8malformed = Join-Path $Work 'case8malformed'; $malformed = Start-InterruptedResumeServer -MalformedRange
@@ -850,8 +1000,11 @@ try {
     $status = Invoke-Fetch $d19 @('-CheckOnly') 2> (Join-Path $Work 'case19.err')
     if ($status -eq 4 -and [IO.File]::ReadAllText($ownerMarker) -eq 'another invocation owns this lock' -and (Get-Content (Join-Path $Work 'case19.err') -Raw) -notmatch 'LOCK_RELEASE_DEFERRED') { Pass '19' 'nonempty-contended-lock-untouched' }
     else { Fail '19' "nonempty-contended-lock-untouched exit=$status" }
+    Test-IdleWait
     Test-DiskAdmission
     Test-UnexpectedFailureCleanup
+    Test-TransferIdleTimeout 'headers'
+    Test-TransferIdleTimeout 'body'
     Test-InterruptedTransfer 'headers'
     Test-InterruptedTransfer 'body'
 } catch {
