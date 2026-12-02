@@ -225,17 +225,17 @@ impl PreparedInt8SourceTask {
         }
         Ok(())
     }
-    /// Internal complete-result check for full-head semantic composition.
-    /// Public execution still obtains results only from the native decoder.
+    /// Internal complete-result check for the sealed generation strategy.
+    /// Public execution still obtains results only from the native decoder;
+    /// selected rows keep the same EOS/control checks and exact native axes.
     pub(crate) fn verify_completion_work(&self, tokens: &[u32], work: Int8Work) -> Result<(), Int8SourceError> {
-        self.require_full_projection()?;
         let options = self.extraction.options();
         let Some((&last, body)) = tokens.split_last() else { return Err(Int8SourceError::InvalidResult); };
         if tokens.len() > options.max_new_tokens || last != options.eos_token_id
             || body.iter().any(|&id| id == options.eos_token_id
                 || id as usize >= crate::native_engine::lmhead::NANBEIGE_VOCAB_SIZE
                 || options.excluded_token_ids.contains(&id))
-            || constrained_int8::planned_work(self.prompt_tokens(), tokens.len())? != work {
+            || self.extraction.completed_work(tokens.len(), work.projected_logits)? != work {
             return Err(Int8SourceError::InvalidResult);
         }
         Ok(())

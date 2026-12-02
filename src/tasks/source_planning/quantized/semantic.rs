@@ -5,7 +5,8 @@ use super::*;
 use std::collections::BTreeSet;
 use crate::{
     grammar::mask::MaskWorkLimits,
-    native_engine::{kv::KV_BYTES_PER_TOKEN, lmhead::scoring::ScoringWork,
+    native_engine::{constrained_int8::sparse::Int8JsonSparseLimits,
+        kv::KV_BYTES_PER_TOKEN, lmhead::scoring::ScoringWork,
         strict_int8::{Int8RunBudget, prefill::Int8PrefillLimits, scoring::Int8ScoringBudget}},
     tasks::{answer::{AnswerStatus, ANSWER_PASSAGE_LAYOUT_VERSION}, ir::ScoreSpace,
         extract::semantic::int8::Int8SemanticEncoding,
@@ -233,6 +234,10 @@ impl PreparedInt8SourceSemantic {
         Ok(Self { source_task, evidence, judge, judge_identity, judge_limits, options, policy_digest })
     }
     pub fn execution_identity(&self) -> &ExecutionIdentity { self.source_task.execution_identity() }
+    /// The generation head is fixed before admission; every reviewer still
+    /// scores its complete candidates with a full-vocabulary denominator.
+    pub fn source_selected_rows(&self) -> Option<Int8JsonSparseLimits> { self.source_task.selected_rows() }
+    pub fn source_execution_version(&self) -> &'static str { self.source_task.execution_version() }
     pub fn judge_identity(&self) -> &ExecutionIdentity { &self.judge_identity }
     pub fn source_reserved_work(&self) -> Int8Work { self.source_task.planned_work() }
     pub fn max_model_work(&self) -> Int8Work { self.options.max_model_work }
@@ -282,6 +287,8 @@ impl PreparedInt8SourceSemantic {
         -> Result<Int8SourceSemanticRun, Int8SourceSemanticError> {
         let result = (|| {
             poll(control)?;
+            // Population recipes retain their existing full-head contract.
+            self.source_task.require_full_projection()?;
             let invocation = InvocationEncoding::new(self.input_encoding(),
                 self.input_encoding_work().unwrap_or_default(), used, total)?;
             self.execute_with_prefill(engine, vocabulary, masks, mask_visits, prefill, invocation, control)
@@ -540,7 +547,6 @@ fn check_configuration(source: &PreparedInt8SourceTask, request: &SourceTaskRequ
     judge: &JudgePlanner, judge_identity: &ExecutionIdentity, limits: JudgeLimits,
     options: &Int8SourceSemanticOptions) -> Result<(), Int8SourceSemanticError> {
     options.input_facts(request)?;
-    source.require_full_projection()?;
     let digest = Sha256Digest::of_bytes(&canonjson::canonical_bytes(request)
         .map_err(|_| Int8SourceSemanticError::Serialization)?);
     if digest != source.request_digest() || request.budget() != source.task_budget()

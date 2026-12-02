@@ -115,6 +115,79 @@ fn malformed_input_facts_and_unbounded_controls_fail_before_native_allocation() 
     }
 }
 
+// A private coordinator-completion fixture, not a public native receipt or
+// evidence that a model evaluated these tokens.
+fn completion_fixture(source_execution: &str) -> Int8SourceSemanticRun {
+    use crate::{
+        native_engine::{constrained_int8, lmhead::scoring::ScoringWork},
+        tasks::{ir::ScoreSpace, judge::{FaithfulnessPolicy, FAITHFULNESS_VERSION},
+            source_planning::quantized::{Int8SourceTaskRun, INT8_SOURCE_EXECUTION,
+                semantic::{SourceSemanticEvidenceLayout, SourceSemanticNoCheck,
+                    SourceSemanticReceipt, SourceSemanticStatement, SourceSemanticTarget}},
+            summarize::{CitationGuarantee, SummaryResult, SummarySemanticSupport}},
+        validation::grounded_fields::VerifiedSourceSpan,
+    };
+    let (source, actual) = if source_execution == INT8_SOURCE_EXECUTION {
+        (constrained_int8::planned_work(2, 4).unwrap(), constrained_int8::planned_work(2, 2).unwrap())
+    } else {
+        (constrained_int8::sparse::planned_work(2, 4,
+            constrained_int8::sparse::Int8JsonSparseLimits { max_rows_per_step: 7 }).unwrap(),
+            Int8Work::for_sequence(0, 3, 3).unwrap())
+    };
+    Int8SourceSemanticRun {
+        schema_version: 1, execution: INT8_SOURCE_SEMANTIC_EXECUTION, numerics_profile: STRICT_INT8_PROFILE,
+        source_reserved_work: source, semantic_model_work: Int8Work::default(),
+        reserved_model_work: source, model_work: actual, judge_head_count: 0, rewound_positions: 0,
+        source_task: Int8SourceTaskRun { schema_version: 1, execution: source_execution.to_owned(), model_work: actual,
+            result: SourceTaskResult::Summarize(SummaryResult { schema_version: 1,
+                task_spec_version: "summarize-v1".to_owned(), numerics_profile: STRICT_INT8_PROFILE.to_owned(),
+                citation_guarantee: CitationGuarantee::StructuralSourceMembership,
+                semantic_support: SummarySemanticSupport::NotAssessed, score_space: ScoreSpace::NotComputed,
+                bullets: Vec::new(), generated_token_ids: vec![1, 0], forward_positions: actual.forward_positions,
+                projected_logits: actual.projected_logits, mask_node_visit_charge: 10 }) },
+        semantic: SourceSemanticReceipt { schema_version: 1, algorithm: SOURCE_SEMANTIC_VERSION,
+            claim_rendering: SOURCE_SEMANTIC_CLAIM_VERSION, evidence_scope: SOURCE_SEMANTIC_SCOPE,
+            judge_algorithm: FAITHFULNESS_VERSION, calibration: SOURCE_SEMANTIC_CALIBRATION,
+            same_model_correlated: true, policy_digest: Sha256Digest::of_bytes(b"source-host-test-policy"),
+            policy: FaithfulnessPolicy { minimum_candidate_weight_ppm: 0, minimum_margin_milli: 0,
+                evidence_window_bytes: 32, max_evidence_windows: 1, max_evidence_spans: 1 },
+            evidence_layout: SourceSemanticEvidenceLayout::Document { span: VerifiedSourceSpan {
+                byte_start: 0, byte_end: 1, scalar_start: 0, scalar_end: 1 } },
+            attempted_statements: 0, decided_statements: 0, abstained_statements: 0, not_checked_statements: 1,
+            statements: vec![SourceSemanticStatement { target: SourceSemanticTarget::EmptySummary,
+                claim: None, status: SourceSemanticStatus::NotChecked,
+                not_checked: Some(SourceSemanticNoCheck::EmptySummary), judge: None }],
+            work: ScoringWork { prefix_evaluations: 0, scored_edges: 0, projected_logits: 0 } },
+        untrusted_fields: ["source_task.result", "semantic.evidence_layout", "semantic.statements"], input_encoding: None,
+    }
+}
+
+#[test]
+fn completion_requires_the_exact_admitted_source_strategy_without_renewing_work() {
+    use crate::tasks::source_planning::quantized::{INT8_SOURCE_EXECUTION, INT8_SPARSE_SOURCE_EXECUTION};
+    for (expected, different) in [
+        (INT8_SOURCE_EXECUTION, INT8_SPARSE_SOURCE_EXECUTION),
+        (INT8_SPARSE_SOURCE_EXECUTION, INT8_SOURCE_EXECUTION),
+    ] {
+        let mut run = completion_fixture(expected); let source = run.source_reserved_work;
+        let policy = run.semantic.policy_digest;
+        check_completion(&run, "summarize-v1", expected, source, source, policy).unwrap();
+        assert!(check_completion(&run, "summarize-v1", different, source, source, policy).is_err());
+        run.source_task.execution = different.to_owned();
+        assert!(check_completion(&run, "summarize-v1", expected, source, source, policy).is_err());
+        run.source_task.execution = expected.to_owned();
+        for axis in 0..5 {
+            let mut short = source;
+            match axis { 0 => short.forward_positions -= 1, 1 => short.projected_logits -= 1,
+                2 => short.attention_pairs -= 1, 3 => short.projections.dot_products -= 1,
+                _ => short.projections.multiply_accumulates -= 1 }
+            assert!(check_completion(&run, "summarize-v1", expected, source, short, policy).is_err(), "axis {axis}");
+        }
+        run.source_reserved_work = run.source_task.model_work;
+        assert!(check_completion(&run, "summarize-v1", expected, source, source, policy).is_err());
+    }
+}
+
 #[test]
 fn failure_keeps_typed_cancellation_without_printing_private_content() {
     use crate::native_engine::decode::DecodeCancellationKind;

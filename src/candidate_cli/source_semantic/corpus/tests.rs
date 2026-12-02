@@ -117,6 +117,17 @@ fn persistent_teams_prefill_and_compact_totals_compose_without_exposing_generati
 }
 
 #[test]
+fn a_one_request_selected_head_cannot_be_reused_for_a_population() {
+    for name in ["summarize-semantic-batch", "answer-semantic-batch"] {
+        let mut population = command(name, &[]);
+        population.validate().unwrap();
+        assert!(population.semantic.args.head.limits().unwrap().is_none());
+        population.semantic.args.head.selected_rows = Some(32);
+        assert_eq!(population.validate().err(), Some(CandidateError::Arguments));
+    }
+}
+
+#[test]
 fn fixed_source_options_are_strict_and_bound_to_the_complete_review_policy() {
     for name in ["summarize-semantic-batch", "answer-semantic-batch"] {
         let command = command(name, &[]); let (_, limits) = command.validate().unwrap();

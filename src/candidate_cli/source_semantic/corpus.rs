@@ -44,7 +44,7 @@ struct StreamArgs {
 pub(in crate::candidate_cli) fn definitions() -> Vec<clap::Command> {
     [("summarize-semantic-batch", "Ordered {id,text} NDJSON; non-null task_args is refused"),
         ("answer-semantic-batch", "Ordered {id,text:question,task_args:{passages:[{id,text}]}} NDJSON")]
-        .into_iter().zip(super::definitions()).map(|((name, input_help), command)| {
+        .into_iter().zip(super::population_definitions()).map(|((name, input_help), command)| {
             InvocationEncodingArgs::augment_args(StreamArgs::augment_args(command.name(name)
                 .about("Generate and review source records with one fixed policy and resident INT8 model")
                 .long_about(concat!(
@@ -94,6 +94,7 @@ impl BatchCommand {
     pub(in crate::candidate_cli) fn validate(&self) -> Result<(CandidateArgs, Limits), CandidateError> {
         let s = &self.stream;
         if !matches!(self.semantic.kind, source::Kind::Summarize | source::Kind::Answer)
+            || self.semantic.args.head.selected_rows.is_some()
             || !(1..=100_000).contains(&s.max_requests)
             || s.max_line_bytes < self.semantic.args.host.max_input_bytes
             || !(1..=4 * 1024 * 1024).contains(&s.max_line_bytes)

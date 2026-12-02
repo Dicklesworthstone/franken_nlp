@@ -49,6 +49,7 @@ fn checked<T>(session: &Session, stage: impl FnOnce() -> Result<T, CandidateErro
 pub(in crate::candidate_cli) fn execute(command: SourceSemanticCommand, args: CandidateArgs, limits: Limits,
     input: &mut impl Read, output: &mut impl Write) -> Result<(), CandidateError> {
     let encoding = command.encoding_policy()?; let prefill = command.prefill()?;
+    let selected_rows = command.args.head.limits()?;
     if limits.compute != command.args.compute.admit_prefill(prefill)? || args.compute != command.args.compute {
         return Err(CandidateError::Arguments);
     }
@@ -89,6 +90,7 @@ pub(in crate::candidate_cli) fn execute(command: SourceSemanticCommand, args: Ca
     let prepared_source = checked(&session, || planner.plan_int8_with_control(&request, &context,
         command.args.host.planning(), &mut session.control()).map_err(|error|
             error.cancellation().map(cancelled).unwrap_or(CandidateError::Planning)))?;
+    let prepared_source = checked(&session, || command.args.head.source(prepared_source))?;
     drop(planner);
     let registry = pinned_controls::pinned().map_err(|_| CandidateError::Identity)?;
     let controls = registry.template_controls();
@@ -109,10 +111,11 @@ pub(in crate::candidate_cli) fn execute(command: SourceSemanticCommand, args: Ca
     if prepared.source_budget() != source_budget || prepared.judge_budget() != judge_budget
         || prepared.semantic_limits() != semantic_limits || prepared.input_facts() != input_facts
         || prepared.max_model_work() != max_work || prepared.policy_digest() != policy
-        || prepared.input_encoding() != &encoding || actual != quote {
+        || prepared.input_encoding() != &encoding || prepared.source_selected_rows() != selected_rows || actual != quote {
         return Err(CandidateError::Identity);
     }
     admit_memory(&args, limits, actual, prefill)?;
+    let source_execution = prepared.source_execution_version();
     let initial_encoding = prepared.input_encoding_work().unwrap_or_default();
     let cancellation = CancellationToken::default();
     let model = session.load(&args, limits, &facts, cancellation.clone())?;
@@ -134,16 +137,28 @@ pub(in crate::candidate_cli) fn execute(command: SourceSemanticCommand, args: Ca
         }.map_err(execution_error)?)
     };
     result.result().verify_input_encoding(&encoding, initial_encoding).map_err(|_| CandidateError::Execution)?;
-    if result.result().semantic.policy_digest != policy { return Err(CandidateError::Identity); }
+    if result.result().semantic.policy_digest != policy || result.result().source_task.execution != source_execution {
+        return Err(CandidateError::Identity);
+    }
     session.remaining()?;
     let response = CandidateResponse { schema_version: 1, scope: "real-artifact-current-candidate",
         evidence: "non_authoritative", model_id: &facts.model_id, source_revision: &facts.revision,
         source_root_sha256: &facts.source_root_sha256, logical_model_sha256: &facts.logical_model_sha256,
         quant_recipe: &facts.recipe_id, output: result.result() };
+    let response = SourceSemanticResponse { response: &response,
+        max_selected_rows: selected_rows.map(|rows| rows.max_rows_per_step) };
     let response = compute::Response { response: &response, compute: result.compute() };
     // Native output and caller preparation owners survive serialization and
     // external flush; a late deadline cannot authorize a completion result.
     publish_checked(&response, envelope_bytes, output, &|| session.remaining().map(|_| ()))
+}
+
+#[derive(Serialize)]
+struct SourceSemanticResponse<'a, T: Serialize> {
+    #[serde(flatten)]
+    response: &'a T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_selected_rows: Option<usize>,
 }
 
 fn host_limits(session: &Session, args: &CandidateArgs, command: &SourceSemanticCommand, limits: Limits)

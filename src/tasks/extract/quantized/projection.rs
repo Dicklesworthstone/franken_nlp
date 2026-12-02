@@ -33,7 +33,7 @@ impl Int8ExtractPlan {
     /// ledger. This closed task boundary additionally verifies all completed
     /// work axes and the immutable strategy's bounds; it is not a wire receipt
     /// authenticator or a second model evaluator.
-    pub(super) fn completed_work(&self, count: usize, projected: u64) -> Result<Int8Work, Int8ExtractError> {
+    pub(crate) fn completed_work(&self, count: usize, projected: u64) -> Result<Int8Work, Int8ExtractError> {
         if count == 0 || count > self.options().max_new_tokens { return Err(ExtractError::InvalidResult.into()); }
         match self.selected_rows {
             None => {

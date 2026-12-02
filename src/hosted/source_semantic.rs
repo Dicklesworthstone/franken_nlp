@@ -7,7 +7,7 @@ use crate::{
     native_engine::{decode::DecodeStepControl, simd::Int8Kernel,
         strict_int8::{Int8Work, StrictInt8Engine, STRICT_INT8_PROFILE, prefill::Int8PrefillLimits}},
     tasks::{ir::TaskBudget, judge::JudgeLimits, source_planning::{SourceTaskResult,
-        quantized::{INT8_SOURCE_EXECUTION, semantic::{Int8SourceSemanticError,
+        quantized::{semantic::{Int8SourceSemanticError,
             Int8SourceSemanticRun, PreparedInt8SourceSemantic, SourceSemanticInputFacts,
             SourceSemanticLimits, SourceSemanticStatus, INT8_SOURCE_SEMANTIC_EXECUTION,
             SOURCE_SEMANTIC_VERSION, SOURCE_SEMANTIC_CLAIM_VERSION, SOURCE_SEMANTIC_SCOPE,
@@ -150,12 +150,13 @@ fn execute_prepared(input: &Input, engine: &mut StrictInt8Engine<'_>,
     checkpoint(control)?;
     let prepared = &input.prepared;
     let source = prepared.source_reserved_work(); let max_work = prepared.max_model_work();
+    let source_execution = prepared.source_execution_version();
     let policy = prepared.policy_digest(); let task = prepared.execution_identity().task_spec.clone();
     let encoding = prepared.input_encoding().clone();
     let initial = prepared.input_encoding_work().unwrap_or_default();
     let run = prepared.execute_retained_with_control(engine, &input.vocabulary,
         limits.masks, limits.max_mask_node_visits, prefill, control).map_err(HostedError::SourceSemantic)?;
-    check_completion(&run, &task, source, max_work, policy)?;
+    check_completion(&run, &task, source_execution, source, max_work, policy)?;
     run.verify_input_encoding(&encoding, initial).map_err(HostedError::SourceSemantic)?;
     if engine.is_poisoned() || !engine.kv_cache().all_slots_have_len(0) {
         return Err(HostedError::SourceSemantic(Int8SourceSemanticError::Accounting));
@@ -264,8 +265,8 @@ fn checked_requirements(host: &NlpEngine, model: &ResidentInt8, prepared: &Prepa
     limits.requirements_with_schedule(prepared.source_budget(), prepared.judge_budget(), prepared.semantic_limits(),
         prepared.judge_planning_limits(), prepared.input_facts(), prepared.input_encoding(), prefill)
 }
-fn check_completion(run: &Int8SourceSemanticRun, task: &str, source: Int8Work,
-    ceiling: Int8Work, policy: Sha256Digest) -> Result<(), HostedError> {
+fn check_completion(run: &Int8SourceSemanticRun, task: &str, source_execution: &str,
+    source: Int8Work, ceiling: Int8Work, policy: Sha256Digest) -> Result<(), HostedError> {
     let refused = || HostedError::SourceSemantic(Int8SourceSemanticError::Accounting);
     let reserved = source.checked_add(run.semantic_model_work).map_err(|_| refused())?;
     let actual = run.source_task.model_work.checked_add(run.semantic_model_work).map_err(|_| refused())?;
@@ -274,7 +275,7 @@ fn check_completion(run: &Int8SourceSemanticRun, task: &str, source: Int8Work,
         (SourceTaskResult::Summarize(_), "summarize-v1") | (SourceTaskResult::Answer(_), "answer-v1"));
     if run.schema_version != 1 || run.execution != INT8_SOURCE_SEMANTIC_EXECUTION
         || run.numerics_profile != STRICT_INT8_PROFILE || run.source_task.schema_version != 1
-        || run.source_task.execution != INT8_SOURCE_EXECUTION || !task_matches || run.source_reserved_work != source
+        || run.source_task.execution != source_execution || !task_matches || run.source_reserved_work != source
         || run.reserved_model_work != reserved || run.model_work != actual || !fits(run.source_task.model_work, source)
         || !fits(actual, reserved) || !fits(reserved, ceiling) || !s.same_model_correlated || s.policy_digest != policy
         || s.schema_version != 1 || s.algorithm != SOURCE_SEMANTIC_VERSION || s.claim_rendering != SOURCE_SEMANTIC_CLAIM_VERSION

@@ -20,6 +20,9 @@ pub(super) struct SourceSemanticArgs {
     pub host: source::SourceHostArgs,
     #[command(flatten)]
     pub prefill: source::prefill::SourcePrefillArgs,
+    /// Only the one-request definitions expose this generation strategy.
+    #[arg(skip)]
+    pub head: extract::selected::SelectedRowsArgs,
     /// Complete SummaryOptions or AnswerOptions JSON in a bounded local file.
     #[arg(long, value_name = "FILE")]
     pub options: Option<PathBuf>,
@@ -36,15 +39,21 @@ pub(crate) struct SourceSemanticCommand {
     pub(super) args: SourceSemanticArgs,
 }
 
-pub(super) fn definitions() -> Vec<clap::Command> {
+pub(super) fn definitions() -> Vec<clap::Command> { definitions_with_head(true) }
+fn population_definitions() -> Vec<clap::Command> { definitions_with_head(false) }
+fn definitions_with_head(selected_rows: bool) -> Vec<clap::Command> {
     ["summarize-semantic", "answer-semantic"].into_iter().map(|name| {
-        compute::definition(input_encoding::semantic_definition(SourceSemanticArgs::augment_args(
+        let command = compute::definition(input_encoding::semantic_definition(SourceSemanticArgs::augment_args(
             clap::Command::new(name)
                 .about("Generate a cited result and review complete statements against all original evidence")
-                .long_about("Run native INT8 cited summarization or passage QA, then review each complete bullet or question/answer pair with the same model's faithfulness judge. --semantic-options must explicitly opt in and supply the judge policy, statement limits and whole-request native work ceilings. Review covers the complete original source or all original passages; question text and passage IDs are not evidence. The original result and citations remain unchanged, alongside entailed, contradicted, unsupported, judge_abstained or not_checked diagnostics. These are uncalibrated, correlated second reads, not independent proof, citation entailment, complete atomic-claim coverage or automatic acceptance. An abstained answer or empty summary remains not_checked. All dynamic judge plans preflight before review inference. Generation and every review share one nonrenewable work allowance, optional compact tokenizer allowance, native context, invocation deadline and optional persistent CPU team. --prefill-rows composes with --compute-threads. Failure produces no successful combined result; output ownership lasts through final flushing. No sampling, thinking, tools, retry or selected-row projection is accepted."))))
+                .long_about("Run native INT8 cited summarization or passage QA, then review each complete bullet or question/answer pair with the same model's faithfulness judge. --semantic-options must explicitly opt in and supply the judge policy, statement limits and whole-request native work ceilings. Review covers the complete original source or all original passages; question text and passage IDs are not evidence. The original result and citations remain unchanged, alongside entailed, contradicted, unsupported, judge_abstained or not_checked diagnostics. These are uncalibrated, correlated second reads, not independent proof, citation entailment, complete atomic-claim coverage or automatic acceptance. An abstained answer or empty summary remains not_checked. All dynamic judge plans preflight before review inference. Generation and every review share one nonrenewable work allowance, optional compact tokenizer allowance, native context, invocation deadline and optional persistent CPU team. --prefill-rows composes with --compute-threads. Failure produces no successful combined result; output ownership lasts through final flushing. Optional --selected-rows projects every legal grammar row during generation; exceeding the cap refuses without pruning or retry. All review heads retain full-vocabulary scoring. No sampling, thinking, tools or retry is accepted."))))
             .mut_arg("max_result_bytes", |arg| arg.help("Original source result cap; combined output uses semantic limits.max_output_bytes"))
             .mut_arg("compute_threads", |arg| arg.help("Coordinator plus persistent INT8 workers, 1..=64; one team spans source generation and all reviews"))
-            .mut_arg("prefill_rows", |arg| arg.help("Layer-major prompt morsels, 1..=64 rows; one reusable workspace spans source generation and every review head"))
+            .mut_arg("prefill_rows", |arg| arg.help("Layer-major prompt morsels, 1..=64 rows; one reusable workspace spans source generation and every review head"));
+        if selected_rows {
+            extract::selected::SelectedRowsArgs::augment_args(command)
+                .mut_arg("selected_rows", |arg| arg.help("Generation only: project every legal grammar row, refusing above this cap; review heads always score full vocabulary"))
+        } else { command }
     }).collect()
 }
 impl SourceSemanticCommand {
@@ -55,11 +64,15 @@ impl SourceSemanticCommand {
             _ => return Err(clap::Error::raw(clap::error::ErrorKind::InvalidSubcommand, "source review task refused")),
         };
         let mut args = SourceSemanticArgs::from_arg_matches(matches)?;
+        if matches.try_contains_id("selected_rows").unwrap_or(false) {
+            args.head = extract::selected::SelectedRowsArgs::from_arg_matches(matches)?;
+        }
         args.compute = compute::Args::from_matches(matches)?;
         args.encoding = input_encoding::DocumentInputEncodingArgs::from_matches(matches)?;
         Ok(Self { kind, args })
     }
     pub(super) fn validate(&self) -> Result<(CandidateArgs, Limits), CandidateError> {
+        self.args.head.limits()?;
         let prefill = self.args.prefill.limits()?;
         let compute = self.args.compute.admit_prefill(prefill)?;
         local_options_path(&self.args.semantic_options)?;

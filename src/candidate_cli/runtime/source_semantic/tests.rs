@@ -84,6 +84,46 @@ fn prompt_morsels_and_persistent_workers_require_their_own_complete_quote() {
 }
 
 #[test]
+fn selected_generation_keeps_the_complete_dense_memory_quote_for_every_schedule() {
+    for name in ["summarize-semantic", "answer-semantic"] {
+        for compact in [false, true] {
+            for (threads, rows) in [("1", None), ("3", None), ("1", Some("4")), ("3", Some("4"))] {
+                let mut flags = vec!["--preparation-mib", "1024", "--compute-threads", threads];
+                if let Some(rows) = rows { flags.extend(["--prefill-rows", rows]); }
+                if compact { flags.extend(["--input-encoding", "safe-bpe-v1"]); }
+                let dense = fixtures::command(name, &flags);
+                let (dense_args, dense_limits) = dense.validate().unwrap();
+                let facts = dense.input_ceiling(&fixtures::options(dense_limits));
+                let dense_quote = quote(&dense, &dense_args, dense_limits, facts);
+                flags.extend(["--selected-rows", "32"]);
+                let selected = fixtures::command(name, &flags);
+                let (args, limits) = selected.validate().unwrap();
+                let selected_quote = quote(&selected, &args, limits, facts);
+                assert_eq!(selected_quote, dense_quote);
+                assert_eq!(minimum_memory(&args, limits, selected_quote, selected.prefill().unwrap()).unwrap(),
+                    minimum_memory(&dense_args, dense_limits, dense_quote, dense.prefill().unwrap()).unwrap());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_changed_generation_row_cap_refuses_before_starting_the_invocation() {
+    struct NoInput;
+    impl Read for NoInput {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> { panic!("private input opened"); }
+    }
+    for cap in [0, 166_145, usize::MAX] {
+        let mut command = fixtures::command("answer-semantic", &[]);
+        let (args, limits) = command.validate().unwrap();
+        command.args.head.selected_rows = Some(cap);
+        let mut output = Vec::new();
+        assert_eq!(execute(command, args, limits, &mut NoInput, &mut output), Err(CandidateError::Arguments));
+        assert!(output.is_empty());
+    }
+}
+
+#[test]
 fn native_geometry_scratch_and_overflow_cannot_be_hidden_by_a_large_memory_ceiling() {
     let command = fixtures::command("summarize-semantic", &[]);
     let (args, mut limits) = command.validate().unwrap();
@@ -153,6 +193,20 @@ fn changed_compute_admission_refuses_before_session_options_input_or_model_io() 
         let mut output = Vec::new();
         assert_eq!(execute(command, args, limits, &mut NoInput, &mut output), Err(CandidateError::Arguments));
         assert!(output.is_empty());
+    }
+}
+
+#[test]
+fn selected_source_response_reports_the_exact_cap_and_dense_output_stays_unchanged() {
+    let original = serde_json::json!({"schema_version": 1, "scope": "real-artifact-current-candidate",
+        "evidence": "non_authoritative", "output": {"fixture": "no native model run"}});
+    let dense = SourceSemanticResponse { response: &original, max_selected_rows: None };
+    assert_eq!(serde_json::to_vec(&dense).unwrap(), serde_json::to_vec(&original).unwrap());
+    for cap in [1, 32, 166_144] {
+        let selected = SourceSemanticResponse { response: &original, max_selected_rows: Some(cap) };
+        let mut expected = original.clone(); expected["max_selected_rows"] = cap.into();
+        assert_eq!(serde_json::to_value(&selected).unwrap(), expected);
+        assert!(serde_json::to_value(&selected).unwrap().get("response").is_none());
     }
 }
 

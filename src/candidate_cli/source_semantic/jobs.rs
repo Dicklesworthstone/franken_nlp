@@ -22,7 +22,7 @@ pub(crate) struct JobCommand {
 pub(in crate::candidate_cli) fn definitions() -> Vec<clap::Command> {
     [("summarize-semantic-job", "COMPLETE original {id,text} NDJSON; omit with --use-retained-input"),
         ("answer-semantic-job", "COMPLETE original {id,text:question,task_args:{passages:[{id,text}]}} NDJSON; omit with --use-retained-input")]
-        .into_iter().zip(super::definitions()).map(|((name, input_help), command)| {
+        .into_iter().zip(super::population_definitions()).map(|((name, input_help), command)| {
             let operation = |operation: &'static str, about: &'static str| {
                 InvocationEncodingArgs::augment_args(StorageArgs::augment_args(command.clone()
                     .name(operation).about(about)
@@ -95,6 +95,7 @@ impl JobCommand {
         let local = |path: &std::path::Path| !path.as_os_str().is_empty() && path.as_os_str() != "-"
             && !path.to_str().is_some_and(|text| text.contains("://"));
         if !matches!(self.semantic.kind, source::Kind::Summarize | source::Kind::Answer)
+            || self.semantic.args.head.selected_rows.is_some()
             || !s.store_results || !local(&s.job_dir) || !local(&s.key_file) || !local(&s.limits_file)
             || !(1..=1024 * 1024).contains(&s.max_stream_mib)
             || !(1..=1_000_000_000).contains(&s.max_input_lines)

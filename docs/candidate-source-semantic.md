@@ -135,7 +135,44 @@ teams. Width includes the coordinator, while runtime threads are additional.
 The memory quote separately admits retained plans, one compact encoder,
 coordinator prefill storage and child workspaces. Team responses add the
 ordinary top-level `compute` receipt. Both commands retain full-vocabulary
-projection and reject sampling, selected-row, thinking and tool flags.
+review scoring and reject sampling, thinking and tool flags. Generation can
+optionally use exact legal-row projection as described below.
+
+## Exact legal-row generation
+
+The one-request `summarize-semantic` and `answer-semantic` commands accept
+`--selected-rows N`, with `N` from 1 through 166144. The native decoder projects
+every token row allowed by the current output grammar. The cap is a refusal
+boundary: if a step permits more than `N` rows, the command fails without a
+successful combined result. It never prunes legal tokens, substitutes top-k
+sampling, or retries with a different strategy. A cap of 166144 covers the
+complete vocabulary; smaller caps can refuse open text generation.
+
+For example, the summary command above can add:
+
+```sh
+  --selected-rows 166144 --prefill-rows 4 --compute-threads 4
+```
+
+The same option works with the bounded `safe-bpe-v1` input settings. Only the
+original source-generation head changes. Each statement reviewer still scores
+its complete candidates with full-vocabulary denominators; the review policy,
+original evidence, citation coordinates and same-model diagnostic meaning
+remain unchanged.
+
+The row cap becomes part of the generation plan's decision identity before
+native admission. Completion must match that exact selected strategy and its
+native work accounting. The complete maximum source reservation remains charged
+alongside every reviewer, even if generation ends early. The memory quote keeps
+the complete KV, scratch, masks, preparation and output reservations; this option
+does not promise lower resident memory or a measured speedup.
+
+Selected responses include top-level `max_selected_rows` and identify the
+generation strategy in `output.source_task.execution`. The combined semantic
+execution label stays unchanged. Without the flag, both dense execution and
+the response shape remain unchanged. Resident `*-semantic-batch` and retained
+`*-semantic-job` commands continue to refuse this flag; their population work
+and durable recipe contracts remain full-head.
 
 ## Rust API and validation status
 
@@ -145,6 +182,14 @@ limits, and `Int8SourceSemanticOptions`. A changed request, encoding policy or
 model identity is refused before execution. Use
 `Int8SourceSemanticHostLimits::requirements_with_schedule` to quote the complete
 retained request and optional prefill storage.
+
+For selected generation, call `PreparedInt8SourceTask::with_selected_rows`
+before constructing `PreparedInt8SourceSemantic`. The prepared semantic task
+exposes `source_selected_rows()` and `source_execution_version()` so an adapter
+can bind its admitted strategy and result. It still consumes the exact original
+source request, and all four one-request hosted schedules accept the sealed
+strategy. The invocation-ledger execution API retains its full-head population
+contract.
 
 `NlpEngine::execute_int8_semantic_source` provides serial execution.
 `execute_int8_semantic_source_layer_major`,
@@ -247,3 +292,10 @@ typed failures through physical completion and provenance. Source review and
 diff hygiene are separate from executable validation. Compilation, executable
 regression results, model behavior and measured performance remain pending the
 repository's controller-owned production DSR validation.
+
+Selected-generation regression definitions cover summary and answer source
+binding, exact statement preservation, full-head reviewer work, token structure,
+all native work axes, unchanged memory quotes, original maximum reservations,
+early argument refusal, publication receipts and population/job isolation.
+These additions have received source review; their executable and real-model
+schedule/parity gates remain unrun under the same controller DSR requirement.

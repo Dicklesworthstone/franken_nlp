@@ -68,6 +68,19 @@ fn both_jobs_route_start_resume_and_all_four_physical_schedules_without_renewing
 }
 
 #[test]
+fn a_one_request_selected_head_cannot_change_a_durable_recipe() {
+    for name in ["summarize-semantic-job", "answer-semantic-job"] {
+        for operation in ["start", "resume"] {
+            let mut job = command(name, operation, &[]);
+            job.validate().unwrap();
+            assert!(job.semantic.args.head.limits().unwrap().is_none());
+            job.semantic.args.head.selected_rows = Some(32);
+            assert!(job.validate().is_err());
+        }
+    }
+}
+
+#[test]
 fn immutable_lifetime_must_cover_every_native_axis_masks_and_complete_results() {
     for name in ["summarize-semantic-job", "answer-semantic-job"] {
         let command = command(name, "start", &[]); let (args, limits) = command.validate().unwrap();

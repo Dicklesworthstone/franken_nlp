@@ -51,22 +51,24 @@ fn both_routes_require_explicit_model_memory_and_review_options() {
 }
 
 #[test]
-fn scheduling_composes_with_compact_input_and_never_accepts_generation_policy() {
+fn scheduling_compact_input_and_selected_generation_compose_without_sampling() {
     for name in ["summarize-semantic", "answer-semantic"] {
         let ordinary = command(name, &[]);
         let (args, limits) = ordinary.validate().unwrap();
         assert_eq!(args.compute.threads(), 1);
         assert!(ordinary.prefill().unwrap().is_none());
+        assert!(ordinary.args.head.limits().unwrap().is_none());
         assert_eq!(ordinary.encoding_policy().unwrap(), UntrustedEncoding::ByteFallback);
         assert_eq!(limits.compute.workspace_bytes, 0);
         let selected = command(name, &["--prefill-rows", "4", "--compute-threads", "3",
-            "--input-encoding", "safe-bpe-v1", "--preparation-mib", "1024"]);
+            "--input-encoding", "safe-bpe-v1", "--preparation-mib", "1024", "--selected-rows", "1024"]);
         let (args, limits) = selected.validate().unwrap();
         assert_eq!(args.compute.threads(), 3);
         assert_eq!(selected.prefill().unwrap().unwrap().max_batch_rows, 4);
+        assert_eq!(selected.args.head.limits().unwrap().unwrap().max_rows_per_step, 1024);
         assert!(limits.compute.workspace_bytes > 0);
         assert!(matches!(selected.encoding_policy().unwrap(), UntrustedEncoding::SafeBpeV1(_)));
-        for flag in ["--seed", "--top-k", "--top-p-ppm", "--temperature-milli", "--selected-rows", "--tools"] {
+        for flag in ["--seed", "--top-k", "--top-p-ppm", "--temperature-milli", "--tools"] {
             assert!(super::super::definition().try_get_matches_from(["candidate", name,
                 "--model", "m", "--memory-mib", "8192", "--semantic-options", "s", flag, "1"]).is_err());
         }
@@ -91,6 +93,31 @@ fn invalid_paths_and_schedule_fail_before_reading_source_or_model() {
         for rows in ["0", "65"] {
             let cmd = command(name, &["--prefill-rows", rows]);
             assert_eq!(cmd.execute(&mut NoIo, &mut Vec::new()), Err(CandidateError::Arguments));
+        }
+    }
+}
+
+#[test]
+fn invalid_generation_row_caps_refuse_before_options_source_or_model_io() {
+    struct NoIo;
+    impl Read for NoIo {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> { panic!("private input opened"); }
+    }
+    for name in ["summarize-semantic", "answer-semantic"] {
+        for cap in ["1", "32", "166144"] {
+            let selected = command(name, &["--selected-rows", cap]);
+            selected.validate().unwrap();
+            assert_eq!(selected.args.head.limits().unwrap().unwrap().max_rows_per_step, cap.parse::<usize>().unwrap());
+        }
+        for cap in ["0", "166145"] {
+            let selected = command(name, &["--selected-rows", cap]); let mut output = Vec::new();
+            assert_eq!(selected.execute(&mut NoIo, &mut output), Err(CandidateError::Arguments));
+            assert!(output.is_empty());
+        }
+        for cap in ["-1", "rows", "999999999999999999999999999999999999"] {
+            assert!(super::super::definition().try_get_matches_from(["candidate", name,
+                "--model", "m", "--memory-mib", "8192", "--semantic-options", "s",
+                "--selected-rows", cap]).is_err());
         }
     }
 }
