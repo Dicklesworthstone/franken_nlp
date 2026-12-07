@@ -1,6 +1,11 @@
 //! Retained INT8 summaries and passage answers with complete-source review.
 //! JobRunner owns population authentication, durable attempt debits and
 //! spool-first acknowledgement; the native adapter never publishes half an item.
+/// Durable complete-document summaries and synthesized answers with full-source review.
+pub mod document;
+pub use document::{Int8SourceSemanticDocumentJobRequirements,
+    int8_source_semantic_document_job_requirements};
+
 use super::*;
 use crate::{
     batch::source::quantized::semantic::{Int8SemanticSourceBatchLimits, Int8SemanticSourceBatchTask},
