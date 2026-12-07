@@ -51,6 +51,15 @@ pub struct Int8ScoredCohort<T> {
     pub output: T,
 }
 
+/// Conservative simultaneous prompt/cursor/result workspace, separate from
+/// native rails/KV and retained compiled preparation. Hosts reserve it BEFORE
+/// constructing context vectors or flattened prompts. This is not an RSS claim.
+pub fn required_task_workspace_bytes(work: Int8Work, heads: usize, max_output_bytes: u64)
+    -> Result<u64, Int8ScoringError> {
+    check_count(heads)?; check_output_limit(max_output_bytes)?;
+    add(add(mul(work.forward_positions, 64)?, mul(max_output_bytes, 8)?)?, mul(heads as u64, 65536)?)
+}
+
 pub(crate) struct CompiledRequest<'a> {
     pub(crate) identity: &'a ExecutionIdentity,
     pub(crate) prompt: &'a [u32],

@@ -12,6 +12,111 @@ pub(crate) fn contexts(schedules: &[CandidateSchedule]) -> Result<Vec<usize>, In
     Ok(contexts)
 }
 
+/// Only repository-owned sealed tasks implement this adapter. Public callers
+/// cannot inject native scores, head boundaries or substitute finalizers.
+pub(crate) trait DocumentPlan {
+    type Output: Serialize;
+    type Error: From<Int8ScoringError>;
+    fn schedules(&self) -> &[CandidateSchedule];
+    fn work(&self) -> Int8Work;
+    fn kv_cap(&self) -> u64;
+    fn output_cap(&self) -> u64;
+    fn verify_document(&self, admitted: &ExecutionIdentity, model: &ArtifactIdentity)
+        -> Result<(), Self::Error>;
+    fn prompts<C: DecodeStepControl>(&self, control: &mut C) -> Result<Vec<Vec<u32>>, Self::Error>;
+    fn append_requests<'a>(&'a self, admitted: &'a ExecutionIdentity, prompts: &'a [Vec<u32>],
+        budget: Int8ScoringCohortBudget, requests: &mut Vec<CompiledRequest<'a>>) -> Result<(), Self::Error>;
+    fn finish_document<C: DecodeStepControl>(&self, heads: &mut std::vec::IntoIter<Int8CandidateRun>,
+        control: &mut C) -> Result<Self::Output, Self::Error>;
+}
+
+/// Execute one real native cohort over every complete document head. Existing
+/// semantic finalizers remain within the exclusive failure-poisoning session.
+pub(crate) fn execute_documents<P: DocumentPlan, C: DecodeStepControl>(
+    documents: &[(&P, &ExecutionIdentity)], engine: &mut Int8CohortEngine<'_>,
+    budget: Int8ScoringCohortBudget, control: &mut C,
+) -> Result<Int8ScoredCohort<Vec<P::Output>>, P::Error> {
+    checkpoint(control).map_err(P::Error::from)?;
+    check_count(documents.len()).map_err(P::Error::from)?;
+    engine.check_idle().map_err(Int8ScoringError::from).map_err(P::Error::from)?;
+    for &(plan, identity) in documents {
+        checkpoint(control).map_err(P::Error::from)?;
+        plan.verify_document(identity, engine.artifact_identity())?;
+    }
+    let mut capacities = reserve(engine.sequence_count()).map_err(P::Error::from)?;
+    for slot in 0..engine.sequence_count() {
+        capacities.push(engine.capacity(slot).map_err(Int8ScoringError::from).map_err(P::Error::from)?);
+    }
+    let (schedules, work) = document_layout(documents, &capacities, budget).map_err(P::Error::from)?;
+    let mut prompts = reserve(documents.len()).map_err(P::Error::from)?;
+    for &(plan, _) in documents { prompts.push(plan.prompts(control)?); }
+    let mut requests = reserve(schedules.len()).map_err(P::Error::from)?;
+    for (&(plan, identity), prompts) in documents.iter().zip(&prompts) {
+        let start = requests.len();
+        plan.append_requests(identity, prompts, budget, &mut requests)?;
+        if requests.len() - start != plan.schedules().len() {
+            return Err(P::Error::from(Int8ScoringError::Accounting));
+        }
+    }
+    execute_compiled_with(engine, &requests, budget, control, |run, control|
+        finish_documents(documents, run, &schedules, work, budget.max_output_bytes, control))
+}
+
+/// Price actual resident capacities per document. Its original KV ceiling
+/// covers ALL simultaneous heads, including unused capacity in supplied rows.
+pub(crate) fn document_layout<P: DocumentPlan>(documents: &[(&P, &ExecutionIdentity)],
+    capacities: &[usize], budget: Int8ScoringCohortBudget,
+) -> Result<(Vec<CandidateSchedule>, Int8Work), Int8ScoringError> {
+    check_count(documents.len())?; check_count(capacities.len())?;
+    check_output_limit(budget.max_output_bytes)?;
+    let mut schedules = reserve(capacities.len())?;
+    let mut work = Int8Work::default(); let mut kv = 0_u64;
+    for &(plan, identity) in documents {
+        check_count(plan.schedules().len())?; check_output_limit(plan.output_cap())?;
+        same_model(documents[0].1, identity)?;
+        let mut document_work = Int8Work::default(); let mut document_kv = 0_u64;
+        for &schedule in plan.schedules() {
+            let capacity = *capacities.get(schedules.len()).ok_or(Int8ScoringError::Input)?;
+            if capacity == 0 || capacity > DEFAULT_ADMITTED_CONTEXT_CAP {
+                return Err(StrictInt8Error::Context.into());
+            }
+            check_capacity(schedule, capacity, Int8ScoringBudget {
+                native: Int8RunBudget::exact(schedule.model), max_kv_bytes: plan.kv_cap().min(budget.max_kv_bytes) })?;
+            document_kv = add(document_kv, mul(capacity as u64, KV_BYTES_PER_TOKEN as u64)?)?;
+            document_work = document_work.checked_add(schedule.model)?;
+            schedules.push(schedule);
+        }
+        if document_work != plan.work() { return Err(Int8ScoringError::Accounting); }
+        if document_kv > plan.kv_cap() { return Err(StrictInt8Error::Memory.into()); }
+        work = work.checked_add(document_work)?; kv = add(kv, document_kv)?;
+    }
+    if schedules.len() != capacities.len() { return Err(Int8ScoringError::Input); }
+    if kv > budget.max_kv_bytes { return Err(StrictInt8Error::Memory.into()); }
+    if work.forward_positions > budget.native.max_forward_positions || work.attention_pairs > budget.native.max_attention_pairs
+        || !work.projections.fits(budget.native.max_projection_work) { return Err(StrictInt8Error::Work.into()); }
+    Ok((schedules, work))
+}
+
+pub(crate) fn finish_documents<P: DocumentPlan, C: DecodeStepControl>(documents: &[(&P, &ExecutionIdentity)],
+    run: Int8CandidateCohortRun, schedules: &[CandidateSchedule], work: Int8Work, cap: u64, control: &mut C,
+) -> Result<Int8ScoredCohort<Vec<P::Output>>, P::Error> {
+    finish(run, schedules, work, cap, |heads| {
+        let mut output = reserve(documents.len()).map_err(P::Error::from)?;
+        for &(plan, _) in documents {
+            checkpoint(control).map_err(P::Error::from)?;
+            let remaining = heads.len();
+            let result = plan.finish_document(heads, control)?;
+            if remaining.checked_sub(heads.len()) != Some(plan.schedules().len()) {
+                return Err(P::Error::from(Int8ScoringError::Accounting));
+            }
+            check_output(&result, plan.output_cap()).map_err(P::Error::from)?;
+            output.push(result);
+        }
+        checkpoint(control).map_err(P::Error::from)?;
+        Ok(output)
+    })
+}
+
 pub(crate) fn finish<T, E, F>(run: Int8CandidateCohortRun, schedules: &[CandidateSchedule], expected: Int8Work,
     cap: u64, finalize: F) -> Result<Int8ScoredCohort<T>, E>
 where T: Serialize, E: From<Int8ScoringError>, F: FnOnce(&mut std::vec::IntoIter<Int8CandidateRun>) -> Result<T, E> {

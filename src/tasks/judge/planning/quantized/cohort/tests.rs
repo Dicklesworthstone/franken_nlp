@@ -80,3 +80,134 @@ fn complete_judgment_outer_bytes_and_finalizer_cancellation_remain_enforced() {
     }
     assert_eq!(plan.finish_cohort(run, bytes, &mut Stop).unwrap_err().cancellation(), Some(DecodeCancellationKind::Deadline));
 }
+
+fn document_fixture(plans: &[PreparedInt8Judge]) -> Int8CandidateCohortRun {
+    fixtures::run(plans.iter().flat_map(|plan| plan.inner.executable.bundle().heads.iter()
+        .zip(&plan.schedules).map(|(head, &schedule)|
+            (head.scorer.score(&mut Constant, ScoringMode::FullVocabulary).unwrap(), schedule))))
+}
+fn document_budget(plans: &[PreparedInt8Judge]) -> Int8ScoringCohortBudget {
+    let work = plans.iter().try_fold(Int8Work::default(), |sum, plan| sum.checked_add(plan.planned_work())).unwrap();
+    Int8ScoringCohortBudget { native: Int8RunBudget::exact(work), max_kv_bytes: u64::MAX, max_output_bytes: 4 * 1024 * 1024 }
+}
+
+#[test]
+fn independent_complete_judgments_share_one_native_handoff_and_keep_original_finalizers() {
+    let plans: Vec<_> = requests().iter().map(prepare).collect();
+    let documents: Vec<_> = plans.iter().map(|plan| (plan, plan.execution_identity())).collect();
+    let contexts: Vec<_> = plans.iter().flat_map(|plan| plan.cohort_contexts().unwrap()).collect();
+    let budget = document_budget(&plans);
+    let (schedules, work) = native::task::document_layout(&documents, &contexts, budget).unwrap();
+    let actual = native::task::finish_documents(&documents, document_fixture(&plans),
+        &schedules, work, budget.max_output_bytes, &mut fixtures::Continue).unwrap();
+    let expected: Vec<_> = plans.iter().map(|plan| {
+        let run = fixture(plan);
+        plan.evaluate_heads(&mut fixtures::Continue, |index, _, _, _| Ok(run.heads[index].clone())).unwrap()
+    }).collect();
+    assert_eq!(actual.output, expected);
+    assert_eq!(schedules.len(), plans.iter().map(PreparedInt8Judge::head_count).sum::<usize>());
+    assert_eq!(actual.output.iter().map(|run| run.model_work.forward_positions).sum::<u64>(), work.forward_positions);
+}
+
+#[test]
+fn complete_document_layout_charges_simultaneous_heads_resident_capacity_and_every_native_axis() {
+    use crate::native_engine::kv::KV_BYTES_PER_TOKEN;
+    let requests = requests();
+    let mut plans: Vec<_> = requests[..2].iter().map(prepare).collect();
+    let contexts: Vec<_> = plans.iter().flat_map(|plan| plan.cohort_contexts().unwrap()).collect();
+    let document_kv = contexts[..plans[0].head_count()].iter().sum::<usize>() as u64 * KV_BYTES_PER_TOKEN as u64;
+    assert!(contexts[..plans[0].head_count()].iter().all(|&n| (n as u64) * KV_BYTES_PER_TOKEN as u64 < document_kv));
+    plans[0].budget.max_kv_bytes = document_kv - 1;
+    let budget = document_budget(&plans);
+    let documents: Vec<_> = plans.iter().map(|plan| (plan, plan.execution_identity())).collect();
+    assert!(matches!(native::task::document_layout(&documents, &contexts, budget),
+        Err(Int8ScoringError::Native(StrictInt8Error::Memory))));
+    drop(documents);
+    plans[0].budget.max_kv_bytes = document_kv;
+    let documents: Vec<_> = plans.iter().map(|plan| (plan, plan.execution_identity())).collect();
+    native::task::document_layout(&documents, &contexts, budget).unwrap();
+    let mut resident = contexts.clone(); resident[0] += 1;
+    assert!(matches!(native::task::document_layout(&documents, &resident, budget),
+        Err(Int8ScoringError::Native(StrictInt8Error::Memory))));
+    let mut short = budget;
+    short.max_kv_bytes = contexts.iter().sum::<usize>() as u64 * KV_BYTES_PER_TOKEN as u64 - 1;
+    assert!(native::task::document_layout(&documents, &contexts, short).is_err());
+    for axis in 0..4 {
+        let mut short = budget;
+        match axis { 0 => short.native.max_forward_positions -= 1,
+            1 => short.native.max_attention_pairs -= 1,
+            2 => short.native.max_projection_work.dot_products -= 1,
+            _ => short.native.max_projection_work.multiply_accumulates -= 1 }
+        assert!(matches!(native::task::document_layout(&documents, &contexts, short),
+            Err(Int8ScoringError::Native(StrictInt8Error::Work))), "axis {axis}");
+    }
+    assert!(native::task::document_layout(&documents, &contexts[..contexts.len() - 1], budget).is_err());
+    let mut invalid = contexts.clone(); invalid[0] = usize::MAX;
+    assert!(native::task::document_layout(&documents, &invalid, budget).is_err());
+    let mut foreign = plans[1].execution_identity().clone();
+    foreign.packing_set_digest = Sha256Digest::of_bytes(b"different-model-packing");
+    let foreign = [(documents[0].0, documents[0].1), (documents[1].0, &foreign)];
+    assert!(matches!(native::task::document_layout(&foreign, &contexts, budget), Err(Int8ScoringError::Identity)));
+}
+
+#[test]
+fn corrupt_later_document_heads_are_atomic_failures() {
+    let plans: Vec<_> = requests().iter().map(prepare).collect();
+    let documents: Vec<_> = plans.iter().map(|plan| (plan, plan.execution_identity())).collect();
+    let contexts: Vec<_> = plans.iter().flat_map(|plan| plan.cohort_contexts().unwrap()).collect();
+    let budget = document_budget(&plans);
+    let (schedules, work) = native::task::document_layout(&documents, &contexts, budget).unwrap();
+    for fault in 0..7 {
+        let mut run = document_fixture(&plans);
+        match fault {
+            0 => { run.heads.pop(); },
+            1 => run.heads.push(run.heads[0].clone()),
+            2 => run.heads.last_mut().unwrap().rewound_positions += 1,
+            3 => run.heads.last_mut().unwrap().scores.candidates[0].id = "foreign".into(),
+            4 => run.heads.last_mut().unwrap().scores.candidates[0].candidate_weight = f64::NAN,
+            5 => run.heads.last_mut().unwrap().model_work.projected_logits += 1,
+            _ => run.projection_groups = 0,
+        }
+        assert!(native::task::finish_documents(&documents, run, &schedules, work,
+            budget.max_output_bytes, &mut fixtures::Continue).is_err(), "fault {fault}");
+    }
+}
+
+#[test]
+fn complete_documents_keep_exact_output_caps_and_every_cancellation_cause() {
+    let plans: Vec<_> = requests().iter().map(prepare).collect();
+    let documents: Vec<_> = plans.iter().map(|plan| (plan, plan.execution_identity())).collect();
+    let contexts: Vec<_> = plans.iter().flat_map(|plan| plan.cohort_contexts().unwrap()).collect();
+    let budget = document_budget(&plans);
+    let (schedules, work) = native::task::document_layout(&documents, &contexts, budget).unwrap();
+    let run = document_fixture(&plans);
+    let output = native::task::finish_documents(&documents, run.clone(), &schedules, work,
+        budget.max_output_bytes, &mut fixtures::Continue).unwrap();
+    let bytes = crate::canonjson::canonical_bytes(&output).unwrap().len() as u64;
+    assert!(native::task::finish_documents(&documents, run.clone(), &schedules, work,
+        bytes, &mut fixtures::Continue).is_ok());
+    assert!(matches!(native::task::finish_documents(&documents, run.clone(), &schedules, work,
+        bytes - 1, &mut fixtures::Continue), Err(Int8JudgeError::Scoring(Int8ScoringError::OutputBudget))));
+    struct Stop(DecodeCancellationKind);
+    impl DecodeStepControl for Stop {
+        fn checkpoint(&mut self, _: usize) -> Option<DecodeCancellationKind> { Some(self.0) }
+    }
+    use DecodeCancellationKind::*;
+    for cause in [User, Timeout, Deadline, PollQuota, CostBudget, FailFast, RaceLost,
+        ParentCancelled, ResourceUnavailable, Shutdown, LinkedExit] {
+        assert_eq!(native::task::finish_documents(&documents, run.clone(), &schedules, work,
+            bytes, &mut Stop(cause)).unwrap_err().cancellation(), Some(cause));
+    }
+}
+
+#[test]
+fn simultaneous_task_workspace_refuses_invalid_width_bytes_and_overflow() {
+    let mut work = Int8Work::default(); work.forward_positions = 17;
+    assert_eq!(native::required_task_workspace_bytes(work, 3, 1000).unwrap(), 17 * 64 + 1000 * 8 + 3 * 65536);
+    for heads in [0, 65, usize::MAX] { assert!(native::required_task_workspace_bytes(work, heads, 1000).is_err()); }
+    for bytes in [0, 64 * 1024 * 1024 + 1, u64::MAX] {
+        assert!(native::required_task_workspace_bytes(work, 3, bytes).is_err());
+    }
+    work.forward_positions = u64::MAX;
+    assert!(native::required_task_workspace_bytes(work, 3, 1000).is_err());
+}
