@@ -28,7 +28,7 @@ struct RequestArgs {
 }
 
 #[derive(Args)]
-struct ReviewArgs {
+pub(super) struct ReviewArgs {
     /// Maximum lossless original-source chunks for EACH final bullet.
     #[arg(long, default_value_t = 64)]
     review_max_chunks: usize,
@@ -157,37 +157,8 @@ impl SummarySemanticDocumentCommand {
 
     pub(in crate::candidate_cli) fn review_limits(&self, document: &SummaryDocumentLimits,
         options: &Int8SourceSemanticOptions) -> Result<Int8FaithfulnessMapLimits, CandidateError> {
-        options.validate().map_err(|_| CandidateError::Arguments)?;
-        self.review.validate()?;
-        let budget = options.judge_budget;
-        if budget.max_kv_bytes != document.shared.kv_bytes
-            || budget.max_input_tokens as usize > document.common.context_tokens
-            || budget.max_input_tokens.checked_add(budget.max_output_tokens).and_then(|n| n.checked_sub(1))
-                .is_none_or(|n| n as usize > document.common.context_tokens)
-            || !(1..=1024).contains(&budget.max_output_tokens)
-            || !(1..=65_536).contains(&budget.max_grammar_states)
-            || budget.max_output_bytes > self.review.review_max_retained_result_bytes
-            || self.review.review_max_result_bytes > options.limits.max_output_bytes {
-            return Err(CandidateError::Arguments);
-        }
-        let r = &self.review;
-        let chunks = ChunkLimits {
-            max_input_bytes: document.common.max_input_bytes.checked_add(options.limits.max_claim_bytes)
-                .ok_or(CandidateError::Arguments)?,
-            max_chunk_bytes: r.review_max_chunk_bytes.unwrap_or(document.common.context_tokens)
-                .min(document.common.max_input_bytes),
-            max_chunk_tokens: budget.max_input_tokens as usize,
-            context_tokens: document.common.context_tokens, reserved_tokens: budget.max_output_tokens as usize,
-            max_chunks: r.review_max_chunks, max_tokenizer_calls: r.review_max_tokenizer_calls,
-        };
-        let review = Int8FaithfulnessMapLimits { chunks, max_model_work: options.max_model_work,
-            max_retained_result_bytes: r.review_max_retained_result_bytes,
-            max_result_bytes: r.review_max_result_bytes,
-            aggregation: FaithfulnessAggregationPolicy {
-                minimum_classified_coverage_ppm: r.review_minimum_classified_coverage_ppm },
-        };
-        review.validate(budget).map_err(|_| CandidateError::Arguments)?;
-        Ok(review)
+        self.review.limits(document.common.context_tokens, document.shared.kv_bytes,
+            document.common.max_input_bytes, options)
     }
 
     pub(in crate::candidate_cli) fn envelope_bytes(options: &Int8SourceSemanticOptions) -> Result<usize, CandidateError> {
@@ -206,7 +177,41 @@ impl SummarySemanticDocumentCommand {
 }
 
 impl ReviewArgs {
-    fn validate(&self) -> Result<(), CandidateError> {
+    pub(super) fn limits(&self, context_tokens: usize, kv_bytes: u64,
+        max_source_bytes: usize, options: &Int8SourceSemanticOptions)
+        -> Result<Int8FaithfulnessMapLimits, CandidateError> {
+        options.validate().map_err(|_| CandidateError::Arguments)?;
+        self.validate()?;
+        let budget = options.judge_budget;
+        if budget.max_kv_bytes != kv_bytes
+            || budget.max_input_tokens as usize > context_tokens
+            || budget.max_input_tokens.checked_add(budget.max_output_tokens).and_then(|n| n.checked_sub(1))
+                .is_none_or(|n| n as usize > context_tokens)
+            || !(1..=1024).contains(&budget.max_output_tokens)
+            || !(1..=65_536).contains(&budget.max_grammar_states)
+            || budget.max_output_bytes > self.review_max_retained_result_bytes
+            || self.review_max_result_bytes > options.limits.max_output_bytes {
+            return Err(CandidateError::Arguments);
+        }
+        let chunks = ChunkLimits {
+            max_input_bytes: max_source_bytes.checked_add(options.limits.max_claim_bytes)
+                .ok_or(CandidateError::Arguments)?,
+            max_chunk_bytes: self.review_max_chunk_bytes.unwrap_or(context_tokens).min(max_source_bytes),
+            max_chunk_tokens: budget.max_input_tokens as usize,
+            context_tokens, reserved_tokens: budget.max_output_tokens as usize,
+            max_chunks: self.review_max_chunks, max_tokenizer_calls: self.review_max_tokenizer_calls,
+        };
+        let review = Int8FaithfulnessMapLimits { chunks, max_model_work: options.max_model_work,
+            max_retained_result_bytes: self.review_max_retained_result_bytes,
+            max_result_bytes: self.review_max_result_bytes,
+            aggregation: FaithfulnessAggregationPolicy {
+                minimum_classified_coverage_ppm: self.review_minimum_classified_coverage_ppm },
+        };
+        review.validate(budget).map_err(|_| CandidateError::Arguments)?;
+        Ok(review)
+    }
+
+    pub(super) fn validate(&self) -> Result<(), CandidateError> {
         if !(1..=256).contains(&self.review_max_chunks)
             || !(1..=1_000_000).contains(&self.review_max_tokenizer_calls)
             || self.review_max_chunk_bytes.is_some_and(|n| !(4..=MAX_INPUT_BYTES).contains(&n))
@@ -219,14 +224,14 @@ impl ReviewArgs {
     }
 }
 
-fn scale_verification(budget: GroundingBudget, calls: usize) -> Result<GroundingBudget, CandidateError> {
+pub(super) fn scale_verification(budget: GroundingBudget, calls: usize) -> Result<GroundingBudget, CandidateError> {
     Ok(GroundingBudget {
         max_fields: budget.max_fields.checked_mul(calls).ok_or(CandidateError::Arguments)?,
         max_matches: budget.max_matches.checked_mul(calls).ok_or(CandidateError::Arguments)?,
         max_scan_steps: budget.max_scan_steps.checked_mul(calls as u64).ok_or(CandidateError::Arguments)?,
     })
 }
-fn meet(a: Int8Work, b: Int8Work) -> Int8Work {
+pub(super) fn meet(a: Int8Work, b: Int8Work) -> Int8Work {
     Int8Work { forward_positions: a.forward_positions.min(b.forward_positions),
         projected_logits: a.projected_logits.min(b.projected_logits),
         attention_pairs: a.attention_pairs.min(b.attention_pairs),

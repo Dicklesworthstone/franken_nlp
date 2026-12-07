@@ -2,6 +2,7 @@
 pub(super) mod corpus;
 pub(super) mod jobs;
 pub(super) mod document;
+pub(super) mod question;
 use super::*;
 use crate::{
     native_engine::{lmhead::scoring::ScoringLimits, strict_int8::prefill::Int8PrefillLimits},

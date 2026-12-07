@@ -151,7 +151,7 @@ struct SummaryResponse<'a, T: Serialize> {
     prefill_rows: Option<usize>,
 }
 
-fn same_prefill(a: Option<Int8PrefillLimits>, b: Option<Int8PrefillLimits>) -> bool {
+pub(super) fn same_prefill(a: Option<Int8PrefillLimits>, b: Option<Int8PrefillLimits>) -> bool {
     a.map(|v| (v.max_batch_rows, v.max_extra_scratch_bytes))
         == b.map(|v| (v.max_batch_rows, v.max_extra_scratch_bytes))
 }
@@ -180,7 +180,7 @@ fn admit_memory(args: &CandidateArgs, limits: Limits,
     }
     Ok(())
 }
-fn checked_stage<T>(session: &Session, stage: impl FnOnce() -> Result<T, CandidateError>)
+pub(super) fn checked_stage<T>(session: &Session, stage: impl FnOnce() -> Result<T, CandidateError>)
     -> Result<T, CandidateError> {
     check_stage(stage, || session.remaining().map(|_| ()))
 }
@@ -192,15 +192,15 @@ fn check_stage<T>(stage: impl FnOnce() -> Result<T, CandidateError>,
     if result.as_ref().err().is_some_and(|error| error.cancellation().is_some()) { return result; }
     terminal?; result
 }
-fn stage_error(error: SessionStageError) -> CandidateError {
+pub(super) fn stage_error(error: SessionStageError) -> CandidateError {
     match error {
         SessionStageError::Setup(error) => error,
         SessionStageError::Artifact(error) => crate::candidate_cli::failure::artifact(error),
         SessionStageError::Host(error) => host_error(error),
     }
 }
-fn budget() -> CandidateError { CandidateError::classified(ErrorCode::BudgetOrTimeout) }
-fn batch_error(error: BatchFault) -> CandidateError {
+pub(super) fn budget() -> CandidateError { CandidateError::classified(ErrorCode::BudgetOrTimeout) }
+pub(super) fn batch_error(error: BatchFault) -> CandidateError {
     if let Some(cause) = error.cancellation { return CandidateError::cancelled(cause); }
     match error.code {
         BatchCode::InvalidLimits | BatchCode::Planning => CandidateError::Arguments,
@@ -228,7 +228,7 @@ fn document_error(error: Int8SemanticSummaryDocumentError) -> CandidateError {
         Int8SemanticSummaryDocumentError::Judge(error) => review_error(error),
     }
 }
-fn semantic_error(error: Int8SourceSemanticError) -> CandidateError {
+pub(super) fn semantic_error(error: Int8SourceSemanticError) -> CandidateError {
     match error {
         Int8SourceSemanticError::Contract => CandidateError::Arguments,
         Int8SourceSemanticError::InputMismatch => CandidateError::Identity,
@@ -288,7 +288,7 @@ fn chunk_error(error: MapReduceError) -> CandidateError {
         _ => CandidateError::Execution,
     }
 }
-fn review_error(error: Int8FaithfulnessMapError) -> CandidateError {
+pub(super) fn review_error(error: Int8FaithfulnessMapError) -> CandidateError {
     match error {
         Int8FaithfulnessMapError::Limits => CandidateError::Arguments,
         Int8FaithfulnessMapError::EmptySource => CandidateError::Input,
@@ -341,9 +341,10 @@ fn scoring_error(error: ScoringError) -> CandidateError {
         _ => CandidateError::Execution,
     }
 }
-fn host_error(error: HostedError) -> CandidateError {
+pub(super) fn host_error(error: HostedError) -> CandidateError {
     match error {
         HostedError::SemanticSummaryDocument(error) => document_error(error),
+        HostedError::SemanticQuestionDocument(error) => super::question::document_error(error),
         HostedError::SourceSemantic(error) => semantic_error(error),
         HostedError::SourceMap(error) => source_map_error(error),
         HostedError::Source(error) => source_error(error),

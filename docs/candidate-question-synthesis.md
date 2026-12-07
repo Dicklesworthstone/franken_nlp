@@ -227,6 +227,113 @@ calibrate confidence or decide which candidate is true. Source membership is
 structural; semantic support and answer quality remain unassessed. Both model
 abstention and no collected evidence are uncalibrated.
 
+## Review the final answer against the complete original document
+
+`fnlp candidate answer-semantic-map` adds complete-original-source semantic
+review after the existing answer synthesis. It requires the private question
+file, explicit `--synthesize-answer` and an `--semantic-options FILE`
+containing complete `Int8SourceSemanticOptions` with
+`experimental_opt_in: true`. Add `--hierarchical-answer` to use the
+same bounded hierarchy described above.
+
+```sh
+fnlp candidate answer-semantic-map document.txt \
+  --question question.txt --synthesize-answer \
+  --semantic-options review-options.json \
+  --model ./model.fnlpq --memory-mib 12288 \
+  --context-tokens 4096 --max-new-tokens 128 \
+  --max-input-bytes 1048576 --max-question-bytes 16384 \
+  --max-result-bytes 16384 --max-map-result-bytes 1048576 \
+  --max-chunks 32 --review-max-chunks 64
+```
+
+The allowances are illustrative. The fixed semantic policy must cover the
+declared source size, the final canonical claim, the combined output and the
+complete generation-plus-review work. Its judge KV budget must match the
+declared native context. The exact review prompt must also fit that context;
+raising a byte allowance alone does not make a claim fit.
+
+Review receives every original-source chunk, including passages omitted from
+the quotations used for synthesis. The claim is the versioned prefix
+`The proposed answer to this question is supported by the source: `
+followed by canonical JSON containing the exact original question and final
+answer. The question and generated answer are claim material; neither is
+promoted into source evidence. Review retains its original-source byte/scalar
+coordinates and conservative contradiction/abstention aggregation.
+
+The combined output uses execution
+`portable-int8-complete-question-complete-source-review-v1`.
+Its `answer` field preserves the complete original generation result:
+discovery answers, final answer, citations and every retained hierarchy pass.
+The `semantic` field contains the question-specific claim, review status,
+complete-source faithfulness-map result, policy identity and diagnostic
+counters. An abstained final answer, no collected evidence or exhausted
+hierarchical evidence produces `not_checked` without inventing a review
+verdict. A completed diagnostic does not rewrite or automatically accept the
+answer.
+
+All five `--max-document-*` native-work axes remain generation limits.
+They are intersected with the semantic policy's combined native-work ceiling.
+Actual review work must fit the remainder after the original generation
+reservation, including every permitted synthesis/hierarchy pass. Early EOS
+never refunds generation reservations into review. Discovery, continuation and
+citation-verification limits keep their original scope.
+
+| Review control | Scope |
+| --- | --- |
+| `--review-max-chunks` | Lossless chunks covering the complete original source for the final claim |
+| `--review-max-chunk-bytes` | Candidate source chunk bytes; actual claim, manifest and context fit can tighten this |
+| `--review-max-tokenizer-calls` | Complete review-map planning attempts |
+| `--review-max-retained-result-bytes` | Retained native review results |
+| `--review-max-result-bytes` | Complete source-aligned review-map result |
+| `--review-minimum-classified-coverage-ppm` | Required classified source coverage; default 1000000 |
+
+The semantic policy's per-claim and total-claim byte limits both cover the whole
+canonical question/answer claim, including JSON escaping and its prefix.
+Its statement limit must admit at least one statement. Its
+`limits.max_output_bytes` caps the complete combined result, independently
+of per-pass generation and complete generation-result limits.
+
+Both byte fallback and explicit `--input-encoding safe-bpe-v1` are supported.
+Compact input has one nonrenewable `--max-total-tokenizer-*` ledger across
+source/question preparation, failed probes, execution reconstruction, every
+synthesis pass and final review. The per-call input/token ceiling for each
+source encoding and the complete final-claim review preparation is 1 MiB.
+Pair-work limits apply over the same existing review-preparation scope.
+One equivalent planner cannot renew that allowance or replay a consumed
+prepared operation.
+
+Add `--prefill-rows`, `--compute-threads`, or both to use the same four
+execution schedules as ordinary complete-document QA. The CLI reads only
+bounded fixed-policy files before admitting the complete generation, review,
+native, worker and publication memory quote. It then reads the exact source and
+question without trimming. The host rechecks the actual prepared policy,
+geometry and retained capacities. The original input owner remains alive
+through physical worker join; the combined result and output reservation
+remain alive through checked serialization, writing and flush. Failures or
+cancellation in any stage prevent successful combined publication.
+
+This is an uncalibrated second read using the same model, so its errors can be
+correlated with generation. Complete-source coverage does not establish
+single-context equivalence, exhaustive fact discovery or independent factual
+proof. The existing synthesis-only command retains its original behavior.
+
+Library callers use
+`batch::source::quantized::question::semantic::PreparedInt8SemanticQuestionDocument`.
+The pure `hosted::int8_semantic_question_document_requirements` quote
+precedes private-input/model IO. `NlpEngine::execute_int8_semantic_question_document`
+and its `_layer_major`, `_with_threads` and
+`_layer_major_with_threads` variants execute the same sealed operation.
+The result's private completion checks bind the real answer, original request,
+policy and complete review without serializing private request commitments.
+
+Model-free regression definitions cover canonical question/answer claims,
+original-source coverage beyond selected quotations, unchanged results,
+abstention, request substitution, one-attempt execution, cumulative work,
+typed cancellation, memory admission and all four hosted/CLI schedules.
+They have been source-reviewed but not executed. The controller-owned DSR
+qualification and pinned-model checks remain outstanding.
+
 ## Embedding and validation status
 
 Library applications use `SourceQuestionSynthesis` and

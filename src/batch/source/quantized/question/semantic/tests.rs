@@ -46,7 +46,8 @@ fn identity(planner: &SourceTaskPlanner) -> ExecutionIdentity {
 }
 fn configuration(hierarchical: bool) -> Int8QuestionDocumentBatchConfig {
     let verification = GroundingBudget { max_fields: 4096, max_matches: 16384, max_scan_steps: 67_108_864 };
-    let mut planning = SourcePlanningLimits::default(); planning.source.verification = verification;
+    let mut planning = SourcePlanningLimits::default();
+    planning.source.verification = verification; planning.max_passages = 64;
     Int8QuestionDocumentBatchConfig {
         options: AnswerOptions::default(),
         budget: TaskBudget { max_input_tokens: 8192, max_output_tokens: 64, max_output_bytes: 1 << 20,
