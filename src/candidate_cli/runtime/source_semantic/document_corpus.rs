@@ -117,6 +117,16 @@ fn requirements(document: &DocumentLimits, options: &Int8SourceSemanticOptions,
 fn planner(facts: &ArtifactIdentity, document: &DocumentLimits,
     options: Int8SourceSemanticOptions, envelope: BatchEnvelope)
     -> Result<(Arc<Int8SemanticSourceDocumentBatchPlanner>, Arc<ExtractionVocabulary>), Failure> {
+    planner_for_policy(facts, document, options, envelope.config, envelope.review, envelope.work)
+}
+
+/// One actual source/judge compiler construction serves resident and durable
+/// complete-document routes; transport never changes its semantic policy.
+pub(super) fn planner_for_policy(facts: &ArtifactIdentity, document: &DocumentLimits,
+    options: Int8SourceSemanticOptions, config: Int8SemanticSourceDocumentConfig,
+    review: crate::tasks::judge::quantized::faithfulness_map::Int8FaithfulnessMapLimits,
+    work: crate::batch::source::quantized::semantic::document::Int8SemanticSourceDocumentBatchLimits)
+    -> Result<(Arc<Int8SemanticSourceDocumentBatchPlanner>, Arc<ExtractionVocabulary>), Failure> {
     let (source, vocabulary) = source_tasks::planner().map_err(semantic_cli::corpus::population_failure)?;
     let source = Arc::new(source);
     let registry = pinned_controls::pinned()
@@ -129,7 +139,7 @@ fn planner(facts: &ArtifactIdentity, document: &DocumentLimits,
         .with_document_encoding(document.encoding().clone())
         .map_err(|_| semantic_cli::corpus::population_failure(CandidateError::Planning))?);
     let judge_planning = semantic_cli::judge_limits(&options);
-    let planner = match envelope.config {
+    let planner = match config {
         Int8SemanticSourceDocumentConfig::Summary(config) => {
             let identity = source_tasks::source_identity(facts, &source, BuiltInTask::Summarize)
                 .map_err(semantic_cli::corpus::population_failure)?;
@@ -142,7 +152,7 @@ fn planner(facts: &ArtifactIdentity, document: &DocumentLimits,
             };
             let identity = judge_identity(factory.execution_identity().clone(), &judge);
             Int8SemanticSourceDocumentBatchPlanner::summary(Arc::new(factory), judge, identity,
-                judge_planning, options, envelope.review, envelope.work).map_err(batch_failure)?
+                judge_planning, options, review, work).map_err(batch_failure)?
         }
         Int8SemanticSourceDocumentConfig::Question(config) => {
             let identity = source_tasks::source_identity(facts, &source, BuiltInTask::Answer)
@@ -156,7 +166,7 @@ fn planner(facts: &ArtifactIdentity, document: &DocumentLimits,
             };
             let identity = judge_identity(factory.execution_identity().clone(), &judge);
             Int8SemanticSourceDocumentBatchPlanner::question(Arc::new(factory), judge, identity,
-                judge_planning, options, envelope.review, envelope.work).map_err(batch_failure)?
+                judge_planning, options, review, work).map_err(batch_failure)?
         }
     };
     Ok((Arc::new(planner), Arc::new(vocabulary)))

@@ -145,6 +145,7 @@ pub(crate) enum CandidateCommand {
     SummarySemanticDocument(source_semantic::document::SummarySemanticDocumentCommand),
     QuestionSemanticDocument(source_semantic::question::QuestionSemanticDocumentCommand),
     SourceSemanticDocumentCorpus(source_semantic::document_corpus::Command),
+    SourceSemanticDocumentJob(source_semantic::document_jobs::JobCommand),
     SourceSemanticBatch(source_semantic::corpus::BatchCommand),
     SourceSemanticJob(source_semantic::jobs::JobCommand),
     SemanticBatch(semantic::corpus::BatchCommand),
@@ -197,6 +198,7 @@ pub(crate) fn definition() -> clap::Command {
         .subcommand(source_semantic::document::definition())
         .subcommand(source_semantic::question::definition())
         .subcommands(source_semantic::document_corpus::definitions())
+        .subcommands(source_semantic::document_jobs::definitions())
         .subcommands(source_semantic::corpus::definitions())
         .subcommands(source_semantic::jobs::definitions())
         .subcommand(semantic::corpus::definition())
@@ -345,6 +347,9 @@ impl CandidateCommand {
         if matches!(name, "summarize-semantic-map-corpus" | "answer-semantic-map-corpus") {
             return source_semantic::document_corpus::Command::from_matches(name, matches).map(Self::SourceSemanticDocumentCorpus);
         }
+        if matches!(name, "summarize-semantic-map-job" | "answer-semantic-map-job") {
+            return source_semantic::document_jobs::JobCommand::from_matches(name, matches).map(Self::SourceSemanticDocumentJob);
+        }
         if matches!(name, "summarize-semantic-batch" | "answer-semantic-batch") {
             return source_semantic::corpus::BatchCommand::from_matches(name, matches).map(Self::SourceSemanticBatch);
         }
@@ -395,6 +400,7 @@ impl CandidateCommand {
             Self::ResolveCorpus(command) => command.run_owned(io::stdin(), io::stdout(), &mut io::stderr()),
             Self::SourceSemanticBatch(command) => command.run_owned(io::stdin(), io::stdout(), &mut io::stderr()),
             Self::SourceSemanticDocumentCorpus(command) => command.run_owned(io::stdin(), io::stdout(), &mut io::stderr()),
+            Self::SourceSemanticDocumentJob(command) => command.run_owned(io::stdin(), &mut io::stdout(), &mut io::stderr()),
             Self::SourceSemanticJob(command) => command.run_owned(io::stdin(), &mut io::stdout(), &mut io::stderr()),
             Self::SemanticJob(command) => command.run_owned(io::stdin(), &mut io::stdout(), &mut io::stderr()),
             Self::Job(command) => command.run_owned(io::stdin(), &mut io::stdout(), &mut io::stderr()),
@@ -453,7 +459,7 @@ impl CandidateCommand {
             Self::Batch(_) | Self::SampledSentimentBatch(_) | Self::SampledSentimentCorpus(_)
                 | Self::SampledSentimentDocumentJob(_) | Self::ScoreBatch(_) | Self::DocumentCorpus(_) | Self::FaithfulnessCorpus(_)
                 | Self::SemanticBatch(_) | Self::SemanticObjectDocumentBatch(_) | Self::SemanticObjectDocumentJob(_) | Self::ResolveCorpus(_)
-                | Self::SourceSemanticBatch(_) | Self::SourceSemanticDocumentCorpus(_) | Self::SourceSemanticJob(_)
+                | Self::SourceSemanticBatch(_) | Self::SourceSemanticDocumentCorpus(_) | Self::SourceSemanticDocumentJob(_) | Self::SourceSemanticJob(_)
                 | Self::SemanticJob(_) | Self::QuestionCorpus(_) | Self::QuestionDocumentJob(_)
                 | Self::SummaryCorpus(_) | Self::SummaryDocumentJob(_) | Self::SourceDocumentCorpus(_)
                 | Self::Job(_) | Self::ScoreJob(_) | Self::TextJob(_) | Self::SampledSentimentJob(_) | Self::Stream(_) => return Err(CandidateError::Arguments),

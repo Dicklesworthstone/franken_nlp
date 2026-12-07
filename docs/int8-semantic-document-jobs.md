@@ -9,6 +9,113 @@ generation receipts and every required review form one complete result.
 Failure during generation, review or validation cannot commit a generation-only
 result. Previously committed documents remain available after a later failure.
 
+## CLI start and resume
+
+The two owned commands are:
+
+- `fnlp candidate summarize-semantic-map-job start|resume`
+- `fnlp candidate answer-semantic-map-job start|resume`
+
+They expose the same complete-document generation modes as the
+[live document corpus commands](candidate-semantic-document-corpus.md).
+Summary mode defaults to exact final bullet/evidence union. Select
+`--synthesize-summary` for flat synthesis, or add `--hierarchical-summary`
+for bounded hierarchy. Answers require `--synthesize-answer`; add
+`--hierarchical-answer` for hierarchical evidence selection.
+
+Use one complete source per NDJSON record. Summary input:
+
+```json
+{"id":"report-1","text":"The complete original report goes here."}
+{"id":"report-2","text":"The next complete original report goes here."}
+```
+
+Question-answer input:
+
+```json
+{"id":"report-1","text":"The complete original report goes here.","task_args":{"question":"What changed during this reporting period?"}}
+```
+
+The QA question belongs to the individual record. There is no global
+`--question` file. Unknown task arguments, duplicate IDs and live-stream
+flush controls are refused.
+
+Prepare an existing protected job directory, a separate protected regular
+file containing exactly 32 random raw key bytes, and a fresh random job ID
+written as 32 lowercase hexadecimal characters. Use distinct directories
+and job IDs for independent jobs. The
+[existing storage setup guide](candidate-source-semantic-jobs.md#start-and-explicitly-retain-input)
+describes these shared requirements.
+
+The following commands show the declaration shape. Set
+`FNLP_MEMORY_MIB` and `FNLP_SUMMARY_JOB_ID`, and provide the named local
+artifact, complete review policy and immutable job limits. The declared
+source, review, output and work limits must accommodate the chosen documents;
+these examples make no model quality or throughput claim.
+
+```sh
+fnlp candidate summarize-semantic-map-job start summaries.ndjson \
+  --model local-int8.fnlpq --memory-mib "$FNLP_MEMORY_MIB" \
+  --semantic-options full-source-review.json --limits summary-job-limits.json \
+  --max-input-bytes 65536 --max-chunks 32 --review-max-chunks 32 \
+  --synthesize-summary --hierarchical-summary --summary-max-passes 4 \
+  --job-dir private/summary-job --key-file private/job-key \
+  --job-id "$FNLP_SUMMARY_JOB_ID" --store-results \
+  --spool-input --max-retained-input-mib 64 \
+  --compute-threads 4 --prefill-rows 8 --materialize
+```
+
+After interruption, reconstruct the same fixed semantic settings and resume
+from the explicitly retained originals:
+
+```sh
+fnlp candidate summarize-semantic-map-job resume \
+  --model local-int8.fnlpq --memory-mib "$FNLP_MEMORY_MIB" \
+  --semantic-options full-source-review.json --limits summary-job-limits.json \
+  --max-input-bytes 65536 --max-chunks 32 --review-max-chunks 32 \
+  --synthesize-summary --hierarchical-summary --summary-max-passes 4 \
+  --job-dir private/summary-job --key-file private/job-key \
+  --job-id "$FNLP_SUMMARY_JOB_ID" --store-results \
+  --use-retained-input --max-retained-input-mib 64 \
+  --compute-threads 2 --prefill-rows 4 --materialize
+```
+
+Retained replay does not open a population file or read stdin. Without input
+retention, supply the complete original population on every start and resume.
+Only pending documents execute. An interrupted result spool may require
+`resume --discard-uncommitted-tail`; authentication always precedes repair
+and the default refuses uncommitted tails.
+
+For QA, use `answer-semantic-map-job`, the QA record shape, a separate job
+directory/ID, and `--synthesize-answer` in place of the summary mode flags.
+Add `--max-question-bytes` to declare the private question ceiling and
+`--hierarchical-answer --answer-max-passes 4` when hierarchy is desired.
+Repeat these settings on resume.
+
+`--limits` supplies the complete existing `JobLimits` object. Its input
+ceiling covers both the raw NDJSON envelope and the declared sum of complete
+source and question bytes. Its result ceiling must cover the semantic policy's
+combined output. Its five native counters and mask counter must fund the
+desired number of complete attempts; increasing item or attempt counts grants
+no additional native work. The live corpus's population work flags are absent.
+
+Compact input uses `--input-encoding safe-bpe-v1`. The four
+`--max-total-tokenizer-*` flags bound one complete document; the distinct
+`--max-invocation-tokenizer-input-bytes`,
+`--max-invocation-tokenizer-output-tokens`,
+`--max-invocation-tokenizer-pair-checks` and
+`--max-invocation-tokenizer-pair-bytes` flags fund complete document
+preparation grants across one invocation. Invocation caps default to one
+document and must be enlarged explicitly for larger populations. Repeat both
+declarations on resume. Byte fallback refuses tokenizer-only flags.
+
+Stdout contains progress and static provenance under
+`fnlp-candidate-int8-semantic-source-document-job-v1`, without original
+text, questions or result bodies. `--materialize` publishes verified ordered
+`materialized.ndjson` only after every document commits. Require a successful
+exit and complete metadata delivery for invocation success. Error metadata
+warns that durable progress may already exist; it does not promise rollback.
+
 ## Library API
 
 Construct an ordinary

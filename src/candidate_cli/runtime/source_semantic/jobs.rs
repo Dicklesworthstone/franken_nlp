@@ -212,13 +212,13 @@ fn admit_memory(args: &CandidateArgs, limits: Limits, quote: Int8SourceSemanticJ
     if minimum_memory(args, limits, quote, prefill)? > limits.memory_bytes { return Err(CandidateError::Memory); }
     Ok(())
 }
-fn job_failure(error: JobError) -> Failure {
+pub(super) fn job_failure(error: JobError) -> Failure {
     match error {
         JobError::Cancelled(cause) => corpus::cancelled(cause),
         error => storage_failure(super::super::owned_jobs::job_failure(error)),
     }
 }
-fn host_failure(error: HostedJobError) -> Failure {
+pub(super) fn host_failure(error: HostedJobError) -> Failure {
     match error {
         HostedJobError::Host(error) => corpus::host_failure(error),
         HostedJobError::Job(JobRunError::Storage(error)) => job_failure(error),
@@ -229,7 +229,7 @@ fn host_failure(error: HostedJobError) -> Failure {
         HostedJobError::Job(JobRunError::Stopped) => Failure::output("semantic_source_job_missing_cancellation"),
     }
 }
-fn publish_report<T: Serialize>(response: &T, output: &mut impl Write,
+pub(super) fn publish_report<T: Serialize>(response: &T, output: &mut impl Write,
     remaining: &impl Fn() -> Result<Duration, CandidateError>, cancellation: &CancellationToken)
     -> Result<(), Failure> {
     publish_checked(response, job_cli::REPORT_BYTES, output, &|| {

@@ -190,3 +190,8 @@ See [complete-document summary review](candidate-semantic-summary-map.md),
 [complete-document summary generation](native-summary-populations-int8.md)
 and [source semantic review policy](candidate-source-semantic.md) for the
 underlying task contracts.
+
+For authenticated interruption recovery over these same complete-document
+summary and QA pipelines, use the [durable document jobs](int8-semantic-document-jobs.md)
+commands. They retain each complete generation-plus-review result, support
+original or explicitly retained input, and preserve lifetime native work.

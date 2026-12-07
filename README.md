@@ -1080,6 +1080,29 @@ for storage setup, immutable work limits, original or retained replay, and the
 Linux `metadata-store`/`asupersync-runtime` execution requirements. Executable
 recovery, native equivalence and quality qualification remain pending.
 
+## Implemented candidate INT8 durable semantic documents
+
+`fnlp candidate summarize-semantic-map-job start|resume` and
+`fnlp candidate answer-semantic-map-job start|resume` retain complete-document
+generation and full-source semantic review together. Summaries support exact
+final bullet union, flat synthesis and bounded hierarchy. Answers use a private
+question per original record and support flat or hierarchical synthesis.
+
+Each original document is one durable item. Failed generation or review cannot
+commit a partial result. Resume authenticates the complete fixed policy and
+original inputs, skips committed documents, and preserves spent native work,
+masks and attempts. Original-input and explicitly retained-input modes compose
+with serial execution, bounded prefill and one persistent CPU team. Compact
+input has separate complete-document and invocation tokenizer grants.
+
+The library exposes the actual document job planner, exact hosted memory quote,
+and serial/scheduled `NlpEngine` entrypoints. See the
+[complete-document semantic jobs guide](docs/int8-semantic-document-jobs.md)
+for input shapes, start/resume commands, limits and ownership. These candidate
+routes require Linux x86-64/AArch64 with `metadata-store` and
+`asupersync-runtime`. Review is uncalibrated and same-model-correlated;
+executable, recovery, native-model and performance qualification remain pending.
+
 ## Implemented candidate INT8 complete-document sentiment
 
 `fnlp candidate sentiment-map` scores every chunk of a complete document with

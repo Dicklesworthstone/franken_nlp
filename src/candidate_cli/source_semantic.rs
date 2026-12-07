@@ -4,6 +4,7 @@ pub(super) mod jobs;
 pub(super) mod document;
 pub(super) mod question;
 pub(super) mod document_corpus;
+pub(super) mod document_jobs;
 use super::*;
 use crate::{
     native_engine::{lmhead::scoring::ScoringLimits, strict_int8::prefill::Int8PrefillLimits},

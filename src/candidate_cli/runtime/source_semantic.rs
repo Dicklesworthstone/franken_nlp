@@ -6,6 +6,9 @@ pub(in crate::candidate_cli) mod question;
 #[cfg(all(feature = "metadata-store", target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(in crate::candidate_cli) mod jobs;
+#[cfg(all(feature = "metadata-store", target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(in crate::candidate_cli) mod document_jobs;
 use super::*;
 use std::sync::Arc;
 use super::source_tasks::Session;
