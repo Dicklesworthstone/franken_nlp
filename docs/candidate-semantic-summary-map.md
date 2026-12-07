@@ -138,6 +138,15 @@ KV/scratch, tokenizer/prefill/team workspaces and combined output. It prices
 retained capacities rather than treating visible string length as ownership.
 These are process-ledger reservations, not operating-system RSS measurements.
 
+## Resident complete-document populations
+
+Use `summarize-semantic-map-corpus` or `answer-semantic-map-corpus` to run
+the complete generation-and-review operation over ordered NDJSON on one
+resident model. The answer route takes a question in each record. Population
+work and tokenizer reservations are independently bounded; see
+[candidate-semantic-document-corpus.md](candidate-semantic-document-corpus.md)
+for record shapes, fixed policy, cumulative limits and completion semantics.
+
 ## Library entry points and verification status
 
 The native composition is

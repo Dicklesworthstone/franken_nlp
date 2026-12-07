@@ -84,62 +84,13 @@ impl QuestionSemanticDocumentCommand {
 
     pub(in crate::candidate_cli) fn validate(&self) -> Result<QuestionDocumentLimits, CandidateError> {
         local_options_path(&self.question)?;
-        local_options_path(&self.semantic_options)?;
-        if let Some(path) = &self.document.options { local_options_path(path)?; }
-        self.review.validate()?;
-        let mut limits = self.document.admit(self.input.clone())?;
-        if limits.synthesis.is_none() { return Err(CandidateError::Arguments); }
-        // Review repeats the independently bounded canonical claim alongside
-        // original evidence. Both phases use exactly this admitted policy.
-        if let UntrustedEncoding::SafeBpeV1(call) = &mut limits.encoding {
-            call.max_input_bytes = SafeBpeLimits::MAX_INPUT_BYTES;
-            call.max_output_tokens = SafeBpeLimits::MAX_OUTPUT_TOKENS;
-            let total = limits.encoding_work.ok_or(CandidateError::Arguments)?;
-            if total.remaining_call(SafeBpeWork::default(), *call).ok() != Some(*call) {
-                return Err(CandidateError::Arguments);
-            }
-        }
-        let workspace = match &limits.encoding {
-            UntrustedEncoding::ByteFallback => 0,
-            UntrustedEncoding::SafeBpeV1(call) => call.requirements().map_err(|_| CandidateError::Arguments)?
-                .workspace_bytes.checked_add(1024).ok_or(CandidateError::Arguments)?,
-        };
-        let per_chunk = (limits.common.context_tokens as u64).checked_mul(32)
-            .and_then(|n| n.checked_add(u64::from(limits.task.max_grammar_states) * 512))
-            .and_then(|n| n.checked_add(source::OPTIONS_BYTES as u64 * 2)).ok_or(CandidateError::Arguments)?;
-        let input_bytes = limits.common.max_input_bytes.checked_add(limits.max_question_bytes)
-            .ok_or(CandidateError::Arguments)?;
-        let floor = [per_chunk.checked_mul(limits.mapping.chunks.max_chunks as u64).ok_or(CandidateError::Arguments)?,
-            256 * MIB, (input_bytes as u64).checked_mul(64).ok_or(CandidateError::Arguments)?,
-            (limits.mapping.reduction.max_result_bytes as u64).checked_add(4096)
-                .and_then(|n| n.checked_mul(2)).ok_or(CandidateError::Arguments)?,
-            workspace, OPTIONS_BYTES as u64 * 16, source::OPTIONS_BYTES as u64 * 16]
-            .into_iter().try_fold(0_u64, |sum, n| sum.checked_add(n)).ok_or(CandidateError::Arguments)?;
-        if floor > limits.shared.preparation_bytes { return Err(CandidateError::Memory); }
-        Ok(limits)
+        admit_document(&self.document, self.input.clone(), &self.semantic_options, &self.review)
     }
 
     pub(in crate::candidate_cli) fn configuration(&self, document: &QuestionDocumentLimits,
         source_options: AnswerOptions, options: &Int8SourceSemanticOptions)
         -> Result<Int8QuestionDocumentBatchConfig, CandidateError> {
-        options.validate().map_err(|_| CandidateError::Arguments)?;
-        if document.synthesis.is_none() { return Err(CandidateError::Arguments); }
-        let passes = document.hierarchy.map_or(1, |limits| limits.max_passes);
-        let calls = document.mapping.chunks.max_chunks.checked_add(passes).ok_or(CandidateError::Arguments)?;
-        let verification = scale_verification(document.verification, calls)?;
-        let mut config = self.document.configuration(document, source_options,
-            document.mapping.max_model_work, document.mapping.max_mask_visits, verification)?;
-        config.mapping.max_model_work = meet(config.mapping.max_model_work, options.max_model_work);
-        config.max_model_work = config.mapping.max_model_work;
-        config.validate().map_err(|_| CandidateError::Arguments)?;
-        if config.mapping.chunks.max_input_bytes > options.limits.max_source_bytes
-            || config.max_question_bytes > options.limits.max_claim_bytes
-            || config.max_question_bytes > options.limits.max_total_claim_bytes
-            || config.mapping.reduction.max_result_bytes as u64 > options.limits.max_output_bytes
-            || config.budget.max_output_bytes > options.limits.max_output_bytes {
-            return Err(CandidateError::Arguments);
-        }
-        Ok(config)
+        configuration_for_document(&self.document, document, source_options, options)
     }
 
     pub(in crate::candidate_cli) fn review_limits(&self, document: &QuestionDocumentLimits,
@@ -160,6 +111,69 @@ impl QuestionSemanticDocumentCommand {
         #[cfg(not(feature = "asupersync-runtime"))]
         { let _ = (self, document, input, output); Err(CandidateError::Unavailable) }
     }
+}
+
+/// The complete QA policy also serves per-record questions in resident streams.
+/// This validates only fixed declarations; no placeholder question path is needed.
+pub(super) fn admit_document(document: &QuestionDocumentArgs, input: PathBuf,
+    semantic_options: &std::path::Path, review: &ReviewArgs)
+    -> Result<QuestionDocumentLimits, CandidateError> {
+    local_options_path(semantic_options)?;
+    if let Some(path) = &document.options { local_options_path(path)?; }
+    review.validate()?;
+    let mut limits = document.admit(input)?;
+    if limits.synthesis.is_none() { return Err(CandidateError::Arguments); }
+    // Review repeats the independently bounded canonical claim alongside
+    // original evidence. Both phases use exactly this admitted policy.
+    if let UntrustedEncoding::SafeBpeV1(call) = &mut limits.encoding {
+        call.max_input_bytes = SafeBpeLimits::MAX_INPUT_BYTES;
+        call.max_output_tokens = SafeBpeLimits::MAX_OUTPUT_TOKENS;
+        let total = limits.encoding_work.ok_or(CandidateError::Arguments)?;
+        if total.remaining_call(SafeBpeWork::default(), *call).ok() != Some(*call) {
+            return Err(CandidateError::Arguments);
+        }
+    }
+    let workspace = match &limits.encoding {
+        UntrustedEncoding::ByteFallback => 0,
+        UntrustedEncoding::SafeBpeV1(call) => call.requirements().map_err(|_| CandidateError::Arguments)?
+            .workspace_bytes.checked_add(1024).ok_or(CandidateError::Arguments)?,
+    };
+    let per_chunk = (limits.common.context_tokens as u64).checked_mul(32)
+        .and_then(|n| n.checked_add(u64::from(limits.task.max_grammar_states) * 512))
+        .and_then(|n| n.checked_add(source::OPTIONS_BYTES as u64 * 2)).ok_or(CandidateError::Arguments)?;
+    let input_bytes = limits.common.max_input_bytes.checked_add(limits.max_question_bytes)
+        .ok_or(CandidateError::Arguments)?;
+    let floor = [per_chunk.checked_mul(limits.mapping.chunks.max_chunks as u64).ok_or(CandidateError::Arguments)?,
+        256 * MIB, (input_bytes as u64).checked_mul(64).ok_or(CandidateError::Arguments)?,
+        (limits.mapping.reduction.max_result_bytes as u64).checked_add(4096)
+            .and_then(|n| n.checked_mul(2)).ok_or(CandidateError::Arguments)?,
+        workspace, OPTIONS_BYTES as u64 * 16, source::OPTIONS_BYTES as u64 * 16]
+        .into_iter().try_fold(0_u64, |sum, n| sum.checked_add(n)).ok_or(CandidateError::Arguments)?;
+    if floor > limits.shared.preparation_bytes { return Err(CandidateError::Memory); }
+    Ok(limits)
+}
+
+pub(super) fn configuration_for_document(args: &QuestionDocumentArgs, document: &QuestionDocumentLimits,
+    source_options: AnswerOptions, options: &Int8SourceSemanticOptions)
+    -> Result<Int8QuestionDocumentBatchConfig, CandidateError> {
+    options.validate().map_err(|_| CandidateError::Arguments)?;
+    if document.synthesis.is_none() { return Err(CandidateError::Arguments); }
+    let passes = document.hierarchy.map_or(1, |limits| limits.max_passes);
+    let calls = document.mapping.chunks.max_chunks.checked_add(passes).ok_or(CandidateError::Arguments)?;
+    let verification = scale_verification(document.verification, calls)?;
+    let mut config = args.configuration(document, source_options,
+        document.mapping.max_model_work, document.mapping.max_mask_visits, verification)?;
+    config.mapping.max_model_work = meet(config.mapping.max_model_work, options.max_model_work);
+    config.max_model_work = config.mapping.max_model_work;
+    config.validate().map_err(|_| CandidateError::Arguments)?;
+    if config.mapping.chunks.max_input_bytes > options.limits.max_source_bytes
+        || config.max_question_bytes > options.limits.max_claim_bytes
+        || config.max_question_bytes > options.limits.max_total_claim_bytes
+        || config.mapping.reduction.max_result_bytes as u64 > options.limits.max_output_bytes
+        || config.budget.max_output_bytes > options.limits.max_output_bytes {
+        return Err(CandidateError::Arguments);
+    }
+    Ok(config)
 }
 
 #[cfg(test)] pub(in crate::candidate_cli) mod tests;
