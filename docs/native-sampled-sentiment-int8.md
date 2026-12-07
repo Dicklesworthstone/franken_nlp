@@ -71,8 +71,9 @@ qualification.
 ## Reusing prompts across independent samples
 
 Add `--reuse-prefill` to `sentiment-sampled`,
-`sentiment-sampled-batch` or `sentiment-sampled-map` to avoid repeating the
-complete prompt forward for every sample of an axis or document chunk. The first sample prefills normally. Before each later
+`sentiment-sampled-batch`, `sentiment-sampled-map` or
+`sentiment-sampled-corpus` to avoid repeating the complete prompt forward for
+every sample of an axis or document chunk. The first sample prefills normally. Before each later
 sample, the engine retains the same session's KV prefix through the penultimate
 prompt token, discards the previous continuation, invalidates the final hidden
 state, and recomputes the final prompt token. Every layer still performs that
@@ -159,10 +160,10 @@ not a measured throughput claim. No full-vocabulary probability denominator,
 omitted-row diagnostics or calibrated confidence is implied.
 
 The option composes with compact input, bounded layer-major prefill and
-persistent teams. On the one-request, resident single-context and standalone
-complete-document map routes it also composes with `--reuse-prefill`.
-Complete-document resident populations and durable routes retain their
-existing cold-per-sample schedule. Durable recipes authenticate the selected
+persistent teams. On the one-request, resident single-context, standalone
+complete-document map and resident document-population routes it also
+composes with `--reuse-prefill`. Durable routes retain their existing
+cold-per-sample schedule. Durable recipes authenticate the selected
 cap and nested native/task execution versions; resume with a changed policy
 fails before tail repair or another item executes. Omitting the option retains
 the existing full-head recipe serialization.
@@ -490,10 +491,10 @@ required. The output reports actual scheduled work separately, and shorter
 execution never renews native, mask or output limits. Every chunk still has to
 complete before one document result can be published.
 
-One bounded sample-address array is admitted before private IO and reused
-across the document. It is charged once within the declared sampler allowance,
-alongside full native KV, prompt and worker storage, prepared plans and
-guarded output. Its size depends on the number of independent samples, without
+Storage for one bounded sample-address array is admitted before private IO
+and covers successively executed chunks and axes. It is charged once within
+the declared sampler allowance, alongside full native KV, prompt and worker
+storage, prepared plans and guarded output. Its size depends on the number of independent samples, without
 multiplication by chunk or axis count.
 
 The physical schedule is bound into both document and child execution
@@ -501,8 +502,8 @@ markers and their completion checks. A cold expectation refuses a reused
 result, and changing a marker cannot disguise cold work as reused work.
 These accounting and binding regressions are model-free definitions;
 model-present output parity and performance qualification remain pending.
-`sentiment-sampled-corpus` and retained document jobs continue to reject
-this flag because their current processor recipes do not implement reuse.
+Retained document jobs continue to reject this flag because their current
+processor recipes do not implement reuse.
 
 ### Complete-document library APIs
 
@@ -593,6 +594,16 @@ renewing work. Empty or malformed records and failed documents remain visible
 in the ordered protocol; any failed item makes the process exit nonzero.
 The terminal completion frame is published only after physical worker join.
 
+Add `--reuse-prefill` to the corpus invocation for the same private
+chunk/axis reuse schedule as the standalone map. The mode stays fixed for the
+invocation and composes with full or selected-row projection, compact input,
+serial or persistent-team execution, and bounded layer-major prompts.
+Each record retains its original item/chunk/axis/sample address; prefix KV
+never crosses those session boundaries. Completed chunk and document results
+carry the selected physical execution markers. With reuse enabled, every
+candidate frame also declares `prefill_reuse_execution`, including completion
+of an empty population. Cold invocations omit that additional provenance field.
+
 The scopes of the limits are explicit:
 
 | Options | Resident population scope |
@@ -604,20 +615,35 @@ The scopes of the limits are explicit:
 | `--max-input-bytes`, chunk and map-result flags | Each complete original document |
 | `--max-requests`, `--max-input-mib`, `--max-output-mib`, `--max-line-bytes` | Input framing and complete candidate-framed output |
 | Compact tokenizer work flags | One live invocation ledger across all records, accepted/rejected probes and failed preparations |
+| `--reuse-prefill` | One fixed invocation policy; private prefix reuse remains within each record's chunk and axis |
 | Deadline and checkpoint flags | One end-to-end population invocation |
 
 If a document limit is omitted, it equals that dimension's population ceiling.
 An optional complete `task_args.budget` can further tighten a record.
 Native work is conservatively charged before execution and is not refunded
-after early EOS, output failure or unsuccessful admission. A failed chunk never
-produces a successful partial-document result.
+after early EOS, reused-prefix savings, output failure or unsuccessful
+admission. A failed chunk never produces a successful partial-document result.
+The reusable sampler/address capacity is reserved once for the sequential
+population, without multiplication by record, chunk or axis count.
 
 Library users have `Int8SampledSentimentDocumentBatchHostConfig`, its pure
 `requirements()` and `requirements_with_threads(width)` quotes, and
 `NlpEngine::batch_int8_sampled_sentiment_documents` with its
 `_with_threads` variant. Width one uses the serial quote; the threaded
-quote accepts widths two through 64. The lower-level sealed planner and
-processor live in `batch::sentiment::sampled::quantized::long`.
+quote accepts widths two through 64. Reuse callers select
+`requirements_reusing_prefill()` or
+`requirements_reusing_prefill_with_threads(width)` and
+`NlpEngine::batch_int8_sampled_sentiment_documents_reusing_prefill` or its
+`_with_threads` variant. These quotes require the full reusable sampler
+allowance before source or model IO.
+
+The lower-level sealed planner and processor live in
+`batch::sentiment::sampled::quantized::long`. Opt in with the document
+planner's checked `with_reused_prefill()` builder. Custom admission adapters
+must explicitly accept and validate the physical mode through
+`Int8SampledSentimentDocumentBatchAdmission::admit_scheduled`; its default
+implementation only permits cold execution. Existing retained-job factories
+remain on their authenticated cold schedule.
 
 ## Durable complete-document start and resume
 

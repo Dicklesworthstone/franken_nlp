@@ -127,11 +127,12 @@ fn context(sequence: u64, epoch: u64) -> BatchRequestContext {
 }
 #[derive(Clone, Copy)]
 enum Mode { Success, Refuse, Incomplete, Dirty, Panic }
-struct Plan { identity: ExecutionIdentity, mode: Mode }
+struct Plan { identity: ExecutionIdentity, mode: Mode, reuse_prefill: bool }
 #[derive(Serialize)]
 struct Output { chunks: usize, complete: bool, model_work: Int8Work }
 impl DocumentPlan for Plan {
     type Output = Output;
+    fn reuses_prefill(&self) -> bool { self.reuse_prefill }
     fn facts(&self) -> Int8SampledSentimentDocumentPlanFacts<'_> {
         Int8SampledSentimentDocumentPlanFacts { identity: &self.identity, model_work: work(1),
             sample_count: 2, chunk_count: 2, required_context: 16, original_task: task(),
@@ -207,7 +208,8 @@ fn host(probe: &Rc<Probe>, total: u64) -> (Driver, Admission, RunState) {
         Admission { probe: Rc::clone(probe), refuse: false, wrong: false }, RunState::new(limits(total)))
 }
 fn prepared(mode: Mode, seal: &Arc<()>, driver: &Driver) -> PreparedRecord<Plan> {
-    prepare_document(Plan { identity: identity(), mode }, seal, driver, limits(1), 1024, &mut Continue).unwrap()
+    prepare_document(Plan { identity: identity(), mode, reuse_prefill: false },
+        seal, driver, limits(1), 1024, &mut Continue).unwrap()
 }
 
 #[test]
@@ -292,8 +294,10 @@ fn every_terminal_cause_is_preserved_before_document_publication() {
     }
 }
 
-struct Harness { driver: Driver, admission: Admission, run: RunState, seal: Arc<()> }
-impl BatchProcessor for Harness {
+struct Harness<A = Admission> {
+    driver: Driver, admission: A, run: RunState, seal: Arc<()>, reuse_prefill: bool,
+}
+impl<A: Int8SampledSentimentDocumentBatchAdmission<Guard = Guard>> BatchProcessor for Harness<A> {
     type Args = SampledSentimentBatchArgs;
     type Prepared = PreparedRecord<Plan>;
     type Output = GuardedOutput<Output, Guard>;
@@ -305,7 +309,7 @@ impl BatchProcessor for Harness {
         self.run.enter()?;
         let result = (|| {
             item_budget(document.task_args.unwrap_or_default().budget, task())?;
-            let plan = Plan { identity: identity(),
+            let plan = Plan { identity: identity(), reuse_prefill: self.reuse_prefill,
                 mode: if document.text == "refuse" { Mode::Refuse } else { Mode::Success } };
             let record = prepare_document(plan, &self.seal, &self.driver, self.run.limits, 1024, control)?;
             self.run.check_available(record.plan.facts().model_work, record.mask_node_visits)?;
@@ -338,7 +342,7 @@ impl Write for Sink {
 #[test]
 fn real_ndjson_flush_and_failed_records_do_not_renew_native_or_mask_allowances() {
     let probe = Rc::new(Probe::default()); let (driver, admission, run) = host(&probe, 3);
-    let mut harness = Harness { driver, admission, run, seal: Arc::new(()) };
+    let mut harness = Harness { driver, admission, run, seal: Arc::new(()), reuse_prefill: false };
     let mut source = Cursor::new(b"{\"id\":\"same\",\"text\":\"ok\"}\n{\"id\":\"same\",\"text\":\"duplicate\"}\n{\"flush\":true}\n{\"id\":\"same\",\"text\":\"refuse\"}\n{\"id\":\"third\",\"text\":\"ok\"}\n{\"id\":\"fourth\",\"text\":\"over\"}\n");
     let mut sink = Sink { probe: Rc::clone(&probe), bytes: Vec::new(), delivering: false, fail: false };
     let transport = BatchLimits { max_work: transport_work(work(8)), ..BatchLimits::default() };
@@ -357,7 +361,7 @@ fn real_ndjson_flush_and_failed_records_do_not_renew_native_or_mask_allowances()
 #[test]
 fn failed_delivery_holds_guard_through_write_and_prevents_next_document() {
     let probe = Rc::new(Probe::default()); let (driver, admission, run) = host(&probe, 2);
-    let mut harness = Harness { driver, admission, run, seal: Arc::new(()) };
+    let mut harness = Harness { driver, admission, run, seal: Arc::new(()), reuse_prefill: false };
     let mut source = Cursor::new(b"{\"id\":\"a\",\"text\":\"ok\"}\n{\"id\":\"b\",\"text\":\"ok\"}\n");
     let mut sink = Sink { probe: Rc::clone(&probe), bytes: Vec::new(), delivering: false, fail: true };
     let transport = BatchLimits { max_work: transport_work(work(8)), ..BatchLimits::default() };
@@ -366,4 +370,172 @@ fn failed_delivery_holds_guard_through_write_and_prevents_next_document() {
     assert_eq!(probe.drops.get(), 1); assert!(!probe.live.get());
     assert_eq!(harness.run.remaining, work(1));
     assert!(!std::str::from_utf8(&sink.bytes).unwrap().contains("run_complete"));
+}
+
+
+fn scheduled_compiler(encoding: UntrustedEncoding, selected: Option<Int8JsonSparseLimits>,
+    reuse_prefill: bool) -> Int8SampledSentimentDocumentPlanner {
+    let planner = Int8SampledSentimentPlanner::for_model_with_encoding(&facts(), options(), real_task(),
+        SampledSentimentLimits::default(), encoding).unwrap();
+    let planner = match selected {
+        Some(rows) => planner.with_selected_rows(rows).unwrap(),
+        None => planner,
+    };
+    let mapping = mapping();
+    let limits = Int8SampledSentimentBatchLimits {
+        max_item_work: mapping.max_model_work, max_model_work: mapping.max_model_work,
+        max_sampler_bytes: constrained_int8::json_sampling_reuse_workspace_bytes(options().samples).unwrap(),
+        ..limits(1)
+    };
+    let compiler = Int8SampledSentimentDocumentPlanner::new(planner, vocabulary(), real_task(),
+        mapping, limits).unwrap();
+    if reuse_prefill { compiler.with_reused_prefill().unwrap() } else { compiler }
+}
+
+#[test]
+fn reused_document_factory_requires_sample_addresses_before_any_record() {
+    let cold = compiler(UntrustedEncoding::ByteFallback);
+    assert!(!cold.reuses_prefill());
+    assert_eq!(cold.with_reused_prefill().err().unwrap().code, BatchCode::InvalidLimits);
+    let mut short = compiler(UntrustedEncoding::ByteFallback);
+    let required = constrained_int8::json_sampling_reuse_workspace_bytes(options().samples).unwrap();
+    short.limits.max_sampler_bytes = required - 1;
+    assert_eq!(short.with_reused_prefill().err().unwrap().code, BatchCode::InvalidLimits);
+    let mut admitted = compiler(UntrustedEncoding::ByteFallback);
+    admitted.limits.max_sampler_bytes = required;
+    let limits = admitted.limits();
+    let (owner, vocabulary) = admitted.retained_owners();
+    let admitted = admitted.with_reused_prefill().unwrap();
+    assert!(admitted.reuses_prefill());
+    assert_eq!(admitted.limits().max_item_work, limits.max_item_work);
+    assert_eq!(admitted.limits().max_model_work, limits.max_model_work);
+    assert_eq!(admitted.limits().masks.max_visits_per_run, limits.masks.max_visits_per_run);
+    assert_eq!(admitted.limits().max_sampler_bytes, limits.max_sampler_bytes);
+    assert!(Arc::ptr_eq(&owner, &admitted.planner));
+    assert!(Arc::ptr_eq(&vocabulary, &admitted.vocabulary));
+}
+
+#[test]
+fn reused_population_plans_keep_original_item_coordinates_and_cold_work() {
+    for selected in [None, Some(Int8JsonSparseLimits { max_rows_per_step: 4096 })] {
+        let cold = scheduled_compiler(UntrustedEncoding::ByteFallback, selected, false);
+        let reused = scheduled_compiler(UntrustedEncoding::ByteFallback, selected, true);
+        let plan = |compiler: &Int8SampledSentimentDocumentPlanner, id| {
+            compiler.prepare(document(id, "abcdefghabcdefgh"), &mut Continue,
+                &mut SafeBpeWork::default()).unwrap()
+        };
+        let original = plan(&cold, "same");
+        let first = plan(&reused, "same");
+        let unrelated = plan(&reused, "different");
+        let replay = plan(&reused, "same");
+        assert!(first.reuses_prefill());
+        assert!(first.preflight_metadata().reuses_prefill());
+        assert!(!original.reuses_prefill());
+        assert_eq!(original.execution_identity(), first.execution_identity());
+        assert_eq!(first.execution_identity(), replay.execution_identity());
+        assert_ne!(first.execution_identity(), unrelated.execution_identity());
+        assert_eq!(original.planned_work(), first.planned_work());
+        assert_eq!(original.chunk_count(), first.chunk_count());
+        assert_eq!(original.sample_count(), first.sample_count());
+        assert_eq!(original.max_output_tokens(), first.max_output_tokens());
+        assert_ne!(original.execution_version(), first.execution_version());
+        assert_eq!(first.execution_version(), replay.execution_version());
+    }
+}
+
+#[test]
+fn reused_preparations_share_one_compact_ledger_without_a_new_tokenizer_allowance() {
+    let policy = UntrustedEncoding::SafeBpeV1(SafeBpeLimits { max_input_bytes: 4096,
+        max_output_tokens: 4096, max_pair_checks: 1_000_000, max_pair_bytes: 64 << 20 });
+    let cold = scheduled_compiler(policy.clone(), None, false);
+    let reused = scheduled_compiler(policy.clone(), None, true);
+    let mut cold_work = SafeBpeWork::default();
+    let mut reused_work = SafeBpeWork::default();
+    let original = cold.prepare(document("same", "testing testing testing"),
+        &mut Continue, &mut cold_work).unwrap();
+    let first = reused.prepare(document("same", "testing testing testing"),
+        &mut Continue, &mut reused_work).unwrap();
+    assert_eq!(original.execution_identity(), first.execution_identity());
+    assert_eq!(cold_work, reused_work);
+    let replay = reused.prepare(document("same", "testing testing testing"),
+        &mut Continue, &mut reused_work).unwrap();
+    assert_eq!(first.execution_identity(), replay.execution_identity());
+    assert_eq!(reused_work, cold_work.checked_add(cold_work).unwrap());
+    while reused_work.input_bytes() < 4096 {
+        reused_work = reused_work.checked_add(reused_work).unwrap();
+    }
+    let exhausted = reused_work;
+    assert!(reused.prepare(document("next", "testing"), &mut Continue, &mut reused_work).is_err());
+    assert_eq!(reused_work, exhausted);
+    assert_eq!(reused.document_encoding(), &policy);
+}
+
+struct ReuseAdmission { inner: Admission, expected: bool }
+impl Int8SampledSentimentDocumentBatchAdmission for ReuseAdmission {
+    type Guard = Guard;
+    fn admit(&mut self, request: Int8SampledSentimentDocumentAdmission<'_>)
+        -> Result<(ExecutionIdentity, Guard), BatchItemFailure> {
+        self.admit_scheduled(request, false)
+    }
+    fn admit_scheduled(&mut self, request: Int8SampledSentimentDocumentAdmission<'_>,
+        reuse_prefill: bool) -> Result<(ExecutionIdentity, Guard), BatchItemFailure> {
+        if reuse_prefill != self.expected { return Err(BatchItemFailure::fatal(BatchCode::Admission)); }
+        self.inner.admit(request)
+    }
+}
+
+#[test]
+fn legacy_or_mismatched_admission_refuses_reuse_before_native_but_keeps_attempt_work() {
+    for legacy in [true, false] {
+        let probe = Rc::new(Probe::default());
+        let (mut driver, mut admission, mut run) = host(&probe, 2);
+        run.limits.max_sampler_bytes =
+            constrained_int8::json_sampling_reuse_workspace_bytes(options().samples).unwrap();
+        let seal = Arc::new(());
+        let prepared = prepare_document(Plan { identity: identity(), mode: Mode::Success,
+            reuse_prefill: true }, &seal, &driver, run.limits, 1024, &mut Continue).unwrap();
+        let result = if legacy {
+            execute_document(prepared, &seal, &mut driver, &mut admission, &mut run,
+                context(1, 1), &mut Continue)
+        } else {
+            let mut scheduled = ReuseAdmission { inner: admission, expected: false };
+            execute_document(prepared, &seal, &mut driver, &mut scheduled, &mut run,
+                context(1, 1), &mut Continue)
+        };
+        let error = result.err().unwrap();
+        assert_eq!(error.fault.code, BatchCode::Admission);
+        assert!(error.stop);
+        assert_eq!(probe.calls.get(), 0);
+        assert!(!probe.live.get());
+        assert_eq!(run.remaining, work(1));
+        assert_eq!(run.remaining_masks, 10);
+        assert!(run.enter().is_err());
+    }
+}
+
+#[test]
+fn reused_ndjson_flushes_and_actual_savings_never_renew_population_work() {
+    let probe = Rc::new(Probe::default());
+    let (mut driver, admission, mut run) = host(&probe, 3);
+    driver.actual = work(0);
+    run.limits.max_sampler_bytes =
+        constrained_int8::json_sampling_reuse_workspace_bytes(options().samples).unwrap();
+    let admission = ReuseAdmission { inner: admission, expected: true };
+    let mut harness = Harness { driver, admission, run, seal: Arc::new(()), reuse_prefill: true };
+    let mut source = Cursor::new(b"{\"id\":\"same\",\"text\":\"ok\"}\n{\"flush\":true}\n{\"id\":\"same\",\"text\":\"refuse\"}\n{\"id\":\"third\",\"text\":\"ok\"}\n{\"id\":\"fourth\",\"text\":\"over\"}\n");
+    let mut sink = Sink { probe: Rc::clone(&probe), bytes: Vec::new(), delivering: false, fail: false };
+    let transport = BatchLimits { max_work: transport_work(work(8)), ..BatchLimits::default() };
+    let summary = run_ndjson(&mut source, &mut sink, &mut harness, transport, &mut Continue).unwrap();
+    assert_eq!((summary.succeeded, summary.failed, summary.flushes), (2, 2, 1));
+    assert_eq!(summary.reserved_work, transport_work(work(3)));
+    assert_eq!(harness.run.remaining, work(0));
+    assert_eq!(harness.run.remaining_masks, 0);
+    assert_eq!(probe.calls.get(), 3);
+    assert_eq!(probe.drops.get(), 3);
+    assert!(!probe.live.get());
+    let rows: Vec<serde_json::Value> = std::str::from_utf8(&sink.bytes).unwrap().lines()
+        .map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(rows.last().unwrap()["event"], "run_complete");
+    assert_eq!(rows.iter().filter(|row| row["event"] == "doc").count(), 2);
+    assert!(rows.iter().any(|row| row["error"]["code"] == "work_limit"));
 }

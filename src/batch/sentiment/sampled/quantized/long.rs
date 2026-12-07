@@ -39,6 +39,7 @@ pub struct Int8SampledSentimentDocumentPlanner {
     mapping: Int8SampledSentimentMapLimits,
     limits: Int8SampledSentimentBatchLimits,
     preparation_bytes: u64,
+    reuse_prefill: bool,
     seal: Arc<()>,
 }
 impl Int8SampledSentimentDocumentPlanner {
@@ -56,8 +57,20 @@ impl Int8SampledSentimentDocumentPlanner {
         let preparation_bytes = int8_sampled_sentiment_document_preparation_bytes(task_budget,
             planner.limits(), mapping, planner.sampling_options(), planner.input_encoding())?;
         Ok(Self { planner: Arc::new(planner), vocabulary, task_budget, mapping, limits,
-            preparation_bytes, seal: Arc::new(()) })
+            preparation_bytes, reuse_prefill: false, seal: Arc::new(()) })
     }
+    /// Reuse only the current chunk/axis prefix across independent samples.
+    /// Require admitted sample-address storage before preparing any record.
+    pub fn with_reused_prefill(mut self) -> Result<Self, BatchFault> {
+        let sampler = constrained_int8::json_sampling_reuse_workspace_bytes(
+            self.planner.sampling_options().samples).map_err(|_| BatchCode::InvalidLimits)?;
+        if sampler > self.limits.max_sampler_bytes {
+            return Err(BatchCode::InvalidLimits.into());
+        }
+        self.reuse_prefill = true;
+        Ok(self)
+    }
+    pub fn reuses_prefill(&self) -> bool { self.reuse_prefill }
     pub fn base_execution_identity(&self) -> &ExecutionIdentity { self.planner.execution_identity() }
     pub fn task_budget(&self) -> TaskBudget { self.task_budget }
     pub fn mapping(&self) -> Int8SampledSentimentMapLimits { self.mapping }
@@ -78,9 +91,10 @@ impl Int8SampledSentimentDocumentPlanner {
         checkpoint(control)?;
         let args = document.task_args.unwrap_or_default();
         let budget = item_budget(args.budget, self.task_budget)?;
-        self.planner.plan_document_for_item_with_encoding_work(&SentimentRequest {
+        let plan = self.planner.plan_document_for_item_with_encoding_work(&SentimentRequest {
             document: document.text, axes: args.axes, budget }, self.mapping, &document.id,
-            control, encoding_work).map_err(map_failure)
+            control, encoding_work).map_err(map_failure)?;
+        Ok(if self.reuse_prefill { plan.with_reused_prefill() } else { plan })
     }
 }
 
@@ -105,6 +119,15 @@ pub trait Int8SampledSentimentDocumentBatchAdmission {
     type Guard;
     fn admit(&mut self, request: Int8SampledSentimentDocumentAdmission<'_>)
         -> Result<(ExecutionIdentity, Self::Guard), BatchItemFailure>;
+
+    /// Physical prompt reuse requires explicit host admission. Existing
+    /// implementations retain cold behavior and refuse reused plans until
+    /// they override this hook with an admitted sampler and schedule check.
+    fn admit_scheduled(&mut self, request: Int8SampledSentimentDocumentAdmission<'_>,
+        reuse_prefill: bool) -> Result<(ExecutionIdentity, Self::Guard), BatchItemFailure> {
+        if reuse_prefill { return Err(BatchItemFailure::fatal(BatchCode::Admission)); }
+        self.admit(request)
+    }
 }
 struct PreparedRecord<P> { plan: P, mask_node_visits: u64, seal: Arc<()> }
 pub struct PreparedInt8SampledSentimentDocumentRecord { record: PreparedRecord<PreparedInt8SampledSentimentMap> }
@@ -116,6 +139,7 @@ impl PreparedInt8SampledSentimentDocumentRecord {
     pub fn max_output_tokens(&self) -> u64 { self.record.plan.max_output_tokens() }
     pub fn selected_rows(&self) -> Option<Int8JsonSparseLimits> { self.record.plan.selected_rows() }
     pub fn execution_version(&self) -> &'static str { self.record.plan.execution_version() }
+    pub fn reuses_prefill(&self) -> bool { self.record.plan.reuses_prefill() }
 }
 
 /// The private state is set before any fallible native/admission callback.
@@ -204,6 +228,7 @@ impl<A: Int8SampledSentimentDocumentBatchAdmission> BatchProcessor for NativeInt
 // uses a model-bound compiler, real native driver and sealed result verifier.
 trait DocumentPlan {
     type Output;
+    fn reuses_prefill(&self) -> bool { false }
     fn facts(&self) -> Int8SampledSentimentDocumentPlanFacts<'_>;
     fn verify_identity(&self, admitted: &ExecutionIdentity) -> Result<(), BatchItemFailure>;
     fn verify_completed<C: DecodeStepControl>(&self, output: &Self::Output,
@@ -211,6 +236,7 @@ trait DocumentPlan {
 }
 impl DocumentPlan for PreparedInt8SampledSentimentMap {
     type Output = Int8SampledSentimentMapRun;
+    fn reuses_prefill(&self) -> bool { PreparedInt8SampledSentimentMap::reuses_prefill(self) }
     fn facts(&self) -> Int8SampledSentimentDocumentPlanFacts<'_> {
         Int8SampledSentimentDocumentPlanFacts { identity: self.execution_identity(), model_work: self.planned_work(),
             sample_count: self.sample_count(), chunk_count: self.chunk_count(), required_context: self.required_context(),
@@ -306,8 +332,8 @@ fn execute_document<P: DocumentPlan, D: DocumentDriver<P>, A: Int8SampledSentime
         let (kv_bytes, masks) = document_preflight(&prepared.plan, driver, run.limits)?;
         if masks != prepared.mask_node_visits { return Err(BatchItemFailure::fatal(BatchCode::InvalidExecution)); }
         let work = facts.model_work;
-        let admitted = admission.admit(Int8SampledSentimentDocumentAdmission {
-            facts, kv_reservation_bytes: kv_bytes, mask_node_visits: masks });
+        let admitted = admission.admit_scheduled(Int8SampledSentimentDocumentAdmission {
+            facts, kv_reservation_bytes: kv_bytes, mask_node_visits: masks }, prepared.plan.reuses_prefill());
         let (identity, guard) = match admitted {
             Err(error) if error.fault.cancellation.is_some() => return Err(error),
             other => { checkpoint(control)?; other? },

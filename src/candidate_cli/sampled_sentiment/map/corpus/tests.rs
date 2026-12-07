@@ -34,8 +34,7 @@ fn root_dispatch_selects_complete_document_population_and_requires_explicit_iden
             (index != missing && index != missing + 1).then_some(*value)).collect::<Vec<_>>();
         assert!(definition().try_get_matches_from(argv).is_err());
     }
-    for extra in [vec!["--reuse-prefill"], vec!["--bins", "5"],
-        vec!["--store-results"], vec!["--logprobs"]] {
+    for extra in [vec!["--bins", "5"], vec!["--store-results"], vec!["--logprobs"]] {
         assert!(parsed(&extra).is_err());
     }
 }
@@ -160,4 +159,78 @@ fn compact_population_policy_keeps_explicit_cumulative_encoding_ceiling() {
     assert_eq!((policy.max_input_bytes, policy.max_output_tokens), (524288, 262144));
     assert_eq!((policy.max_pair_checks, policy.max_pair_bytes), (32000, 64000));
     assert!(parsed(&["--max-tokenizer-input-bytes", "1"]).is_err());
+}
+
+#[test]
+fn resident_document_reuse_preserves_cold_population_and_item_admission() {
+    use crate::native_engine::constrained_int8::Int8JsonSamplingOptions;
+    for schedule in [vec![], vec!["--compute-threads", "4"], vec!["--prefill-rows", "4"],
+        vec!["--compute-threads", "4", "--prefill-rows", "4"]] {
+        for selected in [false, true] {
+            for compact in [false, true] {
+                let mut flags = vec!["--samples", "2", "--max-new-tokens", "2",
+                    "--max-document-forward-positions", "32768",
+                    "--max-document-mask-node-visits", "10000000"];
+                flags.extend_from_slice(&schedule);
+                if selected { flags.extend_from_slice(&["--max-selected-rows", "4096"]); }
+                if compact { flags.extend_from_slice(&["--input-encoding", "safe-bpe-v1"]); }
+                let (cold, baseline, population) = command(&flags).admit().unwrap();
+                flags.push("--reuse-prefill");
+                let (reused, limits, envelope) = command(&flags).admit().unwrap();
+                assert!(!cold.sampled.reuse_prefill); assert!(reused.sampled.reuse_prefill);
+                assert_eq!(cold.sampled.options().unwrap(), reused.sampled.options().unwrap());
+                assert_eq!(cold.sampled.selected_rows().unwrap(), reused.sampled.selected_rows().unwrap());
+                assert_eq!(baseline.task, limits.task); assert_eq!(baseline.encoding, limits.encoding);
+                assert_eq!(baseline.mapping.chunks, limits.mapping.chunks);
+                assert_eq!(baseline.mapping.max_model_work, limits.mapping.max_model_work);
+                assert_eq!(baseline.mapping.max_retained_result_bytes, limits.mapping.max_retained_result_bytes);
+                assert_eq!(baseline.mapping.max_result_bytes, limits.mapping.max_result_bytes);
+                assert_eq!(limits.mapping.max_model_work.forward_positions, 32768);
+                assert_eq!(envelope.max_model_work.forward_positions, 1_048_576);
+                assert_eq!(reused.sampled.max_mask_node_visits, 10_000_000);
+                assert_eq!(envelope.max_model_work, population.max_model_work);
+                assert_eq!(envelope.max_mask_node_visits, population.max_mask_node_visits);
+                assert_eq!(envelope.transport, population.transport);
+                assert_eq!(envelope.transport_bytes, population.transport_bytes);
+                assert_eq!(envelope.io_bytes, population.io_bytes);
+                assert_eq!(envelope.output_bytes, population.output_bytes);
+                assert_eq!(baseline.shared.compute, limits.shared.compute);
+                assert_eq!(baseline.memory.native, limits.memory.native);
+                assert_eq!(baseline.memory.input_bytes, limits.memory.input_bytes);
+                assert_eq!(baseline.memory.output_reservation_bytes, limits.memory.output_reservation_bytes);
+                assert_eq!(baseline.memory.max_output_bytes, limits.memory.max_output_bytes);
+                assert_eq!(baseline.memory.max_output_tokens, limits.memory.max_output_tokens);
+                let addresses = 2 * std::mem::size_of::<Int8JsonSamplingOptions>() as u64;
+                assert_eq!(limits.memory.workspace_bytes - baseline.memory.workspace_bytes, addresses);
+                assert_eq!(limits.minimum_memory_bytes - baseline.minimum_memory_bytes, addresses);
+            }
+        }
+    }
+    let matches = crate::candidate_cli::definition().try_get_matches_from([
+        "candidate", "sentiment-sampled-corpus", "--model", "m", "--memory-mib", "65536",
+        "--seed", SEED, "--reuse-prefill",
+    ]).unwrap();
+    let CandidateCommand::SampledSentimentCorpus(command) = CandidateCommand::from_matches(&matches).unwrap()
+        else { panic!("complete-document corpus required"); };
+    assert!(command.admit().unwrap().0.sampled.reuse_prefill);
+}
+
+#[test]
+fn reused_population_cannot_bypass_document_limits_or_touch_refused_io() {
+    for extra in [
+        vec!["--samples", "0"], vec!["--samples", "33"],
+        vec!["--max-document-forward-positions", "0"],
+        vec!["--max-document-forward-positions", "1048577"],
+        vec!["--max-document-mask-node-visits", "0"],
+        vec!["--max-document-mask-node-visits", "1000000000001"],
+    ] {
+        let mut flags = vec!["--reuse-prefill", "--compute-threads", "4", "--prefill-rows", "4"];
+        flags.extend(extra);
+        let mut diagnostics = Vec::new();
+        let status = command(&flags).run_owned(NoIo, NoIo, &mut diagnostics);
+        assert_eq!(status, ErrorCode::Usage.as_process_exit());
+        let text = String::from_utf8(diagnostics).unwrap();
+        assert!(text.contains("int8_sampled_sentiment_corpus_options"));
+        assert!(!text.contains("private-model")); assert!(!text.contains(SEED));
+    }
 }

@@ -67,7 +67,7 @@ fn capacity(config: &Int8SampledSentimentDocumentBatchHostConfig) -> DocumentCap
         output_reservation_bytes: required.output_reservation_bytes,
         max_output_bytes: required.max_output_bytes, max_output_tokens: required.max_output_tokens,
         samples_per_axis: config.document.options.samples, max_sample_tokens: config.document.options.max_sample_tokens,
-        selected_rows: config.document.selected_rows }
+        selected_rows: config.document.selected_rows, reuse_prefill: false }
 }
 fn request<'a>(config: &Int8SampledSentimentDocumentBatchHostConfig, identity: &'a ExecutionIdentity)
     -> Int8SampledSentimentDocumentAdmission<'a> {
@@ -161,7 +161,7 @@ fn all_native_mask_transport_and_memory_limits_refuse_before_input() {
 #[test]
 fn complete_sample_geometry_full_kv_and_every_work_axis_are_bound_before_execution() {
     let config = fixture(); let identity = identity(); let cap = capacity(&config);
-    check_request(cap, &request(&config, &identity)).unwrap();
+    check_request(cap, &request(&config, &identity), false).unwrap();
     for axis in 0..15 {
         let mut changed = request(&config, &identity);
         match axis {
@@ -181,12 +181,12 @@ fn complete_sample_geometry_full_kv_and_every_work_axis_are_bound_before_executi
             13 => changed.facts.preparation_bytes = cap.preparation_bytes + 1,
             _ => changed.facts.preparation_bytes = 0,
         }
-        assert!(check_request(cap, &changed).unwrap_err().stop, "binding {axis}");
+        assert!(check_request(cap, &changed, false).unwrap_err().stop, "binding {axis}");
     }
     let mut wrong = identity.clone(); wrong.sampler_version = "distribution-scoring".into();
-    assert!(check_request(cap, &request(&config, &wrong)).unwrap_err().stop);
+    assert!(check_request(cap, &request(&config, &wrong), false).unwrap_err().stop);
     wrong = identity; wrong.numerics_profile = NumericsProfile::StrictQuantized { version: 2 };
-    assert!(check_request(cap, &request(&config, &wrong)).unwrap_err().stop);
+    assert!(check_request(cap, &request(&config, &wrong), false).unwrap_err().stop);
 }
 
 #[test]
@@ -194,11 +194,11 @@ fn result_bytes_and_serialization_peak_are_an_independent_document_boundary() {
     let config = fixture(); let identity = identity(); let cap = capacity(&config);
     let mut changed = request(&config, &identity);
     changed.facts.max_result_bytes -= 1;
-    assert_eq!(check_request(cap, &changed).unwrap_err().fault.code, BatchCode::OutputLineLimit);
+    assert_eq!(check_request(cap, &changed, false).unwrap_err().fault.code, BatchCode::OutputLineLimit);
     let changed = request(&config, &identity);
     let expected = changed.facts.max_result_bytes * 4 + changed.facts.max_output_tokens * 8 + 4096;
     let too_small = DocumentCapacity { output_reservation_bytes: expected - 1, ..cap };
-    assert_eq!(check_request(too_small, &changed).unwrap_err().fault.code, BatchCode::OutputLineLimit);
+    assert_eq!(check_request(too_small, &changed, false).unwrap_err().fault.code, BatchCode::OutputLineLimit);
 }
 
 #[test]
@@ -208,6 +208,8 @@ fn retained_stream_owners_cross_dispatch_and_debug_keeps_seed_private() {
     send::<stream::deferred::DeferredCompletion>();
     let _serial = NlpEngine::batch_int8_sampled_sentiment_documents::<std::io::Cursor<Vec<u8>>, Vec<u8>>;
     let _team = NlpEngine::batch_int8_sampled_sentiment_documents_with_threads::<std::io::Cursor<Vec<u8>>, Vec<u8>>;
+    let _reused = NlpEngine::batch_int8_sampled_sentiment_documents_reusing_prefill::<std::io::Cursor<Vec<u8>>, Vec<u8>>;
+    let _reused_team = NlpEngine::batch_int8_sampled_sentiment_documents_reusing_prefill_with_threads::<std::io::Cursor<Vec<u8>>, Vec<u8>>;
     let shown = format!("{:?}", fixture());
     assert!(shown.contains("REDACTED")); assert!(!shown.contains("[17, 17"));
 }
@@ -228,7 +230,7 @@ fn selected_document_admission_seals_exact_cap_and_all_cold_work_without_a_full_
     let identity = identity(); let cap = capacity(&config);
     let valid = request(&config, &identity);
     assert_eq!(valid.facts.model_work.projected_logits, valid.facts.max_output_tokens * 4096);
-    check_request(cap, &valid).unwrap();
+    check_request(cap, &valid, false).unwrap();
     for axis in 0..6 {
         let mut wrong = request(&config, &identity);
         match axis {
@@ -239,6 +241,81 @@ fn selected_document_admission_seals_exact_cap_and_all_cold_work_without_a_full_
             4 => wrong.facts.model_work.projections.dot_products += 1,
             _ => wrong.facts.model_work.projections.multiply_accumulates += 1,
         }
-        assert!(check_request(cap, &wrong).unwrap_err().stop, "selected binding {axis}");
+        assert!(check_request(cap, &wrong, false).unwrap_err().stop, "selected binding {axis}");
     }
+}
+
+
+#[test]
+fn reused_population_admission_refuses_cold_or_short_sampler_storage_before_input() {
+    let mut config = fixture();
+    let sampler = constrained_int8::json_sampling_reuse_workspace_bytes(config.document.options.samples).unwrap();
+    config.requirements().unwrap();
+    assert!(config.requirements_reusing_prefill().is_err());
+    assert!(config.requirements_reusing_prefill_with_threads(2).is_err());
+    config.document.max_sampler_bytes = sampler - 1;
+    assert!(config.requirements_reusing_prefill().is_err());
+    assert!(config.requirements_reusing_prefill_with_threads(2).is_err());
+    config.document.max_sampler_bytes = sampler;
+    config.requirements_reusing_prefill().unwrap();
+    config.requirements_reusing_prefill_with_threads(2).unwrap();
+}
+
+#[test]
+fn reused_population_quotes_charge_one_sampler_with_each_prefill_head_and_team() {
+    for selected in [None, Some(Int8JsonSparseLimits { max_rows_per_step: 4096 })] {
+        for prompt in [None, Some(prefill(4))] {
+            let mut config = fixture();
+            config.document.selected_rows = selected;
+            config.document.prefill = prompt;
+            let cold = config.requirements().unwrap();
+            let cold_sampler = config.document.max_sampler_bytes;
+            config.document.max_sampler_bytes =
+                constrained_int8::json_sampling_reuse_workspace_bytes(config.document.options.samples).unwrap();
+            let reused = config.requirements_reusing_prefill().unwrap();
+            assert_eq!(reused, config.requirements().unwrap());
+            assert_eq!(reused.workspace_bytes - cold.workspace_bytes,
+                config.document.max_sampler_bytes - cold_sampler);
+            assert_eq!(reused.native, cold.native);
+            assert_eq!(reused.input_bytes, cold.input_bytes);
+            assert_eq!(reused.output_reservation_bytes, cold.output_reservation_bytes);
+            for width in [2, 4] {
+                let threaded = config.requirements_reusing_prefill_with_threads(width).unwrap();
+                assert_eq!(threaded, config.requirements_with_threads(width).unwrap());
+                assert_eq!(threaded.workspace_bytes, reused.workspace_bytes
+                    + dispatch::int8_prefill_team_workspace_bytes(width,
+                        prompt.map_or(1, |limits| limits.max_batch_rows)).unwrap());
+                assert_eq!(threaded.native, reused.native);
+                assert_eq!(threaded.input_bytes, reused.input_bytes);
+            }
+            config.max_model_work = config.max_model_work.checked_add(config.max_model_work).unwrap();
+            config.max_mask_node_visits *= 2;
+            config.transport.max_requests *= 2;
+            assert_eq!(config.requirements_reusing_prefill().unwrap(), reused);
+        }
+    }
+}
+
+#[test]
+fn each_document_admission_binds_actual_reuse_to_the_reserved_schedule_and_sampler() {
+    let mut config = fixture();
+    config.document.max_sampler_bytes =
+        constrained_int8::json_sampling_reuse_workspace_bytes(config.document.options.samples).unwrap();
+    let identity = identity();
+    let request = request(&config, &identity);
+    let cold = capacity(&config);
+    check_request(cold, &request, false).unwrap();
+    let error = check_request(cold, &request, true).unwrap_err();
+    assert!(error.stop);
+    assert_eq!(error.fault.code, BatchCode::Admission);
+    let reused = DocumentCapacity { reuse_prefill: true, ..cold };
+    check_request(reused, &request, true).unwrap();
+    let error = check_request(reused, &request, false).unwrap_err();
+    assert!(error.stop);
+    assert_eq!(error.fault.code, BatchCode::Admission);
+    let mut short = reused;
+    short.work.max_sampler_bytes -= 1;
+    let error = check_request(short, &request, true).unwrap_err();
+    assert!(error.stop);
+    assert_eq!(error.fault.code, BatchCode::Admission);
 }

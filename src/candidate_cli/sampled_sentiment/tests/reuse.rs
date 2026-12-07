@@ -77,9 +77,8 @@ fn invalid_reused_sample_counts_refuse_before_input_or_output_io() {
 }
 
 #[test]
-fn document_population_routes_reject_unwired_prefill_reuse() {
+fn retained_document_jobs_reject_unwired_prefill_reuse() {
     for args in [
-        vec!["candidate", "sentiment-sampled-corpus", "--reuse-prefill"],
         vec!["candidate", "sentiment-sampled-document-job", "start", "--reuse-prefill"],
         vec!["candidate", "sentiment-sampled-document-job", "resume", "--reuse-prefill"],
     ] {
