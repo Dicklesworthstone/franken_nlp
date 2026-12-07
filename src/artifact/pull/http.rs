@@ -3,7 +3,10 @@
 //! This is the real pinned asupersync transport, but deliberately not an
 //! activation capability. The caller supplies an explicit structured Cx; the
 //! manifest is authenticated and compatibility-checked before a network
-//! request. Every request is a bounded byte range with identity encoding.
+//! request. Requests prefer bounded byte ranges with identity encoding. A
+//! mirror that ignores Range may stream one exact complete part from byte
+//! zero when the remaining transfer allowance admits it. A retained prefix is
+//! preserved before a single fresh pass if no mirror can resume it.
 //! Mirrors are attempted sequentially in manifest order. A failed attempt
 //! rolls the staging file back to the exact pre-attempt length. If a complete
 //! part digest rejects a resumed prefix, its original bytes are copied into a
@@ -84,12 +87,15 @@ pub struct NetworkPartsOptions {
     /// Received bytes remain charged when an attempt fails or rolls back. A
     /// range that exhausts the allowance before completion is retained and
     /// returns DownloadBudgetExceeded; ordinary bounded windows continue.
+    /// A Range-ignoring mirror must fit its complete part within the remaining
+    /// allowance before its response body is polled.
     /// This is not a wire-byte cap: HTTP/TLS overhead and unsolicited bytes
     /// from a server that violates its requested range cannot be prevented.
     pub max_new_bytes: Option<u64>,
-    /// Total timeout for one bounded range attempt on a mirror, including
-    /// redirects, response headers and the complete streaming body. Each new
-    /// range gets this timeout, always meet-composed with the same parent Cx.
+    /// Total timeout for one range or complete-part attempt on a mirror,
+    /// including redirects, response headers and the complete streaming body.
+    /// Each new request gets this timeout, always meet-composed with the same
+    /// parent Cx; a full-body fallback never renews it while receiving data.
     pub request_timeout: Duration,
     /// Maximum explicit HTTPS redirect hops for one mirror.
     pub max_redirects: u32,
@@ -291,7 +297,11 @@ async fn download_release_parts_inner(
     checkpoint(cx, None)?;
 
     let max_part = manifest.parts.iter().map(|part| part.bytes).max().unwrap_or(1);
-    let max_body = usize::try_from(max_part.min(MAX_RANGE_BYTES))
+    // At the selected pin, max_body_size limits aggregate streamed bytes,
+    // not an allocation: ClientIncomingBody keeps <=64-KiB data frames and a
+    // separate 256-KiB buffer ceiling. Admit a complete-part response head so
+    // a Range-ignoring mirror can use the same bounded streaming path.
+    let max_body = usize::try_from(max_part)
         .map_err(|_| NetworkPullError::InvalidOptions("part length does not fit host usize"))?;
     let client = HttpClient::builder()
         .no_redirects()
@@ -382,9 +392,23 @@ async fn download_release_parts_inner(
                         manifest.artifact.bytes, options.max_new_bytes, downloaded_total)?;
                     let mut hasher = retained_hasher.clone();
                     let result = drive_attempt(cx, index, mirror_index, options.request_timeout,
-                        fetch_range(cx, &client, index, mirror_index, mirror, retained, request_end, part.bytes,
+                        fetch_range(cx, &client, index, mirror_index, mirror,
+                            TransferRange { start: retained, end: request_end, part_bytes: part.bytes,
+                                artifact_offset: 0, artifact_bytes: manifest.artifact.bytes },
                             &mut staging, &mut hasher, &mut downloaded_total, options)).await;
-                    match finish_attempt(index, mirror_index, part, retained, request_end,
+                    let (response_end, result) = match result {
+                        Ok(Some(response)) => (response.end, Ok(response.bytes)),
+                        Ok(None) => {
+                            // No body bytes were consumed. Keep completed
+                            // windows while later mirrors try the same suffix.
+                            passes.require_full_body();
+                            last_error = Some(NetworkPullError::Response { part: index,
+                                mirror: mirror_index, detail: "mirror requires a complete-part restart" });
+                            break;
+                        }
+                        Err(error) => (request_end, Err(error)),
+                    };
+                    match finish_attempt(index, mirror_index, part, retained, response_end,
                         &mut staging, &hasher, result) {
                         Ok(received) => {
                             staging.flush().map_err(|error| staging_error(index, "flush-window", error))?;
@@ -423,14 +447,13 @@ async fn download_release_parts_inner(
                 if success.is_some() { break; }
             }
             if !passes.restart_after_pass(success.is_some()) { break; }
-            // All suffix mirrors failed and at least one complete digest
-            // rejected the resumed prefix. Preserve it before one fresh pass.
-            // Setting start to zero bounds this recovery to once per part.
-            restore_window_prefix(index, &mut staging, 0, start)?;
-            quarantine_resumed_prefix(index, &mut staging, (&staging_path, &final_path),
-                0, start, &prefix_hasher, || checkpoint(cx, Some(index)))?;
+            // All suffix mirrors failed. A digest rejection or a checked
+            // Range-ignoring response permits one fresh pass. Preserve any
+            // original caller prefix before discarding it; windows written
+            // by this invocation are already covered by ordinary rollback.
+            resumed = restart_part_from_boundary(index, &mut staging, (&staging_path, &final_path),
+                0, start, resumed, &prefix_hasher, || checkpoint(cx, Some(index)))?;
             start = 0;
-            resumed = 0;
             prefix_hasher = Sha256::new();
             retained = 0;
             retained_hasher = Sha256::new();
@@ -515,18 +538,22 @@ async fn drive_attempt<T>(
 }
 
 /// One ordered suffix pass may be followed by one fresh pass after a complete
-/// digest rejection. A later suffix mirror gets its chance before any original
-/// prefix is quarantined. Transport failures alone never authorize a restart.
+/// digest rejection or a checked Range-ignoring response. Later mirrors get
+/// their chance before any original prefix is quarantined. Transport failures
+/// alone never authorize a restart. A whole-response refusal can also restart
+/// windows acquired during this invocation, when no original prefix existed.
 struct ResumeMirrorPasses {
     resumed: bool,
     rejected: bool,
+    full_body_required: bool,
     restarted: bool,
     attempted: usize,
 }
 
 impl ResumeMirrorPasses {
     fn new(prefix_bytes: u64) -> Self {
-        Self { resumed: prefix_bytes != 0, rejected: false, restarted: false, attempted: 0 }
+        Self { resumed: prefix_bytes != 0, rejected: false, full_body_required: false,
+            restarted: false, attempted: 0 }
     }
 
     fn begin_mirror(&mut self) -> Result<(), NetworkPullError> {
@@ -537,8 +564,14 @@ impl ResumeMirrorPasses {
 
     fn reject_digest(&mut self) { self.rejected = true; }
 
+    fn require_full_body(&mut self) { self.full_body_required = true; }
+
     fn restart_after_pass(&mut self, complete: bool) -> bool {
-        if complete || !self.resumed || !self.rejected || self.restarted { return false; }
+        if complete || self.restarted
+            || !(self.full_body_required || (self.resumed && self.rejected))
+        {
+            return false;
+        }
         self.restarted = true;
         true
     }
@@ -546,9 +579,10 @@ impl ResumeMirrorPasses {
 
 fn exhausted_mirrors(part: usize, attempts: usize, last: Option<NetworkPullError>) -> NetworkPullError {
     match last {
-        // Keep the typed terminal timeout for the CLI's budget exit code.
-        // An earlier timeout remains retryable when another mirror succeeds.
-        Some(error @ NetworkPullError::RequestTimeout { .. }) => error,
+        // Keep typed timeout and admission failures for the CLI's budget exit.
+        // Either remains retryable when a later mirror can finish the part.
+        Some(error @ (NetworkPullError::RequestTimeout { .. }
+            | NetworkPullError::DownloadBudgetExceeded { .. })) => error,
         last => NetworkPullError::MirrorExhausted { part, attempts,
             last: last.map_or_else(|| "no mirror attempted".to_owned(), |error| error.to_string()) },
     }
@@ -623,10 +657,31 @@ fn restore_window_prefix(
     Ok(())
 }
 
-/// Preserve a rejected caller-provided prefix before restarting its part.
+/// Begin the one permitted fresh pass without discarding caller-owned bytes.
+/// New windows are rolled back, while an original part prefix is first copied
+/// into verified quarantine. The returned count still describes bytes retained
+/// from before this invocation: restarting a later newly downloaded part must
+/// not relabel its earlier new parts as resumed bytes.
+fn restart_part_from_boundary(
+    part: usize, file: &mut File, paths: (&Path, &Path), artifact_offset: u64,
+    original_part_prefix: u64, original_artifact_prefix: u64, prefix_hasher: &Sha256,
+    mut check: impl FnMut() -> Result<(), NetworkPullError>,
+) -> Result<u64, NetworkPullError> {
+    check()?;
+    restore_window_prefix(part, file, artifact_offset, original_part_prefix)?;
+    if original_part_prefix != 0 {
+        quarantine_resumed_prefix(part, file, paths, artifact_offset,
+            original_part_prefix, prefix_hasher, &mut check)?;
+    }
+    check()?;
+    Ok(original_artifact_prefix.min(artifact_offset))
+}
+
+/// Preserve a caller-provided prefix before restarting its part.
 ///
-/// Call only after a complete-part digest mismatch, after rolling back new
-/// windows to the exact original prefix. A parts workspace retains at most one
+/// Call only after a complete-part digest mismatch or a checked response that
+/// requires a full-part restart, after rolling back new windows to the exact
+/// original prefix. A parts workspace retains at most one
 /// part. Direct acquisition can retain the suffix from its first bad part to
 /// the original end of staging. A same-directory create-new copy is independently
 /// rehashed and synced before the active file is shortened. Copy/verification
@@ -749,20 +804,21 @@ fn append_range_chunk(
     Ok(())
 }
 
+/// Fetch one preferred range. Some(response) means its complete admitted
+/// body was streamed. None means a checked full-part response cannot be
+/// appended at this nonzero offset; no body frame has been polled.
 async fn fetch_range(
     cx: &PullCheckpoints<'_>,
     client: &HttpClient,
     part: usize,
     mirror: usize,
     initial_url: &str,
-    start: u64,
-    end: u64,
-    total: u64,
+    range: TransferRange,
     file: &mut File,
     hasher: &mut Sha256,
     downloaded_total: &mut u64,
     options: NetworkPartsOptions,
-) -> Result<u64, NetworkPullError> {
+) -> Result<Option<ResponseRange>, NetworkPullError> {
     let redirect_policy = MirrorRedirectPolicy::new(initial_url)
         .map_err(|detail| NetworkPullError::Redirect { part, mirror, detail })?;
     let mut url = initial_url.to_owned();
@@ -774,7 +830,7 @@ async fn fetch_range(
                 Method::Get,
                 target,
                 vec![
-                    ("Range".to_owned(), format!("bytes={start}-{end}")),
+                    ("Range".to_owned(), format!("bytes={}-{}", range.start, range.end)),
                     ("Accept-Encoding".to_owned(), "identity".to_owned()),
                 ],
                 Vec::new(),
@@ -796,45 +852,140 @@ async fn fetch_range(
                 .map_err(|detail| NetworkPullError::Redirect { part, mirror, detail })?;
             continue;
         }
-        validate_response_head(part, mirror, response.head.status, &response.head.headers, start, end, total)?;
-        let mut received = 0_u64;
-        let mut body = response.body;
-        while let Some(frame) = poll_fn(|task_cx| Pin::new(&mut body).poll_frame(task_cx)).await {
-            checkpoint(cx, Some(part))?;
-            let frame = frame.map_err(|error| NetworkPullError::Body { part, mirror, detail: error.to_string() })?;
-            match frame {
-                Frame::Data(mut data) => {
-                    // Charge the entire delivered frame before inspecting or
-                    // writing it, including overlong bytes and failed writes.
-                    charge_body_bytes(downloaded_total, data.remaining())?;
-                    while data.remaining() != 0 {
-                        let bytes = data.chunk();
-                        if bytes.is_empty() {
-                            return Err(NetworkPullError::Response { part, mirror, detail: "body yielded empty data chunk" });
-                        }
-                        let next = received.checked_add(bytes.len() as u64)
-                            .ok_or(NetworkPullError::Response { part, mirror, detail: "body length overflow" })?;
-                        if next > end - start + 1 {
-                            return Err(NetworkPullError::Response { part, mirror, detail: "body exceeds requested range" });
-                        }
-                        append_range_chunk(part, file, hasher, bytes)?;
-                        received = next;
-                        let consumed = bytes.len();
-                        data.advance(consumed);
-                    }
-                }
-                Frame::Trailers(_) => {
-                    return Err(NetworkPullError::Response { part, mirror, detail: "range response trailers are not accepted" });
-                }
-            }
-        }
-        checkpoint(cx, Some(part))?;
-        if received != end - start + 1 {
-            return Err(NetworkPullError::Response { part, mirror, detail: "body length differs from requested range" });
-        }
-        return Ok(received);
+        let extent = validate_response_head(part, mirror, response.head.status,
+            &response.head.headers, range.start, range.end, range.part_bytes)?;
+        let Some(accepted) = admit_response(part, range, extent,
+            options.max_new_bytes, *downloaded_total)? else {
+            // Drop this response without polling its body. The coordinator
+            // tries remaining mirrors before preserving the original tail
+            // and beginning one fresh pass at the part boundary.
+            return Ok(None);
+        };
+        read_response_body(cx, part, mirror, accepted.bytes, response.body,
+            file, hasher, downloaded_total).await?;
+        return Ok(Some(accepted));
     }
     Err(NetworkPullError::Redirect { part, mirror, detail: "redirect state exhausted" })
+}
+
+/// Requested part-relative bytes plus the artifact coordinates used for a
+/// typed transfer-budget refusal. The standalone part path uses offset zero.
+#[derive(Clone, Copy)]
+struct TransferRange {
+    start: u64,
+    end: u64,
+    part_bytes: u64,
+    artifact_offset: u64,
+    artifact_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ResponseExtent {
+    RequestedRange,
+    CompletePart,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ResponseRange {
+    end: u64,
+    bytes: u64,
+}
+
+/// Admission happens before polling any body frame. A full response is only
+/// appendable at part offset zero, and all of its declared bytes must fit the
+/// remaining caller allowance. No body size is used to allocate a payload Vec.
+fn admit_response(
+    part: usize, range: TransferRange, extent: ResponseExtent,
+    limit: Option<u64>, downloaded_bytes: u64,
+) -> Result<Option<ResponseRange>, NetworkPullError> {
+    let requested_bytes = range.end.checked_sub(range.start)
+        .and_then(|bytes| bytes.checked_add(1))
+        .filter(|_| range.end < range.part_bytes)
+        .ok_or(NetworkPullError::InvalidOptions("invalid response admission range"))?;
+    let bytes = match extent {
+        ResponseExtent::RequestedRange => requested_bytes,
+        ResponseExtent::CompletePart => range.part_bytes,
+    };
+    if let Some(limit) = limit {
+        if bytes > limit.saturating_sub(downloaded_bytes) {
+            let retained_bytes = range.artifact_offset.checked_add(range.start)
+                .ok_or(NetworkPullError::InvalidOptions("response admission offset overflow"))?;
+            return Err(NetworkPullError::DownloadBudgetExceeded {
+                limit, downloaded_bytes, retained_bytes,
+                total_bytes: range.artifact_bytes, part,
+            });
+        }
+    }
+    if extent == ResponseExtent::CompletePart && range.start != 0 {
+        return Ok(None);
+    }
+    let end = match extent {
+        ResponseExtent::RequestedRange => range.end,
+        ResponseExtent::CompletePart => range.part_bytes - 1,
+    };
+    Ok(Some(ResponseRange { end, bytes }))
+}
+
+/// Shared bounded-body consumer for exact 206 ranges and admitted 200 parts.
+/// The outer attempt retains its original timer and cancellation observer
+/// across every frame, including a full-part fallback.
+async fn read_response_body<B>(
+    cx: &PullCheckpoints<'_>, part: usize, mirror: usize, expected_bytes: u64,
+    mut body: B, file: &mut File, hasher: &mut Sha256, downloaded_total: &mut u64,
+) -> Result<(), NetworkPullError>
+where
+    B: Body + Unpin,
+    B::Error: fmt::Display,
+{
+    checkpoint(cx, Some(part))?;
+    let mut received = 0_u64;
+    while let Some(frame) = poll_fn(|task_cx| Pin::new(&mut body).poll_frame(task_cx)).await {
+        checkpoint(cx, Some(part))?;
+        let frame = frame.map_err(|error| NetworkPullError::Body { part, mirror, detail: error.to_string() })?;
+        match frame {
+            Frame::Data(mut data) => {
+                // Charge the whole delivered frame before inspecting or
+                // writing it, including overlong bytes and failed writes.
+                charge_body_bytes(downloaded_total, data.remaining())?;
+                while data.remaining() != 0 {
+                    let bytes = data.chunk();
+                    if bytes.is_empty() {
+                        return Err(NetworkPullError::Response { part, mirror, detail: "body yielded empty data chunk" });
+                    }
+                    let next = received.checked_add(bytes.len() as u64)
+                        .ok_or(NetworkPullError::Response { part, mirror, detail: "body length overflow" })?;
+                    if next > expected_bytes {
+                        return Err(NetworkPullError::Response { part, mirror, detail: "body exceeds admitted response length" });
+                    }
+                    append_range_chunk(part, file, hasher, bytes)?;
+                    received = next;
+                    let consumed = bytes.len();
+                    data.advance(consumed);
+                }
+            }
+            Frame::Trailers(_) => {
+                return Err(NetworkPullError::Response { part, mirror, detail: "authenticated response trailers are not accepted" });
+            }
+        }
+        // Even an always-ready stream must return control between bounded
+        // frames so the outer attempt can poll its original deadline and
+        // cancellation observer. Debit and write this frame before yielding.
+        let mut yielded = false;
+        poll_fn(|task_cx| {
+            if yielded {
+                Poll::Ready(())
+            } else {
+                yielded = true;
+                task_cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        }).await;
+    }
+    checkpoint(cx, Some(part))?;
+    if received != expected_bytes {
+        return Err(NetworkPullError::Response { part, mirror, detail: "body length differs from admitted response length" });
+    }
+    Ok(())
 }
 
 /// Every hop remains bound to the independently pinned mirror's original host.
@@ -902,9 +1053,12 @@ fn parse_download_target(url: &str) -> Result<ParsedUrl, &'static str> {
 fn validate_response_head(
     part: usize, mirror: usize, status: u16, headers: &[(String, String)],
     start: u64, end: u64, total: u64,
-) -> Result<(), NetworkPullError> {
-    if status != 206 {
-        return Err(NetworkPullError::Response { part, mirror, detail: "range request requires status 206" });
+) -> Result<ResponseExtent, NetworkPullError> {
+    let requested_len = end.checked_sub(start).and_then(|n| n.checked_add(1))
+        .filter(|_| end < total)
+        .ok_or(NetworkPullError::Response { part, mirror, detail: "invalid requested range" })?;
+    if !matches!(status, 200 | 206) {
+        return Err(NetworkPullError::Response { part, mirror, detail: "download requires status 206 or a complete status 200 part" });
     }
     let content_encoding = unique_header(headers, "content-encoding")
         .map_err(|_| NetworkPullError::Response { part, mirror, detail: "duplicate Content-Encoding" })?;
@@ -914,23 +1068,29 @@ fn validate_response_head(
     if unique_header(headers, "transfer-encoding")
         .map_err(|_| NetworkPullError::Response { part, mirror, detail: "duplicate Transfer-Encoding" })?
         .is_some() {
-        return Err(NetworkPullError::Response { part, mirror, detail: "Transfer-Encoding is not accepted for authenticated ranges" });
+        return Err(NetworkPullError::Response { part, mirror, detail: "Transfer-Encoding is not accepted for authenticated responses" });
     }
-    let expected_len = end.checked_sub(start).and_then(|n| n.checked_add(1))
-        .ok_or(NetworkPullError::Response { part, mirror, detail: "invalid requested range" })?;
+    let expected_len = if status == 200 { total } else { requested_len };
     let length = unique_header(headers, "content-length")
         .map_err(|_| NetworkPullError::Response { part, mirror, detail: "duplicate Content-Length" })?
         .ok_or(NetworkPullError::Response { part, mirror, detail: "missing Content-Length" })?;
     if length.parse::<u64>().ok() != Some(expected_len) {
-        return Err(NetworkPullError::Response { part, mirror, detail: "Content-Length differs from requested range" });
+        return Err(NetworkPullError::Response { part, mirror, detail: "Content-Length differs from admitted response extent" });
     }
     let content_range = unique_header(headers, "content-range")
-        .map_err(|_| NetworkPullError::Response { part, mirror, detail: "duplicate Content-Range" })?
+        .map_err(|_| NetworkPullError::Response { part, mirror, detail: "duplicate Content-Range" })?;
+    if status == 200 {
+        if content_range.is_some() {
+            return Err(NetworkPullError::Response { part, mirror, detail: "complete-part response must omit Content-Range" });
+        }
+        return Ok(ResponseExtent::CompletePart);
+    }
+    let content_range = content_range
         .ok_or(NetworkPullError::Response { part, mirror, detail: "missing Content-Range" })?;
     if parse_content_range(content_range) != Some((start, end, total)) {
         return Err(NetworkPullError::Response { part, mirror, detail: "Content-Range differs from requested range" });
     }
-    Ok(())
+    Ok(ResponseExtent::RequestedRange)
 }
 
 fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
@@ -2143,6 +2303,296 @@ mod tests {
         assert!(validate_response_head(0, 0, 206, &encoded, 10, 19, 100).is_err());
         let mut short = headers.clone(); short[1].1 = "9".to_owned();
         assert!(validate_response_head(0, 0, 206, &short, 10, 19, 100).is_err());
+    }
+
+    #[test]
+    fn range_ignoring_response_requires_exact_full_length_and_unambiguous_identity() {
+        let headers = vec![("Content-Length".to_owned(), "100".to_owned())];
+        for start in [0, 10] {
+            assert_eq!(validate_response_head(0, 0, 200, &headers, start, 19, 100).unwrap(),
+                ResponseExtent::CompletePart);
+        }
+        for extra in [("Content-Encoding", "gzip"), ("Transfer-Encoding", "chunked"),
+            ("Content-Range", "bytes 0-99/100"), ("content-length", "100")]
+        {
+            let mut hostile = headers.clone();
+            hostile.push((extra.0.to_owned(), extra.1.to_owned()));
+            assert!(validate_response_head(0, 0, 200, &hostile, 0, 19, 100).is_err());
+        }
+        for length in ["19", "20", "101", "18446744073709551616"] {
+            assert!(validate_response_head(0, 0, 200,
+                &[("Content-Length".to_owned(), length.to_owned())], 0, 19, 100).is_err());
+        }
+        for (start, end, total) in [(0, 0, 0), (20, 19, 100), (0, 100, 100), (0, u64::MAX, u64::MAX)] {
+            assert!(validate_response_head(0, 0, 200, &headers, start, end, total).is_err());
+        }
+        for status in [204, 304, 416, 500] {
+            assert!(validate_response_head(0, 0, status, &headers, 0, 19, 100).is_err());
+        }
+    }
+
+    #[test]
+    fn complete_part_admission_prices_all_remaining_bytes_and_requires_a_part_boundary() {
+        let total = 1_957_046_720;
+        let range = TransferRange { start: 0, end: MAX_RANGE_BYTES - 1,
+            part_bytes: total, artifact_offset: 0, artifact_bytes: total };
+        let accepted = admit_response(0, range, ResponseExtent::CompletePart, Some(total + 7), 7)
+            .unwrap().unwrap();
+        assert_eq!(accepted, ResponseRange { end: total - 1, bytes: total });
+        assert!(matches!(admit_response(0, range, ResponseExtent::CompletePart, Some(total + 7), 8),
+            Err(NetworkPullError::DownloadBudgetExceeded { downloaded_bytes: 8, retained_bytes: 0, .. })));
+
+        let range = TransferRange { start: 2, end: 3, part_bytes: 4,
+            artifact_offset: 3, artifact_bytes: 12 };
+        assert_eq!(admit_response(1, range, ResponseExtent::CompletePart, Some(9), 5).unwrap(), None);
+        assert!(matches!(admit_response(1, range, ResponseExtent::CompletePart, Some(8), 5),
+            Err(NetworkPullError::DownloadBudgetExceeded {
+                limit: 8, downloaded_bytes: 5, retained_bytes: 5, total_bytes: 12, part: 1,
+            })));
+        assert_eq!(admit_response(1, range, ResponseExtent::RequestedRange, Some(7), 5).unwrap(),
+            Some(ResponseRange { end: 3, bytes: 2 }), "a later range-capable mirror can still fit");
+        let error = NetworkPullError::DownloadBudgetExceeded {
+            limit: 8, downloaded_bytes: 5, retained_bytes: 5, total_bytes: 12, part: 1,
+        };
+        assert!(matches!(exhausted_mirrors(1, 2, Some(error)),
+            NetworkPullError::DownloadBudgetExceeded { limit: 8, .. }));
+    }
+
+    struct ChunkBody<'a> {
+        chunks: std::vec::IntoIter<&'static [u8]>,
+        stall_after_chunks: bool,
+        dropped: Option<&'a Cell<bool>>,
+    }
+
+    impl Drop for ChunkBody<'_> {
+        fn drop(&mut self) {
+            if let Some(dropped) = self.dropped { dropped.set(true); }
+        }
+    }
+
+    impl Body for ChunkBody<'_> {
+        type Data = asupersync::bytes::BytesCursor;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(mut self: Pin<&mut Self>, _: &mut Context<'_>)
+            -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>>
+        {
+            match self.chunks.next() {
+                Some(bytes) => Poll::Ready(Some(Ok(Frame::Data(asupersync::bytes::BytesCursor::new(
+                    asupersync::bytes::Bytes::from_static(bytes),
+                ))))),
+                None if self.stall_after_chunks => Poll::Pending,
+                None => Poll::Ready(None),
+            }
+        }
+    }
+
+    #[test]
+    fn whole_response_larger_than_one_range_streams_chunks_and_checks_the_part_digest() {
+        static CHUNK: [u8; 64 * 1024] = [b'x'; 64 * 1024];
+        let chunks: Vec<&'static [u8]> = vec![CHUNK.as_slice(); 129];
+        let bytes = CHUNK.len() as u64 * chunks.len() as u64;
+        assert!(bytes > MAX_RANGE_BYTES);
+        let mut expected = Sha256::new();
+        for chunk in &chunks { expected.update(chunk); }
+        let part = ReleasePart { id: 0, name: "fixture.part00".to_owned(), bytes,
+            sha256: hex_lower(&expected.finalize()), mirrors: Vec::new() };
+        let (mut file, _, mut hasher) = attempt_fixture(b"", b"");
+        let mut downloaded = 0;
+        let response = admit_response(0, TransferRange { start: 0, end: MAX_RANGE_BYTES - 1,
+            part_bytes: bytes, artifact_offset: 0, artifact_bytes: bytes },
+            ResponseExtent::CompletePart, Some(bytes), 0).unwrap().unwrap();
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread().build().unwrap();
+        let result = runtime.block_on(async {
+            let cx = Cx::current().unwrap();
+            let mut caller = NeverStopped;
+            let checks = PullCheckpoints::new(&cx, &mut caller);
+            let body = ChunkBody { chunks: chunks.into_iter(), stall_after_chunks: false, dropped: None };
+            read_response_body(&checks, 0, 0, response.bytes, body,
+                &mut file, &mut hasher, &mut downloaded).await.map(|()| response.bytes)
+        });
+        assert_eq!(finish_attempt(0, 0, &part, 0, response.end,
+            &mut file, &hasher, result).unwrap(), bytes);
+        assert_eq!(file.metadata().unwrap().len(), bytes);
+        assert_eq!(downloaded, bytes);
+        verify_part_bytes(0, &part, &mut file, &mut || Ok(())).unwrap();
+    }
+
+    #[test]
+    fn short_overlong_and_wrong_full_bodies_roll_back_without_refunding_traffic() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread().build().unwrap();
+        for bytes in [b"abc".as_slice(), b"abcdef!", b"abcdeX"] {
+            let (mut file, part, mut hasher) = attempt_fixture(b"", b"abcdef");
+            let mut downloaded = 0;
+            let result = runtime.block_on(async {
+                let cx = Cx::current().unwrap();
+                let mut caller = NeverStopped;
+                let checks = PullCheckpoints::new(&cx, &mut caller);
+                let body = ChunkBody { chunks: vec![bytes].into_iter(),
+                    stall_after_chunks: false, dropped: None };
+                read_response_body(&checks, 0, 0, 6, body,
+                    &mut file, &mut hasher, &mut downloaded).await.map(|()| 6)
+            });
+            let error = finish_attempt(0, 0, &part, 0, 5, &mut file, &hasher, result).unwrap_err();
+            if bytes.len() == 6 { assert!(matches!(error, NetworkPullError::Digest { .. })); }
+            else { assert!(matches!(error, NetworkPullError::Response { .. })); }
+            assert_eq!(file.metadata().unwrap().len(), 0);
+            assert_eq!(file.stream_position().unwrap(), 0);
+            assert_eq!(downloaded, bytes.len() as u64);
+            assert!(matches!(admit_response(0, TransferRange {
+                start: 0, end: 1, part_bytes: 6, artifact_offset: 0, artifact_bytes: 6,
+            }, ResponseExtent::CompletePart, Some(6), downloaded),
+                Err(NetworkPullError::DownloadBudgetExceeded { .. })));
+        }
+    }
+
+    #[test]
+    fn full_body_keeps_one_deadline_and_drops_before_timeout_or_cancellation_rollback() {
+        for cause in std::iter::once(None).chain(CALLER_CAUSES.into_iter().map(Some)) {
+            let (runtime, clock) = virtual_attempt_runtime();
+            let (mut file, part, mut hasher) = attempt_fixture(b"", b"abcdef");
+            let mut downloaded = 0;
+            let dropped = Cell::new(false);
+            let result = runtime.block_on(async {
+                let cx = Cx::current().unwrap();
+                let token = crate::hosted::CancellationToken::default();
+                let mut caller = TokenControl(token.clone());
+                let checks = PullCheckpoints::new(&cx, &mut caller);
+                let body = ChunkBody { chunks: vec![b"ab".as_slice()].into_iter(),
+                    stall_after_chunks: true, dropped: Some(&dropped) };
+                let mut task = Context::from_waker(Waker::noop());
+                let mut attempt = std::pin::pin!(drive_attempt(&checks, 0, 0, Duration::from_millis(250),
+                    read_response_body(&checks, 0, 0, 6, body,
+                        &mut file, &mut hasher, &mut downloaded)));
+                assert!(attempt.as_mut().poll(&mut task).is_pending());
+                assert!(!dropped.get());
+                if let Some(cause) = cause { token.cancel(cause); }
+                clock.advance(if cause.is_some() { 100_000_000 } else { 250_000_001 });
+                match attempt.as_mut().poll(&mut task) {
+                    Poll::Ready(result) => result.map(|()| 6),
+                    Poll::Pending => panic!("full response must retain its one deadline and cancellation timer"),
+                }
+            });
+            assert!(dropped.get(), "the transfer must physically drop before file rollback");
+            let error = finish_attempt(0, 0, &part, 0, 5, &mut file, &hasher, result).unwrap_err();
+            match cause {
+                Some(cause) => assert!(matches!(error, NetworkPullError::Cancelled { cause: Some(actual), .. }
+                    if actual == runtime_cancellation_kind(cause))),
+                None => assert!(matches!(error, NetworkPullError::RequestTimeout { .. })),
+            }
+            assert_eq!(downloaded, 2);
+            assert_eq!(file.metadata().unwrap().len(), 0);
+        }
+    }
+
+    #[test]
+    fn ready_full_body_yields_to_the_original_timeout_and_every_caller_cancellation() {
+        for cause in std::iter::once(None).chain(CALLER_CAUSES.into_iter().map(Some)) {
+            let (runtime, clock) = virtual_attempt_runtime();
+            let (mut file, part, mut hasher) = attempt_fixture(b"", b"abcdef");
+            let mut downloaded = 0;
+            let dropped = Cell::new(false);
+            let result = runtime.block_on(async {
+                let cx = Cx::current().unwrap();
+                let token = crate::hosted::CancellationToken::default();
+                let mut caller = TokenControl(token.clone());
+                let checks = PullCheckpoints::new(&cx, &mut caller);
+                // Every frame, including the terminal None, is immediately
+                // ready. The consumer itself must yield after bounded work.
+                let body = ChunkBody { chunks: vec![b"ab".as_slice(), b"cd", b"ef"].into_iter(),
+                    stall_after_chunks: false, dropped: Some(&dropped) };
+                let mut task = Context::from_waker(Waker::noop());
+                let mut attempt = std::pin::pin!(drive_attempt(&checks, 0, 0, Duration::from_millis(250),
+                    read_response_body(&checks, 0, 0, 6, body,
+                        &mut file, &mut hasher, &mut downloaded)));
+                assert!(attempt.as_mut().poll(&mut task).is_pending(),
+                    "one poll must not consume the whole immediately ready body");
+                assert!(!dropped.get());
+                if let Some(cause) = cause { token.cancel(cause); }
+                clock.advance(if cause.is_some() { 100_000_000 } else { 250_000_001 });
+                match attempt.as_mut().poll(&mut task) {
+                    Poll::Ready(result) => result.map(|()| 6),
+                    Poll::Pending => panic!("ready frames must not starve timeout or cancellation"),
+                }
+            });
+            assert!(dropped.get(), "the body must drop before rollback");
+            let error = finish_attempt(0, 0, &part, 0, 5, &mut file, &hasher, result).unwrap_err();
+            match cause {
+                Some(cause) => assert!(matches!(error, NetworkPullError::Cancelled { cause: Some(actual), .. }
+                    if actual == runtime_cancellation_kind(cause))),
+                None => assert!(matches!(error, NetworkPullError::RequestTimeout { .. })),
+            }
+            assert!(downloaded >= 2 && downloaded < 6,
+                "consumed frames stay charged, but the full body must not drain");
+            assert_eq!(file.metadata().unwrap().len(), 0);
+        }
+    }
+
+    #[test]
+    fn range_ignoring_mirror_defers_to_later_suffix_mirrors_and_restarts_at_most_once() {
+        let mut resumed = ResumeMirrorPasses::new(2);
+        resumed.begin_mirror().unwrap();
+        resumed.require_full_body();
+        resumed.begin_mirror().unwrap();
+        assert!(!resumed.restart_after_pass(true), "a successful later suffix avoids quarantine");
+
+        assert!(resumed.restart_after_pass(false));
+        resumed.require_full_body();
+        resumed.reject_digest();
+        assert!(!resumed.restart_after_pass(false), "fresh recovery cannot recurse");
+
+        let mut newly_downloaded = ResumeMirrorPasses::new(0);
+        newly_downloaded.reject_digest();
+        assert!(!newly_downloaded.restart_after_pass(false), "fresh corrupt bytes are not an old prefix");
+        newly_downloaded.require_full_body();
+        assert!(newly_downloaded.restart_after_pass(false),
+            "a non-Range mirror can restart windows downloaded during this invocation");
+        assert!(!newly_downloaded.restart_after_pass(false));
+    }
+
+    #[test]
+    fn complete_part_restart_preserves_the_original_tail_before_streaming_from_zero() {
+        let path = attempt_path();
+        let final_path = path.with_extension("final");
+        let mut file = open_partial(0, &path, false).unwrap();
+        file.write_all(b"ab").unwrap();
+        let mut prefix = Sha256::new();
+        prefix.update(b"ab");
+        let headers = vec![("Content-Length".to_owned(), "6".to_owned())];
+        let extent = validate_response_head(0, 0, 200, &headers, 2, 3, 6).unwrap();
+        assert_eq!(admit_response(0, TransferRange {
+            start: 2, end: 3, part_bytes: 6, artifact_offset: 0, artifact_bytes: 6,
+        }, extent, Some(6), 0).unwrap(), None);
+        assert_eq!(fs::read(&path).unwrap(), b"ab");
+        let source_id = hex_lower(&Sha256::digest(path.as_os_str().as_encoded_bytes()));
+        let prefix_digest = hex_lower(&prefix.clone().finalize());
+        let retained = path.with_file_name(format!("fnlp-rejected-resume-{source_id}-00-{prefix_digest}-00"));
+        assert_eq!(restart_part_from_boundary(0, &mut file, (&path, &final_path),
+            0, 2, 2, &prefix, || Ok(())).unwrap(), 0);
+        assert_eq!(fs::read(&retained).unwrap(), b"ab");
+        assert_eq!(file.metadata().unwrap().len(), 0);
+        let response = admit_response(0, TransferRange {
+            start: 0, end: 1, part_bytes: 6, artifact_offset: 0, artifact_bytes: 6,
+        }, extent, Some(6), 0).unwrap().unwrap();
+        let mut hasher = Sha256::new();
+        let mut downloaded = 0;
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread().build().unwrap();
+        let result = runtime.block_on(async {
+            let cx = Cx::current().unwrap();
+            let mut caller = NeverStopped;
+            let checks = PullCheckpoints::new(&cx, &mut caller);
+            let body = ChunkBody { chunks: vec![b"ab".as_slice(), b"cd", b"ef"].into_iter(),
+                stall_after_chunks: false, dropped: None };
+            read_response_body(&checks, 0, 0, response.bytes, body,
+                &mut file, &mut hasher, &mut downloaded).await.map(|()| response.bytes)
+        });
+        let part = ReleasePart { id: 0, name: "fixture.part00".to_owned(), bytes: 6,
+            sha256: hex_lower(&Sha256::digest(b"abcdef")), mirrors: Vec::new() };
+        assert_eq!(finish_attempt(0, 0, &part, 0, response.end, &mut file, &hasher, result).unwrap(), 6);
+        assert_eq!(fs::read(&path).unwrap(), b"abcdef");
+        assert_eq!(fs::read(retained).unwrap(), b"ab");
+        assert_eq!(downloaded, 6);
+        assert!(!final_path.exists(), "only the separate verified publication path can publish");
     }
 
     #[test]

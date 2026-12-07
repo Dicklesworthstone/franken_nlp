@@ -556,3 +556,115 @@ fn cancelling_rejected_tail_quarantine_never_changes_authenticated_or_retained_b
     })));
     assert_eq!(fs::read(path).unwrap(), b"abcDX");
 }
+
+#[test]
+fn whole_response_restart_preserves_earlier_parts_and_the_exact_original_tail() {
+    use asupersync::{bytes::{Bytes, BytesCursor}, http::body::Full};
+    use super::super::{ResponseExtent, admit_response, read_response_body, validate_response_head};
+
+    let manifest = manifest();
+    let part = &manifest.parts[1];
+    let (path, mut file) = stage(b"abcDE");
+    let final_path = path.with_extension("final");
+    let prefix = authenticate_prefix(&mut file, (&path, &final_path), &manifest, 5,
+        Some(0), &mut |_| Ok(())).unwrap();
+    let extent = validate_response_head(1, 0, 200,
+        &[("Content-Length".to_owned(), "4".to_owned())], 2, 3, 4).unwrap();
+    assert_eq!(extent, ResponseExtent::CompletePart);
+    assert_eq!(admit_response(1, TransferRange {
+        start: 2, end: 3, part_bytes: 4, artifact_offset: 3, artifact_bytes: 12,
+    }, extent, Some(4), 0).unwrap(), None);
+    assert_eq!(fs::read(&path).unwrap(), b"abcDE", "full response cannot append to the retained tail");
+
+    let mut passes = ResumeMirrorPasses::new(2);
+    passes.require_full_body();
+    assert!(passes.restart_after_pass(false));
+    let source_id = hex_lower(&Sha256::digest(path.as_os_str().as_encoded_bytes()));
+    let tail_digest = hex_lower(&prefix.partial_hasher.clone().finalize());
+    let quarantine = path.with_file_name(format!("fnlp-rejected-resume-{source_id}-01-{tail_digest}-00"));
+    let resumed = restart_part_from_boundary(1, &mut file, (&path, &final_path),
+        3, 2, 5, &prefix.partial_hasher, || Ok(())).unwrap();
+    assert_eq!(resumed, 3);
+    assert_eq!(fs::read(&quarantine).unwrap(), b"DE");
+    assert_eq!(fs::read(&path).unwrap(), b"abc");
+    assert_eq!(file.stream_position().unwrap(), 3);
+
+    let accepted = admit_response(1, TransferRange {
+        start: 0, end: 1, part_bytes: 4, artifact_offset: 3, artifact_bytes: 12,
+    }, extent, Some(4), 0).unwrap().unwrap();
+    let mut downloaded = 0;
+    let mut hasher = Sha256::new();
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread().build().unwrap();
+    let result = runtime.block_on(async {
+        let cx = Cx::current().unwrap();
+        let mut caller = NeverStopped;
+        let checks = PullCheckpoints::new(&cx, &mut caller);
+        let body = Full::new(BytesCursor::new(Bytes::from_static(b"DEFG")));
+        read_response_body(&checks, 1, 0, accepted.bytes, body,
+            &mut file, &mut hasher, &mut downloaded).await.map(|()| accepted.bytes)
+    });
+    assert_eq!(finish_artifact_attempt(1, 0, part, 3, 0, accepted.end,
+        &mut file, &hasher, result).unwrap(), 4);
+    assert_eq!(downloaded, 4);
+    assert_eq!(fs::read(&path).unwrap(), b"abcDEFG");
+    assert_eq!(fs::read(quarantine).unwrap(), b"DE");
+    assert!(!final_path.exists(), "the complete artifact still needs independent final verification");
+}
+
+#[test]
+fn restarting_a_new_later_part_keeps_original_resume_accounting_and_failed_traffic() {
+    use asupersync::{bytes::{Bytes, BytesCursor}, http::body::Full};
+    use super::super::{ResponseExtent, admit_response, read_response_body};
+
+    let manifest = manifest();
+    // Only the first part existed before invocation. The next complete part
+    // and the first byte of the final part were newly downloaded windows.
+    let (path, mut file) = stage(b"abcDEFGh");
+    let final_path = path.with_extension("final");
+    let mut downloaded = 5;
+    let mut passes = ResumeMirrorPasses::new(0);
+    assert_eq!(admit_response(2, TransferRange {
+        start: 1, end: 2, part_bytes: 5, artifact_offset: 7, artifact_bytes: 12,
+    }, ResponseExtent::CompletePart, Some(10), downloaded).unwrap(), None);
+    passes.require_full_body();
+    assert!(passes.restart_after_pass(false));
+    let resumed = restart_part_from_boundary(2, &mut file, (&path, &final_path),
+        7, 0, 3, &Sha256::new(), || Ok(())).unwrap();
+    assert_eq!(resumed, 3, "new earlier parts must not be relabeled as pre-invocation bytes");
+    assert_eq!(fs::read(&path).unwrap(), b"abcDEFG");
+    assert_eq!(downloaded, 5, "discarded current-invocation windows are still charged");
+    assert!(!passes.restart_after_pass(false));
+
+    let response = admit_response(2, TransferRange {
+        start: 0, end: 1, part_bytes: 5, artifact_offset: 7, artifact_bytes: 12,
+    }, ResponseExtent::CompletePart, Some(10), downloaded).unwrap().unwrap();
+    let mut hasher = Sha256::new();
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread().build().unwrap();
+    let result = runtime.block_on(async {
+        let cx = Cx::current().unwrap();
+        let mut caller = NeverStopped;
+        let checks = PullCheckpoints::new(&cx, &mut caller);
+        let body = Full::new(BytesCursor::new(Bytes::from_static(b"hijkl")));
+        read_response_body(&checks, 2, 0, response.bytes, body,
+            &mut file, &mut hasher, &mut downloaded).await.map(|()| response.bytes)
+    });
+    assert_eq!(finish_artifact_attempt(2, 0, &manifest.parts[2], 7, 0, response.end,
+        &mut file, &hasher, result).unwrap(), 5);
+    assert_eq!(fs::read(path).unwrap(), b"abcDEFGhijkl");
+    assert_eq!(downloaded, 10, "redownloaded h is charged again");
+    assert_eq!(manifest.artifact.bytes - resumed, 9, "only nine valid new bytes remain");
+}
+
+#[test]
+fn cancelled_fresh_part_restart_does_not_truncate_completed_windows() {
+    let (path, mut file) = stage(b"abcDEFGh");
+    let final_path = path.with_extension("final");
+    let result = restart_part_from_boundary(2, &mut file, (&path, &final_path),
+        7, 0, 3, &Sha256::new(), || Err(NetworkPullError::Cancelled {
+            cause: Some(CancelKind::CostBudget), part: Some(2),
+        }));
+    assert!(matches!(result, Err(NetworkPullError::Cancelled {
+        cause: Some(CancelKind::CostBudget), part: Some(2),
+    })));
+    assert_eq!(fs::read(path).unwrap(), b"abcDEFGh");
+}

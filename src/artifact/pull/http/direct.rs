@@ -11,6 +11,9 @@
 //! authenticated parts remain in place. A bad complete staged part and all
 //! following bytes are preserved in quarantine before downloading from that
 //! part again. A verification-only call preserves the original staging file.
+//! Range-ignoring mirrors may stream a complete part at its boundary after
+//! full-response byte admission. A nonzero retained tail is preserved before
+//! one fresh pass if no mirror can resume it; earlier verified parts remain.
 //!
 //! This is the same stable-path candidate workspace contract as local
 //! reconstruction, not a hostile model-root transaction or activation journal.
@@ -27,11 +30,12 @@ use asupersync::{CancelKind, cx::Cx, http::HttpClient};
 use sha2::{Digest, Sha256};
 
 use super::{
-    COPY_BUFFER_BYTES, MAX_RANGE_BYTES, NetworkPartsOptions, NetworkPullError, PullCheckpoints,
-    ResumeMirrorPasses, USER_AGENT,
+    COPY_BUFFER_BYTES, NetworkPartsOptions, NetworkPullError, PullCheckpoints,
+    ResumeMirrorPasses, TransferRange, USER_AGENT,
     checkpoint, check_mutable_part, drive_attempt, exhausted_mirrors, fetch_range,
     finish_network_operation, hex_lower,
-    next_range_end, quarantine_resumed_prefix, restore_window_prefix, staging_error, validate_options,
+    next_range_end, quarantine_resumed_prefix, restart_part_from_boundary,
+    restore_window_prefix, staging_error, validate_options,
 };
 use super::super::{
     LocalReconstructPhase, LocalReconstructProgress, PullError,
@@ -161,7 +165,9 @@ async fn acquire_release_artifact_inner(
     let mut downloaded_bytes = 0_u64;
     if prefix.complete_parts < manifest.parts.len() {
         let max_part = manifest.parts.iter().map(|part| part.bytes).max().unwrap_or(1);
-        let max_body = usize::try_from(max_part.min(MAX_RANGE_BYTES))
+        // The pinned streaming transport separately caps frames/buffering;
+        // this is its aggregate response-byte cap, not a payload allocation.
+        let max_body = usize::try_from(max_part)
             .map_err(|_| NetworkPullError::InvalidOptions("part length does not fit host usize"))?;
         let client = HttpClient::builder()
             .no_redirects().no_retries().no_cookie_store().user_agent(USER_AGENT)
@@ -198,10 +204,25 @@ async fn acquire_release_artifact_inner(
                             .map_err(|error| staging_error(index, "seek-artifact-append", error))?;
                         let mut hasher = retained_hasher.clone();
                         let result = drive_attempt(cx, index, mirror_index, options.request_timeout,
-                            fetch_range(cx, &client, index, mirror_index, mirror, retained, end, part.bytes,
+                            fetch_range(cx, &client, index, mirror_index, mirror,
+                                TransferRange { start: retained, end, part_bytes: part.bytes,
+                                    artifact_offset, artifact_bytes: manifest.artifact.bytes },
                                 &mut staging, &mut hasher, &mut downloaded_bytes, options)).await;
+                        let (response_end, result) = match result {
+                            Ok(Some(response)) => (response.end, Ok(response.bytes)),
+                            Ok(None) => {
+                                // Do not append a complete body at a partial
+                                // part offset. Later mirrors keep the same
+                                // retained windows before a bounded fresh pass.
+                                passes.require_full_body();
+                                last_error = Some(NetworkPullError::Response { part: index,
+                                    mirror: mirror_index, detail: "mirror requires a complete-part restart" });
+                                break;
+                            }
+                            Err(error) => (end, Err(error)),
+                        };
                         match finish_artifact_attempt(index, mirror_index, part, artifact_offset,
-                            retained, end, &mut staging, &hasher, result) {
+                            retained, response_end, &mut staging, &hasher, result) {
                             Ok(received) => {
                                 staging.flush().map_err(|error| staging_error(index, "flush-artifact-window", error))?;
                                 staging.sync_all().map_err(|error| staging_error(index, "sync-artifact-window", error))?;
@@ -238,11 +259,9 @@ async fn acquire_release_artifact_inner(
                     if success { break; }
                 }
                 if !passes.restart_after_pass(success) { break; }
-                restore_window_prefix(index, &mut staging, artifact_offset, start)?;
-                quarantine_resumed_prefix(index, &mut staging,
+                resumed_bytes = restart_part_from_boundary(index, &mut staging,
                     (&request.staging_output, &request.output), artifact_offset, start,
-                    &prefix_hasher, || checkpoint(cx, Some(index)))?;
-                resumed_bytes = artifact_offset;
+                    resumed_bytes, &prefix_hasher, || checkpoint(cx, Some(index)))?;
                 start = 0;
                 prefix_hasher = Sha256::new();
                 retained = 0;
