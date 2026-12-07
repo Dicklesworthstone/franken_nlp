@@ -373,5 +373,148 @@ fn underfunded_prompt_geometry_invalid_team_width_and_combined_overflow_refuse_a
     assert!(overflow.with_prefill(batch).is_err());
 }
 
+
+fn cohort_fixture() -> (JudgeRequest, Int8FaithfulnessMapHostConfig) {
+    let (mut request, mut config) = fixture();
+    config.mapping.max_model_work.forward_positions = 1_000_000;
+    let JudgeRequest::Faithfulness { policy, budget, .. } = &mut request else { unreachable!() };
+    budget.max_kv_bytes *= policy_head_limit(*policy) as u64;
+    (request, config)
+}
+
+#[test]
+fn chunk_cohorts_reserve_all_simultaneous_heads_and_keep_complete_output_owners() {
+    let (request, config) = cohort_fixture();
+    let task = task(&request);
+    let serial = config.requirements_for_heads(task, 5).unwrap();
+    for chunks in [1, 2, 4, 16] {
+        let required = config.cohort_requirements_with_max_heads(task, 5, chunks).unwrap();
+        let heads = (chunks * 5).min(MAX_BATCH_ROWS);
+        assert_eq!(required.max_heads, heads);
+        assert_eq!(required.memory.native,
+            Int8MemoryRequirement::for_cohort(&vec![config.native.context_tokens; heads]).unwrap());
+        assert_eq!(required.memory.native.kv_bytes, serial.native.kv_bytes * heads as u64);
+        assert_eq!(required.memory.native.rope_bytes, serial.native.rope_bytes);
+        assert!(required.memory.workspace_bytes > serial.workspace_bytes);
+        assert!(required.memory.input_bytes > serial.input_bytes + required.task_workspace_bytes);
+        assert_eq!(required.memory.max_output_bytes, config.mapping.max_result_bytes + COHORT_WRAPPER_BYTES);
+        assert_eq!(required.memory.output_reservation_bytes,
+            8 * required.memory.max_output_bytes + 4096);
+    }
+    // Even one chunk is a cohort of its complete local evidence judgment.
+    let one = config.cohort_requirements_with_max_heads(task, 5, 1).unwrap();
+    assert_eq!(one.max_heads, 5);
+    assert!(one.memory.native.kv_bytes > serial.native.kv_bytes);
+}
+
+#[test]
+fn requested_evidence_policy_binds_the_per_chunk_kv_allowance() {
+    let (mut request, config) = cohort_fixture();
+    let fixed = request_cohort_requirements(&request, config, &UntrustedEncoding::ByteFallback, 4, None).unwrap();
+    assert_eq!(fixed.max_heads, 20);
+    assert_eq!(fixed, config.cohort_requirements_with_max_heads(task(&request), 5, 4).unwrap());
+    // A generic 32-head policy cannot borrow a five-head task allowance.
+    assert!(config.cohort_requirements(task(&request), 4).is_err());
+    let JudgeRequest::Faithfulness { budget, .. } = &mut request else { unreachable!() };
+    budget.max_kv_bytes -= 1;
+    assert!(request_cohort_requirements(&request, config, &UntrustedEncoding::ByteFallback, 4, None).is_err());
+
+    let (mut one, config) = cohort_fixture();
+    let JudgeRequest::Faithfulness { policy, budget, .. } = &mut one else { unreachable!() };
+    policy.max_evidence_windows = 1; policy.max_evidence_spans = 1;
+    budget.max_kv_bytes = Int8MemoryRequirement::for_context(config.native.context_tokens).unwrap().kv_bytes;
+    let required = request_cohort_requirements(&one, config, &UntrustedEncoding::ByteFallback, 4, None).unwrap();
+    assert_eq!(required.max_heads, 4);
+}
+
+#[test]
+fn cohort_quotes_refuse_invalid_windows_heads_output_and_workspace_overflow() {
+    let (request, config) = cohort_fixture();
+    for chunks in [0, config.mapping.chunks.max_chunks + 1, 65, usize::MAX] {
+        assert!(config.cohort_requirements_with_max_heads(task(&request), 5, chunks).is_err());
+    }
+    for heads in [0, MAX_FAITHFULNESS_MAP_HEADS + 1, usize::MAX] {
+        assert!(config.cohort_requirements_with_max_heads(task(&request), heads, 1).is_err());
+    }
+    let mut overflow = config;
+    overflow.mapping.max_model_work.forward_positions = u64::MAX;
+    assert!(overflow.cohort_requirements_with_max_heads(task(&request), 5, 2).is_err());
+    let mut huge_output = config;
+    let mut task = task(&request);
+    task.max_output_bytes = 64 * 1024 * 1024;
+    huge_output.planning.max_output_bytes = task.max_output_bytes;
+    assert!(huge_output.cohort_requirements_with_max_heads(task, 5, 1).is_err());
+}
+
+#[test]
+fn clipped_capacity_quote_never_silently_reduces_an_actual_oversized_window() {
+    let (mut request, mut config) = cohort_fixture();
+    let JudgeRequest::Faithfulness { source, .. } = &mut request else { unreachable!() };
+    *source = "source words. ".repeat(64);
+    config.mapping.chunks.max_chunks = 64;
+    let required = request_cohort_requirements(&request, config, &UntrustedEncoding::ByteFallback, 16, None).unwrap();
+    assert_eq!(required.max_heads, MAX_BATCH_ROWS);
+    let planner = planner(UntrustedEncoding::ByteFallback);
+    let input = MapInput { request, identity: identity(&planner), config, encoding: UntrustedEncoding::ByteFallback };
+    let (prepared, admitted) = prepare(&planner, &input, &mut Continue).unwrap();
+    assert!(prepared.head_count() > MAX_BATCH_ROWS);
+    assert_eq!(prepared.chunk_count(), admitted.len());
+    assert!(prepared.validate_cohort_chunks(16).is_err());
+    prepared.validate_cohort_chunks(2).unwrap();
+}
+
+#[test]
+fn cohort_encoder_and_worker_rows_are_priced_simultaneously_once() {
+    let (request, config) = cohort_fixture();
+    let compact = UntrustedEncoding::SafeBpeV1(SafeBpeLimits {
+        max_input_bytes: 262144, max_output_tokens: 131072,
+        max_pair_checks: 33554432, max_pair_bytes: 268435456 });
+    let byte = request_cohort_requirements(&request, config, &UntrustedEncoding::ByteFallback, 4, None).unwrap();
+    let encoded = request_cohort_requirements(&request, config, &compact, 4, None).unwrap();
+    assert_eq!(encoded, byte.with_input_encoding(&compact).unwrap());
+    assert_eq!(encoded.memory.native, byte.memory.native);
+    assert_eq!(encoded.memory.workspace_bytes, byte.memory.workspace_bytes);
+    assert_eq!(encoded.task_workspace_bytes, byte.task_workspace_bytes);
+    assert!(encoded.memory.input_bytes > byte.memory.input_bytes);
+    for width in [2, 4, 64] {
+        assert_eq!(request_cohort_requirements(&request, config, &compact, 4, Some(width)).unwrap(), encoded);
+        let worker_bytes = dispatch::int8_prefill_team_workspace_bytes(width, encoded.max_heads).unwrap();
+        assert!(worker_bytes > dispatch::int8_prefill_team_workspace_bytes(width, 1).unwrap());
+    }
+    for width in [0, 1, 65, usize::MAX] {
+        assert!(request_cohort_requirements(&request, config, &compact, 4, Some(width)).is_err());
+    }
+    let mut overflow = byte; overflow.memory.input_bytes = u64::MAX;
+    assert!(overflow.with_input_encoding(&compact).is_err());
+}
+
+#[test]
+fn whole_document_work_does_not_change_when_the_native_window_width_changes() {
+    let (request, config) = cohort_fixture();
+    let planner = planner(UntrustedEncoding::ByteFallback);
+    let input = MapInput { request, identity: identity(&planner), config, encoding: UntrustedEncoding::ByteFallback };
+    let (prepared, _) = prepare(&planner, &input, &mut Continue).unwrap();
+    let expected = Int8RunBudget::exact(prepared.planned_work());
+    for chunks in [1, 2, 4] {
+        let required = request_cohort_requirements(&input.request, config, &input.encoding, chunks, None).unwrap();
+        let budget = cohort_budget(&prepared, required);
+        assert_eq!(budget.native.max_forward_positions, expected.max_forward_positions);
+        assert_eq!(budget.native.max_attention_pairs, expected.max_attention_pairs);
+        assert_eq!(budget.native.max_projection_work, expected.max_projection_work);
+        assert_eq!(budget.memory.max_kv_bytes, required.memory.native.kv_bytes);
+    }
+}
+
+#[test]
+fn complete_cohort_guards_and_team_routes_cross_the_owned_blocking_boundary() {
+    fn send<T: Send + 'static>() {}
+    send::<Int8FaithfulnessMapCohortRun>();
+    send::<HostedOutput<Int8FaithfulnessMapCohortRun>>();
+    send::<HostedInt8TeamResult<Int8FaithfulnessMapCohortRun>>();
+    let _byte = NlpEngine::map_int8_faithfulness_cohorts;
+    let _encoded = NlpEngine::map_int8_faithfulness_cohorts_with_encoding;
+    let _team = NlpEngine::map_int8_faithfulness_cohorts_with_threads;
+}
+
 #[cfg(feature = "asupersync-runtime")]
 mod model;

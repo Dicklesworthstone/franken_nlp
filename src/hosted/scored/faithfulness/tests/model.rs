@@ -13,7 +13,10 @@ fn drained(host: &NlpEngine, baseline: u64) {
 }
 
 fn input(facts: &ArtifactIdentity, compact: bool) -> MapInput {
-    let (request, mut config) = fixture();
+    let (mut request, mut config) = fixture();
+    let JudgeRequest::Faithfulness { policy, budget, .. } = &mut request else { unreachable!() };
+    budget.max_kv_bytes *= policy_head_limit(*policy) as u64;
+    config.mapping.max_model_work.forward_positions = 1_000_000;
     config.native.allocator_reserve_bytes = 64 << 20;
     config.native.run.max_elapsed = Duration::from_secs(3600);
     config.native.run.max_checkpoints = 1_000_000_000;
@@ -84,6 +87,31 @@ fn complete_faithfulness_teams_preserve_claim_evidence_seals_work_and_physical_d
             expected.verify_completed_with_control(grouped.result(), &mut Continue).unwrap();
             drop(grouped); drained(&host, baseline);
         }
+        for chunks in [1, 2, 4] {
+            let cohort_quote = request_cohort_requirements(&fixture.request, fixture.config,
+                &fixture.encoding, chunks, None).unwrap();
+            let grouped = host.map_int8_faithfulness_cohorts_with_encoding(&model, fixture.request.clone(),
+                fixture.identity.clone(), fixture.config, fixture.encoding.clone(), chunks,
+                process_kernel(), CancellationToken::default()).unwrap();
+            expected.verify_completed_cohorts_with_control(grouped.result(), chunks, &mut Continue).unwrap();
+            assert_eq!(canonjson::canonical_bytes(&grouped.result().output).unwrap(), expected_bytes);
+            assert_eq!(grouped.result().output.model_work, work);
+            drained(&host, baseline + cohort_quote.memory.output_reservation_bytes);
+            drop(grouped); drained(&host, baseline);
+            for width in [2, 4] {
+                let team = host.map_int8_faithfulness_cohorts_with_threads(&model, fixture.request.clone(),
+                    fixture.identity.clone(), fixture.config, fixture.encoding.clone(), chunks,
+                    process_kernel(), width, CancellationToken::default()).unwrap();
+                expected.verify_completed_cohorts_with_control(team.result(), chunks, &mut Continue).unwrap();
+                assert_eq!(canonjson::canonical_bytes(&team.result().output).unwrap(), expected_bytes);
+                assert_eq!(team.result().output.model_work, work);
+                assert_eq!(team.compute().compute_threads, width);
+                assert_eq!(team.compute().completed_rows, work.projections.dot_products);
+                assert!(team.compute().completed_worker_rows > 0);
+                drained(&host, baseline + cohort_quote.memory.output_reservation_bytes);
+                drop(team); drained(&host, baseline);
+            }
+        }
         for width in [2, 4] {
             for schedule in [None, Some(prefill(3)), Some(prefill(4))] {
                 let result = match schedule {
@@ -117,6 +145,10 @@ fn complete_faithfulness_teams_preserve_claim_evidence_seals_work_and_physical_d
                 fixture.identity.clone(), short, fixture.encoding.clone(), process_kernel(), 4,
                 prefill(4), CancellationToken::default()).is_err());
             drained(&host, baseline);
+            assert!(host.map_int8_faithfulness_cohorts_with_threads(&model, fixture.request.clone(),
+                fixture.identity.clone(), short, fixture.encoding.clone(), 2, process_kernel(), 4,
+                CancellationToken::default()).is_err());
+            drained(&host, baseline);
         }
     }
     let fixture = input(model.artifact_identity(), true);
@@ -127,6 +159,12 @@ fn complete_faithfulness_teams_preserve_claim_evidence_seals_work_and_physical_d
         let error = host.map_int8_faithfulness_layer_major_with_threads(&model, fixture.request.clone(),
             fixture.identity.clone(), fixture.config, fixture.encoding.clone(), process_kernel(), 4,
             prefill(4), cancellation).err().expect("cancelled document cannot publish success");
+        assert!(matches!(error, HostedError::Stopped { stop: RunStop { kind, .. }, .. } if kind == cause));
+        drained(&host, baseline);
+        let cancellation = CancellationToken::default(); cancellation.cancel(cause);
+        let error = host.map_int8_faithfulness_cohorts_with_threads(&model, fixture.request.clone(),
+            fixture.identity.clone(), fixture.config, fixture.encoding.clone(), 2, process_kernel(), 4,
+            cancellation).err().expect("cancelled chunk cohort cannot publish a document");
         assert!(matches!(error, HostedError::Stopped { stop: RunStop { kind, .. }, .. } if kind == cause));
         drained(&host, baseline);
     }

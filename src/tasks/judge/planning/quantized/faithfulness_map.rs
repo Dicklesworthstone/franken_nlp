@@ -14,6 +14,9 @@ use crate::{
 };
 
 mod binding;
+mod cohort;
+pub use cohort::{Int8FaithfulnessMapCohortBudget, Int8FaithfulnessMapCohortRun,
+    INT8_FAITHFULNESS_MAP_COHORT_EXECUTION};
 
 pub const INT8_FAITHFULNESS_MAP_EXECUTION: &str = "portable-int8-complete-faithfulness-map-v1";
 pub const MAX_FAITHFULNESS_MAP_CHUNKS: usize = 256;
@@ -86,6 +89,9 @@ impl From<JudgeError> for Int8FaithfulnessMapError {
 }
 impl From<StrictInt8Error> for Int8FaithfulnessMapError {
     fn from(error: StrictInt8Error) -> Self { Self::Judge(error.into()) }
+}
+impl From<Int8ScoringError> for Int8FaithfulnessMapError {
+    fn from(error: Int8ScoringError) -> Self { Self::Judge(error.into()) }
 }
 impl From<FaithfulnessAggregationError> for Int8FaithfulnessMapError {
     fn from(error: FaithfulnessAggregationError) -> Self { Self::Aggregation(error) }

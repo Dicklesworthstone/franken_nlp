@@ -13,7 +13,8 @@ mod document;
 mod faithfulness;
 mod parallel;
 pub use document::{Int8ClassificationMapHostConfig, Int8ClassificationMapMemoryRequirement};
-pub use faithfulness::{Int8FaithfulnessMapHostConfig, Int8FaithfulnessMapMemoryRequirement};
+pub use faithfulness::{Int8FaithfulnessMapHostConfig, Int8FaithfulnessMapMemoryRequirement,
+    Int8FaithfulnessMapCohortMemoryRequirement};
 
 impl NlpEngine {
     /// Execute exclusive or independent multi-label classification. The sealed

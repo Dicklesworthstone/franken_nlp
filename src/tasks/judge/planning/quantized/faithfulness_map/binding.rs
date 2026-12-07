@@ -38,6 +38,19 @@ pub(super) fn result<C: DecodeStepControl>(run: &Int8FaithfulnessMapRun, cap: u6
     writer.checkpoint()?;
     Ok(writer.finish())
 }
+pub(super) fn cohort_with_control<C: DecodeStepControl>(run: &Int8FaithfulnessMapCohortRun,
+    cap: u64, control: &mut C) -> Result<[u8; 32], Int8FaithfulnessMapError> {
+    let mut writer = BoundedDigest::new(b"fnlp-int8-faithfulness-map-cohort-result-v1", cap, control);
+    // Same-sized sources and claims can produce identical public output.
+    // Bind the nested private owner and actual schedule as well as every
+    // public field; substituting another valid completion still fails.
+    writer.hash.update(run.output.request_binding); writer.hash.update([0]);
+    writer.hash.update(run.output.result_binding); writer.hash.update([0]);
+    writer.hash.update((run.effective_cohort_chunks() as u64).to_le_bytes()); writer.hash.update([0]);
+    writer.value(run)?;
+    writer.checkpoint()?;
+    Ok(writer.finish().0)
+}
 pub(super) fn value_bytes<C: DecodeStepControl>(value: &impl Serialize, cap: u64, control: &mut C)
     -> Result<u64, Int8FaithfulnessMapError> {
     let mut writer = BoundedDigest::new(b"fnlp-int8-faithfulness-map-byte-count-v1", cap, control);

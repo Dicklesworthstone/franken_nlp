@@ -204,9 +204,8 @@ impl CurrentCandidateInt8Model {
     pub fn load_receipt(&self) -> ArtifactLoadReceipt { self.loaded.receipt }
     pub fn tokenizer(&self) -> &EmbeddedTokenizer { &self.tokenizer }
 
-    /// One immutable, shape-checked lookup table for persistent workers. Its
-    /// tensor payload remains borrowed from this same admitted model owner.
-    #[cfg(any(feature = "asupersync-runtime", test))]
+    /// One immutable, shape-checked lookup table for admitted native windows
+    /// and persistent workers. Tensor payload stays with this model owner.
     pub(crate) fn weight_view(&self) -> Result<Int8WeightView<'_>, StrictInt8Error> {
         Int8WeightView::from_materialized(&self.loaded.weights)
     }

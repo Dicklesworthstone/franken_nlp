@@ -523,3 +523,5 @@ fn compact_evidence_splits_keep_real_token_counts_and_charge_rejected_probes() {
     assert!(matches!(planner.plan_int8_faithfulness_document_with_control(&request, &context,
         planning, limits, &mut Continue), Err(Int8FaithfulnessMapError::Chunk(MapReduceError::TokenizerBudget))));
 }
+
+mod cohorts;
