@@ -71,7 +71,7 @@ qualification.
 ## Reusing prompts across independent samples
 
 Add `--reuse-prefill` to `sentiment-sampled`,
-`sentiment-sampled-batch`, `sentiment-sampled-map` or
+`sentiment-sampled-batch`, `sentiment-sampled-job`, `sentiment-sampled-map` or
 `sentiment-sampled-corpus` to avoid repeating the complete prompt forward for
 every sample of an axis or document chunk. The first sample prefills normally. Before each later
 sample, the engine retains the same session's KV prefix through the penultimate
@@ -162,8 +162,9 @@ omitted-row diagnostics or calibrated confidence is implied.
 The option composes with compact input, bounded layer-major prefill and
 persistent teams. On the one-request, resident single-context, standalone
 complete-document map and resident document-population routes it also
-composes with `--reuse-prefill`. Durable routes retain their existing
-cold-per-sample schedule. Durable recipes authenticate the selected
+composes with `--reuse-prefill`. Single-context durable jobs also accept that
+composition; complete-document durable jobs retain their cold-per-sample
+schedule. Durable recipes authenticate the selected
 cap and nested native/task execution versions; resume with a changed policy
 fails before tail repair or another item executes. Omitting the option retains
 the existing full-head recipe serialization.
@@ -305,7 +306,7 @@ fnlp candidate sentiment-sampled-job start reviews.ndjson \
   --model ./model.fnlpq --memory-mib 16384 \
   --seed 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
   --max-input-bytes 1048576 \
-  --samples 2 --compute-threads 4 --prefill-rows 8 \
+  --samples 2 --reuse-prefill --compute-threads 4 --prefill-rows 8 \
   --store-results --job-dir ./protected-job \
   --job-id "$JOB_ID" --key-file ./protected.key \
   --limits ./job-limits.json
@@ -319,7 +320,7 @@ fnlp candidate sentiment-sampled-job resume reviews.ndjson \
   --model ./model.fnlpq --memory-mib 16384 \
   --seed 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
   --max-input-bytes 1048576 \
-  --samples 2 --compute-threads 2 --prefill-rows 8 \
+  --samples 2 --reuse-prefill --compute-threads 2 --prefill-rows 8 \
   --store-results --job-dir ./protected-job \
   --job-id "$JOB_ID" --key-file ./protected.key \
   --limits ./job-limits.json --materialize
@@ -337,6 +338,17 @@ versions, input encoding, compiler and task limits, work ceilings and prefill
 policy. Changes are refused before pending inference. Worker count can change
 because it is a physical resource choice. Keep `--prefill-rows` unchanged for
 a retained job, even though it does not change semantic draw addresses.
+
+Explicit `--reuse-prefill` is authenticated with paired task/native execution
+versions. It composes with serial execution, persistent workers, bounded prompt
+prefill, compact input and `--max-selected-rows`. Cold jobs remain cold unless
+this option was selected at creation; adding or removing it on resume refuses
+the changed recipe. No prefix is retained across records or restarts. Every
+pending attempt reserves the complete cold forward and mask allowance before
+execution, even when reuse performs fewer actual forwards. The simultaneous
+sample-address array is priced from the original sample count before key,
+model or population IO. Metadata adds `prefill_reuse_execution` only for reused
+jobs and never includes the private seed or generated samples.
 
 Stdout contains a bounded metadata report. Private scores, explanations and
 generated tokens stay in the protected result spool. Explicit `--materialize`
@@ -388,11 +400,18 @@ Library callers create
 from the actual model-bound compiler, pinned vocabulary, native/mask limits and
 `JobLimits`. Its explicit document-encoding constructor accepts the shared
 tokenizer-work limits, and `with_layer_major_prefill` freezes prompt scheduling.
+The checked `with_reused_prefill()` builder selects the authenticated reuse
+mode and requires a sampler allowance covering
+`json_sampling_reuse_workspace_bytes(options.samples)`.
 Hosted callers pass the immutable factory to
 `NlpEngine::job_int8_sampled_sentiment` or
 `NlpEngine::job_int8_sampled_sentiment_with_threads`.
 The public `int8_sampled_sentiment_job_requirements` quote exposes the admitted
-memory envelope before IO. Planner, vocabulary, input and native claims stay
+memory envelope before IO; `int8_sampled_sentiment_job_requirements_reusing_prefill`
+adds the exact sample-address payload for explicit reuse. Custom admission
+adapters must implement the scheduled admission method before reused jobs can
+execute; the default adapter behavior refuses that schedule. Planner,
+vocabulary, input and native claims stay
 owned through physical worker join; guarded output stays charged through
 durable publication.
 

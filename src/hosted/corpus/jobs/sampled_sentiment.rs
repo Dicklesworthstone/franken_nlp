@@ -7,7 +7,7 @@ use crate::{
         Int8SampledSentimentJobAdmission, Int8SampledSentimentJobLimits,
         Int8SampledSentimentJobPlanner, Int8SampledSentimentJobProcessor,
     }},
-    native_engine::constrained_int8::json_sampling_workspace_bytes,
+    native_engine::constrained_int8::{json_sampling_reuse_workspace_bytes, json_sampling_workspace_bytes},
     tasks::ir::TaskBudget,
 };
 
@@ -44,6 +44,35 @@ pub fn int8_sampled_sentiment_job_requirements(task: TaskBudget,
     work: Int8SampledSentimentJobLimits, preparation_bytes: u64, job: JobLimits,
     host: JobHostLimits, input: JobInputMemory, prefill: Option<Int8PrefillLimits>,
     compute_threads: Option<usize>) -> Result<Int8SampledSentimentJobRequirements, HostedJobError> {
+    let sampler_bytes = json_sampling_workspace_bytes()
+        .map_err(|error| HostedError::SampledSentiment(error.into()))?;
+    sampled_job_requirements(task, work, preparation_bytes, job, host, input,
+        prefill, compute_threads, sampler_bytes)
+}
+
+/// Price explicit private prompt reuse for an authenticated sampled job.
+/// One axis's complete sample-address array coexists with the sampler, native
+/// state, prompt morsel, result guard and any persistent numerical workers.
+/// The declared sample count must be the one frozen in the job recipe. Reuse
+/// retains the complete cold attempt debit and never persists a KV prefix.
+#[allow(clippy::too_many_arguments)]
+pub fn int8_sampled_sentiment_job_requirements_reusing_prefill(task: TaskBudget,
+    work: Int8SampledSentimentJobLimits, preparation_bytes: u64, job: JobLimits,
+    host: JobHostLimits, input: JobInputMemory, prefill: Option<Int8PrefillLimits>,
+    compute_threads: Option<usize>, samples: usize)
+    -> Result<Int8SampledSentimentJobRequirements, HostedJobError> {
+    let sampler_bytes = json_sampling_reuse_workspace_bytes(samples)
+        .map_err(|error| HostedError::SampledSentiment(error.into()))?;
+    sampled_job_requirements(task, work, preparation_bytes, job, host, input,
+        prefill, compute_threads, sampler_bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sampled_job_requirements(task: TaskBudget,
+    work: Int8SampledSentimentJobLimits, preparation_bytes: u64, job: JobLimits,
+    host: JobHostLimits, input: JobInputMemory, prefill: Option<Int8PrefillLimits>,
+    compute_threads: Option<usize>, sampler_bytes: u64)
+    -> Result<Int8SampledSentimentJobRequirements, HostedJobError> {
     task.validate().map_err(|_| HostedError::Limits("sampled INT8 job task ceiling"))?;
     work.validate().map_err(HostedError::BatchSetup)?;
     if job.max_work != (JobWork { model: work.max_model_work,
@@ -58,8 +87,6 @@ pub fn int8_sampled_sentiment_job_requirements(task: TaskBudget,
     if native.kv_bytes > task.max_kv_bytes || result_bytes == 0 {
         return Err(HostedError::Limits("sampled INT8 job complete KV and stored-result envelope").into());
     }
-    let sampler_bytes = json_sampling_workspace_bytes()
-        .map_err(|error| HostedError::SampledSentiment(error.into()))?;
     if sampler_bytes > work.max_sampler_bytes {
         return Err(HostedError::Limits("sampled INT8 job sampler payload").into());
     }
@@ -83,6 +110,8 @@ impl NlpEngine {
     /// job protocol. Every attempt is charged before execution and only fully
     /// validated bundles can commit. The planner's private seed, task policy,
     /// tokenizer encoding and optional prompt schedule remain fixed on resume.
+    /// An explicitly reused planner retains only the current axis's private
+    /// prompt prefix; its sample-address storage is admitted before input IO.
     #[allow(clippy::too_many_arguments)]
     pub fn job_int8_sampled_sentiment<R>(&self, model: &ResidentInt8,
         planner: Arc<Int8SampledSentimentJobPlanner>, request: SourceJobRequest,
@@ -117,9 +146,16 @@ impl NlpEngine {
     where R: BufRead + Send + 'static {
         planner.check_job_limits(request.limits).map_err(HostedError::BatchSetup)?;
         let prefill = planner.prefill_limits();
-        int8_sampled_sentiment_job_requirements(planner.task_budget(), planner.native_limits(),
+        let sampler_bytes = if planner.reuses_prefill() {
+            json_sampling_reuse_workspace_bytes(planner.sampling_options().samples)
+        } else { json_sampling_workspace_bytes() }
+            .map_err(|error| HostedError::SampledSentiment(error.into()))?;
+        if sampler_bytes != planner.sampler_workspace_bytes() {
+            return Err(HostedError::Limits("sampled INT8 job exact sampler schedule").into());
+        }
+        sampled_job_requirements(planner.task_budget(), planner.native_limits(),
             planner.preparation_requirement_bytes(), request.limits, limits,
-            request.mode.input_memory(), prefill, team.map(|(_, width)| width))?;
+            request.mode.input_memory(), prefill, team.map(|(_, width)| width), sampler_bytes)?;
         scored::run(self, model, SampledTask { planner }, request, limits,
             prefill, team, reader, cancellation)
     }
@@ -163,6 +199,14 @@ impl Int8SampledSentimentJobAdmission for CorpusAdmission<'_> {
         -> Result<(ExecutionIdentity, Self::Guard), BatchItemFailure> {
         // This guard owns the complete bundle and token/JSON staging through
         // result-spool sync and the durable journal acknowledgement.
+        self.admit_output(identity, work, kv_bytes, sampler_bytes, max_result_bytes)
+    }
+    fn admit_scheduled(&mut self, identity: &ExecutionIdentity, work: Int8Work,
+        kv_bytes: u64, sampler_bytes: u64, max_result_bytes: u64, _reuse_prefill: bool)
+        -> Result<(ExecutionIdentity, Self::Guard), BatchItemFailure> {
+        // Both schedules use this same host-owned ledger. The exact sampler
+        // payload was independently priced from the immutable factory before
+        // population IO, and retained through the physical invocation.
         self.admit_output(identity, work, kv_bytes, sampler_bytes, max_result_bytes)
     }
 }

@@ -40,9 +40,9 @@ pub(in crate::candidate_cli) struct StorageArgs {
 
 pub(in crate::candidate_cli) fn definition() -> clap::Command {
     let operation = |name: &'static str, about: &'static str| {
-        let command = StorageArgs::augment_args(super::definition_without_reuse().name(name).about(about)
+        let command = StorageArgs::augment_args(super::definition().name(name).about(about)
             .long_about("Retain complete independent INT8 score/explanation bundles for a frozen {id,text,task_args?} NDJSON population. task_args accepts axes and an optional complete tighter task budget; omitted axes selects all four dimensions. Requires --store-results, an existing protected --job-dir, original --job-id and --key-file, immutable --limits, and an explicit --seed. Every axis and sample must complete and validate before one document commits. Seed, sampler, grammar, task, encoding, tokenizer totals, per-item work/mask policy and prompt schedule must match on resume. JobLimits.max_work and attempts are lifetime allowances, including failed attempts, and never renew. CLI native/mask flags cap ONE complete document. Resume skips committed records and preserves item-addressed draws for pending records. One resident engine and optional persistent --compute-threads team serve the invocation; worker width may change on resume. --prefill-rows composes with workers and stays frozen in the recipe. Stdout is metadata only; --materialize publishes verified results only after every item commits. No automatic retry, key/directory creation, partial bundle or implicit input retention. Requires metadata-store and asupersync-runtime on Linux x86-64/AArch64.")
-            .after_help(format!("Safe-BPE per-record limits and the four --max-total-tokenizer-* invocation ceilings are authenticated and must match on resume. Failed preparation spends the same invocation ledger. A resumed invocation receives that declared tokenizer allowance while durable native/mask work and attempts remain spent. Byte fallback refuses total-tokenizer flags.\n\n{}", job_cli::INPUT_RETENTION_HELP))
+            .after_help(format!("--reuse-prefill retains only the current item's private axis prompt across its independently addressed samples. It composes with --prefill-rows, --compute-threads and --max-selected-rows, and must match on resume. Both cold native work and mask visits remain fully charged before every attempt; reuse never replenishes the durable ledger. The sample-address workspace is admitted before key, model or population IO.\n\nSafe-BPE per-record limits and the four --max-total-tokenizer-* invocation ceilings are authenticated and must match on resume. Failed preparation spends the same invocation ledger. A resumed invocation receives that declared tokenizer allowance while durable native/mask work and attempts remain spent. Byte fallback refuses total-tokenizer flags.\n\n{}", job_cli::INPUT_RETENTION_HELP))
             .mut_arg("input", |arg| arg.help("COMPLETE original NDJSON population; omit with --use-retained-input; '-' reads stdin"))
             .mut_arg("max_input_bytes", |arg| arg.help("Outer ceiling for one complete NDJSON envelope; the immutable item ceiling must fit"))
             .mut_arg("max_result_bytes", |arg| arg.help("Complete sample bundle per document; must fit JobLimits.max_result_bytes"))
@@ -136,7 +136,7 @@ impl JobArgs {
             masks: ExtractionMaskBudget { per_mask: self.sampled.masks(),
                 max_visits_per_item: self.sampled.max_mask_node_visits,
                 max_visits_per_run: job.max_work.mask_node_visits },
-            sampler_bytes: json_sampling_workspace_bytes()
+            sampler_bytes: self.sampled.sampler_bytes()
                 .map_err(|_| Failure::usage("int8_sampled_sentiment_job_sampler"))?,
             preparation_bytes })
     }

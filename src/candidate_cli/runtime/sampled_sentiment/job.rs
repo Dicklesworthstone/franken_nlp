@@ -6,7 +6,8 @@ use crate::{
     candidate_cli::{jobs::{self as job_cli, RunMode},
         sampled_sentiment::job::{Envelope, JobArgs, storage_failure}},
     hosted::corpus::jobs::{HostedJobError, JobHostLimits, SourceJobRequest,
-        Int8SampledSentimentJobRequirements, int8_sampled_sentiment_job_requirements},
+        Int8SampledSentimentJobRequirements, int8_sampled_sentiment_job_requirements,
+        int8_sampled_sentiment_job_requirements_reusing_prefill},
     jobs::{JobError, JobLimits, JobSecret, population::PopulationReadLimits,
         runner::{JobRunError, sampled_sentiment::quantized::{
             Int8SampledSentimentJobLimits, Int8SampledSentimentJobPlanner}}},
@@ -35,10 +36,15 @@ fn host_limits(args: &JobArgs, common: &CandidateArgs, limits: Limits, session: 
 fn quote(args: &JobArgs, envelope: Envelope, job: JobLimits, limits: Limits, host: JobHostLimits)
     -> Result<Int8SampledSentimentJobRequirements, Failure> {
     let prefill = args.sampled.prefill().map_err(setup_failure)?;
-    let required = int8_sampled_sentiment_job_requirements(envelope.task, native_limits(envelope, job),
-        envelope.preparation_bytes, job, host,
-        args.storage.input_retention.input_memory().map_err(storage_failure)?, prefill,
-        (limits.compute.threads > 1).then_some(limits.compute.threads)).map_err(failure)?;
+    let input = args.storage.input_retention.input_memory().map_err(storage_failure)?;
+    let threads = (limits.compute.threads > 1).then_some(limits.compute.threads);
+    let required = if args.sampled.reuse_prefill {
+        int8_sampled_sentiment_job_requirements_reusing_prefill(envelope.task, native_limits(envelope, job),
+            envelope.preparation_bytes, job, host, input, prefill, threads, args.sampled.samples)
+    } else {
+        int8_sampled_sentiment_job_requirements(envelope.task, native_limits(envelope, job),
+            envelope.preparation_bytes, job, host, input, prefill, threads)
+    }.map_err(failure)?;
     if required.native.kv_bytes != limits.kv_bytes || required.team_workspace_bytes != limits.compute.workspace_bytes {
         return Err(Failure::usage("int8_sampled_sentiment_job_quote_mismatch"));
     }
@@ -72,6 +78,9 @@ fn prepare(args: &JobArgs, common: &CandidateArgs, limits: Limits, job: JobLimit
     let compiler = args.sampled.configure_planner(compiler).map_err(setup_failure)?;
     let factory = Int8SampledSentimentJobPlanner::new_with_document_encoding(
         compiler, vocabulary, native_limits(envelope, job), job, totals).map_err(corpus::failure)?;
+    let factory = if args.sampled.reuse_prefill {
+        factory.with_reused_prefill().map_err(corpus::failure)?
+    } else { factory };
     let factory = match prefill {
         Some(prefill) => factory.with_layer_major_prefill(prefill).map_err(corpus::failure)?,
         None => factory,
@@ -80,6 +89,8 @@ fn prepare(args: &JobArgs, common: &CandidateArgs, limits: Limits, job: JobLimit
     let schedule = |value: Option<Int8PrefillLimits>| value.map(|p| (p.max_batch_rows, p.max_extra_scratch_bytes));
     if factory.document_encoding() != &encoding || factory.encoding_work_limits() != totals
         || factory.selected_rows() != args.sampled.selected_rows().map_err(setup_failure)?
+        || factory.reuses_prefill() != args.sampled.reuse_prefill
+        || factory.sampler_workspace_bytes() != envelope.sampler_bytes
         || factory.preparation_requirement_bytes() != envelope.preparation_bytes
         || factory.task_budget() != envelope.task
         || factory.max_result_bytes() != envelope.task.max_output_bytes.min(envelope.planning.max_result_bytes)
@@ -157,7 +168,8 @@ pub(in crate::candidate_cli) fn execute<R: Read + Send + 'static>(mode: RunMode,
         durable_unit: "complete_independent_sample_bundle",
         input_encoding: input_encoding::reported_policy(&encoding), invocation_encoding_work_limits: totals,
         compute_threads: (limits.compute.threads > 1).then_some(limits.compute.threads),
-        prefill_rows: prefill.map(|p| p.max_batch_rows), max_selected_rows: args.sampled.max_selected_rows };
+        prefill_rows: prefill.map(|p| p.max_batch_rows), max_selected_rows: args.sampled.max_selected_rows,
+        prefill_reuse_execution: args.sampled.prefill_reuse_execution() };
     // Never serialize the private recipe, seed, population or generated scores.
     publish_report(&response, output, &|| session.remaining(), &cancellation)
 }
@@ -215,6 +227,8 @@ struct Response<'a, T: Serialize> {
     prefill_rows: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_selected_rows: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prefill_reuse_execution: Option<&'static str>,
 }
 
 #[cfg(test)] mod tests;

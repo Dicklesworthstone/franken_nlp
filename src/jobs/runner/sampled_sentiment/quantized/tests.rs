@@ -504,3 +504,208 @@ fn changed_seed_refuses_retained_resume_before_tail_repair() {
     assert_eq!((done.committed, done.attempts), (2, 3));
     assert_eq!(done.reserved_work, JobWork { model: work(3), mask_node_visits: 15 });
 }
+
+fn reuse_cap(mut cap: Int8SampledSentimentJobLimits) -> Int8SampledSentimentJobLimits {
+    cap.max_sampler_bytes = json_sampling_reuse_workspace_bytes(options().samples).unwrap();
+    cap
+}
+
+#[test]
+fn reused_recipes_preserve_cold_bytes_and_authenticate_all_projection_schedule_pairs() {
+    let cap = reuse_cap(native());
+    let cold = recipe(cap);
+    let cold_bytes = canonjson::canonical_bytes(&cold).unwrap();
+    assert_eq!(cold_bytes, canonjson::canonical_bytes(&recipe(cap).with_projection(None).unwrap()).unwrap());
+    for selected in [None, Some(Int8JsonSparseLimits { max_rows_per_step: 32 })] {
+        let make = || recipe(cap).with_projection(selected).unwrap();
+        let original = make();
+        let reused = make().with_reused_prefill().unwrap();
+        reused.check_job_limits(limits(cap)).unwrap();
+        assert!(reused.reuses_prefill());
+        assert_eq!(freeze(&original).binding.compare(&freeze(&reused).binding),
+            Err(JobError::Mismatch(MismatchField::Recipe)));
+        let mut value = serde_json::to_value(&reused).unwrap();
+        value["execution"] = serde_json::json!(original.execution);
+        value["native_execution"] = serde_json::json!(original.native_execution);
+        assert_eq!(value, serde_json::to_value(&original).unwrap());
+        assert_eq!(reused.sampling, original.sampling);
+        assert_eq!(reused.job.max_work, original.job.max_work);
+        assert_eq!(reused.native.max_item_work, original.native.max_item_work);
+        assert_eq!(reused.native.max_mask_visits_per_item, original.native.max_mask_visits_per_item);
+        let prefill = Int8PrefillLimits { max_batch_rows: 4,
+            max_extra_scratch_bytes: Int8PrefillLimits::required_extra_scratch_bytes(4).unwrap() };
+        let first = make().with_prefill(prefill).unwrap().with_reused_prefill().unwrap();
+        let second = recipe(cap).with_reused_prefill().unwrap().with_projection(selected).unwrap()
+            .with_prefill(prefill).unwrap();
+        assert_eq!(canonjson::canonical_bytes(&first).unwrap(), canonjson::canonical_bytes(&second).unwrap());
+    }
+}
+
+#[test]
+fn reused_recipe_rejects_mixed_execution_profiles_and_unfunded_addresses() {
+    assert!(recipe(native()).with_reused_prefill().is_err());
+    for selected in [None, Some(Int8JsonSparseLimits { max_rows_per_step: 32 })] {
+        for field in 0..5 {
+            let mut changed = recipe(reuse_cap(native())).with_projection(selected).unwrap()
+                .with_reused_prefill().unwrap();
+            match field {
+                0 => changed.execution = if selected.is_some() { INT8_SAMPLED_SENTIMENT_SPARSE_EXECUTION }
+                    else { INT8_SAMPLED_SENTIMENT_EXECUTION },
+                1 => changed.native_execution = if selected.is_some() { INT8_JSON_SAMPLED_SPARSE_EXECUTION }
+                    else { INT8_JSON_SAMPLED_EXECUTION },
+                2 => changed.max_selected_rows = if selected.is_some() { None } else { Some(32) },
+                3 => changed.native.max_sampler_bytes -= 1,
+                _ => changed.sampling.samples += 1,
+            }
+            assert!(changed.check_job_limits(changed.job).is_err(), "field {field}");
+        }
+    }
+}
+
+#[test]
+fn actual_factory_reuse_preserves_addresses_cold_debits_and_the_existing_encoding_owner() {
+    for policy in [UntrustedEncoding::ByteFallback, compact()] {
+        for selected in [None, Some(Int8JsonSparseLimits { max_rows_per_step: 32 })] {
+            let total = (policy != UntrustedEncoding::ByteFallback).then(total);
+            let planner = Int8SampledSentimentPlanner::for_model_with_encoding(
+                &facts(), options(), task(), planning(), policy.clone()).unwrap();
+            let planner = match selected {
+                Some(selected) => planner.with_selected_rows(selected).unwrap(), None => planner,
+            };
+            let cap = reuse_cap(ample());
+            let cold = Int8SampledSentimentJobPlanner::new_with_document_encoding(
+                planner, vocabulary(), cap, limits(cap), total).unwrap();
+            let first = cold.prepare_with_control(document("stable-id"), &mut Continue).unwrap();
+            let spent = cold.encoding_work().unwrap();
+            let identity = cold.execution_identity().clone();
+            let reused = cold.with_reused_prefill().unwrap();
+            assert_eq!(reused.encoding_work().unwrap(), spent);
+            assert_eq!(reused.execution_identity(), &identity);
+            assert_eq!(reused.sampling_options(), &options());
+            assert_eq!(reused.sampler_workspace_bytes(), cap.max_sampler_bytes);
+            assert_eq!(failure(reused.verify(&first)).fault.code, BatchCode::Admission);
+            let second = reused.prepare_with_control(document("stable-id"), &mut Continue).unwrap();
+            reused.verify(&second).unwrap();
+            assert_eq!(first.execution_identity(), second.execution_identity());
+            assert_eq!(first.model_work(), second.model_work());
+            assert_eq!(first.mask_node_visits(), second.mask_node_visits());
+            assert_eq!(second.plan.reuse_sampler_requirement_bytes().unwrap(), reused.sampler_workspace_bytes());
+            assert_eq!(second.plan.selected_rows(), selected);
+            assert_eq!(second.plan.execution_version(true), reused.job_recipe().execution);
+            let other = reused.prepare_with_control(document("different-id"), &mut Continue).unwrap();
+            assert_ne!(second.execution_identity().decision_policy_digest,
+                other.execution_identity().decision_policy_digest);
+            if total.is_some() { assert!(reused.encoding_work().unwrap().pair_checks() > spent.pair_checks()); }
+        }
+    }
+}
+
+#[test]
+fn reused_factory_rejects_private_recipe_or_sampler_drift() {
+    for field in 0..3 {
+        let cap = reuse_cap(ample());
+        let planner = Int8SampledSentimentPlanner::for_model(&facts(), options(), task(), planning()).unwrap();
+        let mut factory = Int8SampledSentimentJobPlanner::new(planner, vocabulary(), cap, limits(cap))
+            .unwrap().with_reused_prefill().unwrap();
+        match field {
+            0 => factory.recipe.sampling.effective_seed[0] ^= 1,
+            1 => factory.recipe = factory.recipe.with_projection(Some(Int8JsonSparseLimits { max_rows_per_step: 32 })).unwrap(),
+            _ => factory.sampler_bytes -= 1,
+        }
+        assert!(factory.check_job_limits(limits(cap)).is_err(), "field {field}");
+        assert_eq!(failure(factory.prepare_with_control(document("refused"), &mut Continue)).fault.code,
+            BatchCode::Admission);
+    }
+}
+
+#[test]
+fn existing_admission_adapters_refuse_reuse_before_calling_the_cold_hook() {
+    struct AcceptCold { calls: usize }
+    impl Int8SampledSentimentJobAdmission for AcceptCold {
+        type Guard = ();
+        fn admit(&mut self, identity: &ExecutionIdentity, _: Int8Work, _: u64, _: u64, _: u64)
+            -> Result<(ExecutionIdentity, ()), BatchItemFailure> {
+            self.calls += 1;
+            Ok((identity.clone(), ()))
+        }
+    }
+    let mut admission = AcceptCold { calls: 0 };
+    let identity = crate::jobs::tests::identity();
+    admission.admit_scheduled(&identity, work(1), 1, native().max_sampler_bytes, 1024, false).unwrap();
+    assert_eq!(admission.calls, 1);
+    assert_eq!(failure(admission.admit_scheduled(&identity, work(1), 1,
+        reuse_cap(native()).max_sampler_bytes, 1024, true)).fault.code, BatchCode::Admission);
+    assert_eq!(admission.calls, 1);
+}
+
+#[test]
+fn reused_retained_resume_authenticates_mode_before_repair_and_keeps_full_failed_debits() {
+    for reuse in [false, true] { for selected in [None, Some(Int8JsonSparseLimits { max_rows_per_step: 32 })] {
+        let root = Root::new(); let full = Root::new(); let cap = reuse_cap(native()); let input = inputs();
+        let retention = InputRetentionLimits { max_spool_bytes: 65536 };
+        let events = Rc::new(Events::default());
+        let make = |reuse| {
+            let mut processor = Processor::new(cap, Rc::clone(&events));
+            processor.recipe = processor.recipe.with_projection(selected).unwrap();
+            if reuse { processor.recipe = processor.recipe.with_reused_prefill().unwrap(); }
+            processor
+        };
+        let mut control = CancelAfterSync(Rc::clone(&events));
+        let mut run = JobRunner::create_with_retained_inputs(&root.0, key(), JobId([9; 16]), limits(cap),
+            retention, &input, make(reuse), &mut control).unwrap();
+        assert_eq!(error(run.step(&mut control)),
+            JobRunError::Storage(JobError::Cancelled(DecodeCancellationKind::PollQuota)));
+        assert_eq!(run.progress().reserved_work, JobWork { model: work(1), mask_node_visits: 5 }); drop(run);
+        assert_eq!(error(JobRunner::resume_with_retained_inputs(&root.0, key(), JobId([9; 16]), limits(cap),
+            retention, make(!reuse), TailPolicy::DiscardUncommitted, &mut Continue)),
+            JobRunError::Storage(JobError::Mismatch(MismatchField::Recipe)));
+        assert_eq!(error(JobRunner::resume_with_retained_inputs(&root.0, key(), JobId([9; 16]), limits(cap),
+            retention, make(reuse), TailPolicy::Refuse, &mut Continue)),
+            JobRunError::Storage(JobError::UncommittedTail));
+        let mut resumed = JobRunner::resume_with_retained_inputs(&root.0, key(), JobId([9; 16]), limits(cap),
+            retention, make(reuse), TailPolicy::DiscardUncommitted, &mut Continue).unwrap();
+        let done = resumed.run(&mut Continue).unwrap();
+        assert_eq!((done.committed, done.attempts), (2, 3));
+        assert_eq!(done.reserved_work, JobWork { model: work(3), mask_node_visits: 15 });
+        resumed.verify(&mut Continue).unwrap(); resumed.materialize_ordered(&mut Continue).unwrap(); drop(resumed);
+        let executed = events.executions.get();
+        let mut complete = JobRunner::resume_with_retained_inputs(&root.0, key(), JobId([9; 16]), limits(cap),
+            retention, make(reuse), TailPolicy::Refuse, &mut Continue).unwrap();
+        assert_eq!(complete.run(&mut Continue).unwrap().reserved_work, done.reserved_work);
+        assert_eq!(events.executions.get(), executed);
+        let mut baseline = JobRunner::create(&full.0, key(), JobId([9; 16]), limits(cap), &input,
+            make(reuse), &mut Continue).unwrap();
+        baseline.run(&mut Continue).unwrap(); baseline.materialize_ordered(&mut Continue).unwrap();
+        assert_eq!(fs::read(root.0.join("materialized.ndjson")).unwrap(),
+            fs::read(full.0.join("materialized.ndjson")).unwrap());
+    } }
+}
+
+#[test]
+fn reused_failed_attempts_exhaust_each_durable_native_and_mask_axis_on_restart() {
+    for selected in [None, Some(Int8JsonSparseLimits { max_rows_per_step: 32 })] {
+        for axis in 0..6 {
+            let mut cap = reuse_cap(native()); cap.max_item_work = work(1); cap.masks.max_visits_per_item = 5;
+            if axis < 5 { *work_axis(&mut cap.max_model_work, axis) = *work_axis(&mut work(1), axis); }
+            else { cap.masks.max_visits_per_run = 5; }
+            let root = Root::new(); let input = inputs(); let events = Rc::new(Events::default());
+            let make = || {
+                let mut processor = Processor::new(cap, Rc::clone(&events));
+                processor.recipe = processor.recipe.with_projection(selected).unwrap().with_reused_prefill().unwrap();
+                processor
+            };
+            let expected = if axis % 2 == 0 { BatchCode::Execution.into() }
+                else { BatchFault::cancelled(DecodeCancellationKind::CostBudget) };
+            let mut processor = make(); processor.fail = Some(expected);
+            let mut run = JobRunner::create(&root.0, key(), JobId([9; 16]), limits(cap), &input,
+                processor, &mut Continue).unwrap();
+            assert_eq!(error(run.step(&mut Continue)), JobRunError::Processor(expected)); drop(run);
+            let mut resumed = JobRunner::resume(&root.0, key(), JobId([9; 16]), limits(cap), &input,
+                make(), TailPolicy::Refuse, &mut Continue).unwrap();
+            assert_eq!(error(resumed.step(&mut Continue)), JobRunError::Storage(JobError::WorkLimit));
+            assert_eq!(events.executions.get(), 1);
+            assert_eq!(resumed.progress().attempts, 1);
+            assert_eq!(resumed.progress().reserved_work, JobWork { model: work(1), mask_node_visits: 5 });
+        }
+    }
+}

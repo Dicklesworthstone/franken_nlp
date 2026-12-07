@@ -11,7 +11,7 @@ pub use scored::document::{int8_classification_document_job_requirements,
 mod generation;
 mod sampled_sentiment;
 pub use sampled_sentiment::{Int8SampledSentimentJobRequirements,
-    int8_sampled_sentiment_job_requirements};
+    int8_sampled_sentiment_job_requirements, int8_sampled_sentiment_job_requirements_reusing_prefill};
 pub mod semantic;
 pub mod source_semantic;
 mod source_document;

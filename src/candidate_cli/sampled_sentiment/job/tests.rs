@@ -94,6 +94,24 @@ fn missing_consent_invalid_caps_and_overflow_refuse_before_private_files_or_stre
 }
 
 #[test]
+fn reused_jobs_reject_invalid_sampler_and_prompt_capacity_before_private_io() {
+    for operation in ["start", "resume"] {
+        for flags in [
+            vec!["--reuse-prefill", "--samples", "0"],
+            vec!["--reuse-prefill", "--samples", "33"],
+            vec!["--reuse-prefill", "--prefill-rows", "0"],
+            vec!["--reuse-prefill", "--max-selected-rows", "0"],
+        ] {
+            let error = command(operation, &flags).execute_owned(NoIo, &mut NoIo).unwrap_err();
+            assert_eq!(error.exit, ErrorCode::Usage);
+        }
+        let mut requested = command(operation, &["--reuse-prefill"]);
+        requested.args.sampled.memory_mib = 1;
+        assert_eq!(requested.execute_owned(NoIo, &mut NoIo).unwrap_err().exit, ErrorCode::Usage);
+    }
+}
+
+#[test]
 fn lifetime_native_mask_input_and_result_caps_are_never_multiplied_by_item_or_attempt_count() {
     let (_, args) = arguments("start", &[]);
     let (_, limits) = args.validate().unwrap();

@@ -5,6 +5,7 @@ use crate::{
     candidate_cli::sampled_sentiment::job::tests::{arguments, lifetime, NoIo},
     hosted::RunStop,
     jobs::{JobId, JobProgress},
+    native_engine::constrained_int8::json_sampling_reuse_workspace_bytes,
 };
 
 fn facts() -> ArtifactIdentity {
@@ -44,7 +45,7 @@ fn parsed_seed_caps_tokenizer_totals_and_prompt_policy_reach_the_authenticated_f
     for flags in [
         vec!["--seed", other_seed.as_str()], vec!["--samples", "3"], vec!["--top-k", "7"],
         vec!["--max-forward-positions", "65536"], vec!["--max-mask-node-visits", "16000000000"],
-        vec!["--prefill-rows", "4"], vec!["--max-selected-rows", "4096"],
+        vec!["--prefill-rows", "4"], vec!["--max-selected-rows", "4096"], vec!["--reuse-prefill"],
     ] {
         let changed = configured(&flags, job, Arc::clone(&vocabulary));
         assert_ne!(canonjson::canonical_bytes(changed.job_recipe()).unwrap(), original);
@@ -71,7 +72,9 @@ fn parsed_seed_caps_tokenizer_totals_and_prompt_policy_reach_the_authenticated_f
 
 #[test]
 fn shared_quote_prices_original_and_retained_populations_at_the_exact_memory_boundary() {
-    for scheduling in [vec![], vec!["--compute-threads", "4", "--prefill-rows", "4"]] {
+    for scheduling in [vec![], vec!["--compute-threads", "4", "--prefill-rows", "4"],
+        vec!["--reuse-prefill"],
+        vec!["--reuse-prefill", "--compute-threads", "4", "--prefill-rows", "4", "--max-selected-rows", "4096"]] {
         for retained in [false, true] {
             for compact in [false, true] {
                 let mut flags = scheduling.clone();
@@ -101,6 +104,47 @@ fn shared_quote_prices_original_and_retained_populations_at_the_exact_memory_bou
                 assert!(quote(&args, envelope, job, limits, overflow).is_err());
             }
         }
+    }
+}
+
+#[test]
+fn reused_factory_binds_both_execution_tags_and_keeps_full_lifetime_charges() {
+    use crate::tasks::sentiment::sampled::quantized::{
+        INT8_SAMPLED_SENTIMENT_REUSED_PREFILL_EXECUTION,
+        INT8_SAMPLED_SENTIMENT_SPARSE_REUSED_PREFILL_EXECUTION,
+    };
+    let (_, args) = arguments("start", &[]);
+    let (_, limits) = args.validate().unwrap();
+    let job = lifetime(&args, limits);
+    let vocabulary = Arc::new(SampledSentimentVocabulary::pinned().unwrap());
+    for selected in [false, true] {
+        let mut flags = vec!["--reuse-prefill", "--prefill-rows", "4"];
+        if selected { flags.extend(["--max-selected-rows", "4096"]); }
+        let factory = configured(&flags, job, Arc::clone(&vocabulary));
+        assert!(factory.reuses_prefill());
+        assert_eq!(factory.sampler_workspace_bytes(),
+            json_sampling_reuse_workspace_bytes(factory.sampling_options().samples).unwrap());
+        let canonical = canonjson::canonical_bytes(factory.job_recipe()).unwrap();
+        let recipe: serde_json::Value = serde_json::from_slice(&canonical).unwrap();
+        assert_eq!(recipe["execution"], if selected {
+            INT8_SAMPLED_SENTIMENT_SPARSE_REUSED_PREFILL_EXECUTION
+        } else { INT8_SAMPLED_SENTIMENT_REUSED_PREFILL_EXECUTION });
+        assert!(recipe["native_execution"].as_str().unwrap().contains("reused"));
+        for width in ["2", "4"] {
+            let mut threaded = flags.clone();
+            threaded.extend(["--compute-threads", width]);
+            let changed = configured(&threaded, job, Arc::clone(&vocabulary));
+            assert_eq!(canonjson::canonical_bytes(changed.job_recipe()).unwrap(), canonical);
+            assert_eq!(changed.native_limits().max_model_work, job.max_work.model);
+            assert_eq!(changed.native_limits().masks.max_visits_per_run, job.max_work.mask_node_visits);
+        }
+        let (_, reused_args) = arguments("resume", &flags);
+        let (common, reused_limits) = reused_args.validate().unwrap();
+        let mut envelope = reused_args.lifetime_limits(reused_limits, job).unwrap();
+        let host = quoted_host(&reused_args, &common, reused_limits);
+        envelope.sampler_bytes -= 1;
+        assert!(quote(&reused_args, envelope, job, reused_limits, host).is_err(),
+            "a stale cold quote must not authorize the reused sample-address payload");
     }
 }
 
@@ -166,11 +210,16 @@ fn metadata_publication_contains_no_private_bundle_and_preserves_stops_from_io_c
     let progress = JobProgress { job_id: id, items: 2, committed: 2, attempts: 3,
         reserved_work: job.max_work, spool_bytes: 4096, materialized: true };
     let report = owned_jobs::progress_report(progress, id, job, true, RunMode::Start, "sentiment-sampled").unwrap();
-    let response = Response { response: &report, protocol: "fnlp-candidate-int8-sentiment-sampled-job-v1",
+    let mut response = Response { response: &report, protocol: "fnlp-candidate-int8-sentiment-sampled-job-v1",
         durable_unit: "complete_independent_sample_bundle", input_encoding: None,
         invocation_encoding_work_limits: None, compute_threads: None, prefill_rows: None,
-        max_selected_rows: None };
+        max_selected_rows: None, prefill_reuse_execution: None };
     let encoded = serde_json::to_string(&response).unwrap();
+    assert!(!encoded.contains("prefill_reuse_execution"));
+    response.prefill_reuse_execution = Some(crate::tasks::sentiment::sampled::quantized::
+        INT8_SAMPLED_SENTIMENT_REUSED_PREFILL_EXECUTION);
+    let encoded = serde_json::to_string(&response).unwrap();
+    assert!(encoded.contains("prefill_reuse_execution"));
     for private in ["effective_seed", "sampling", "dimensions", "justification", "task_args", "source_text"] {
         assert!(!encoded.contains(private));
     }

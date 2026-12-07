@@ -17,8 +17,9 @@ use crate::{
     jobs::{JobLimits, JobWork, manifest::bounded_json, runner::DurableBatchProcessor},
     native_engine::{constrained::JsonWorkBudget,
         constrained_int8::{self, Int8JsonBudget, Int8JsonError, INT8_JSON_SAMPLED_EXECUTION,
-            INT8_JSON_SAMPLED_SPARSE_EXECUTION, sparse::Int8JsonSparseLimits,
-            JSON_SAMPLER_VERSION, json_sampling_workspace_bytes},
+            INT8_JSON_SAMPLED_REUSED_PREFILL_EXECUTION, INT8_JSON_SAMPLED_SPARSE_EXECUTION,
+            INT8_JSON_SAMPLED_SPARSE_REUSED_PREFILL_EXECUTION, sparse::Int8JsonSparseLimits,
+            JSON_SAMPLER_VERSION, json_sampling_workspace_bytes, json_sampling_reuse_workspace_bytes},
         decode::DecodeStepControl, portable_int8::ProjectionWork,
         strict_int8::{Int8MemoryRequirement, Int8RunBudget, Int8Work, StrictInt8Engine, STRICT_INT8_PROFILE,
             prefill::{Int8PrefillLimits, LAYER_MAJOR_PREFILL_VERSION}}},
@@ -28,7 +29,8 @@ use crate::{
         SAMPLED_SENTIMENT_ITEM_ADDRESS_VERSION, SAMPLED_SENTIMENT_PROMPT_VERSION,
         quantized::{Int8SampledSentimentError, Int8SampledSentimentPlanner, Int8SampledSentimentRun,
             PreparedInt8SampledSentiment, INT8_SAMPLED_SENTIMENT_EXECUTION,
-            INT8_SAMPLED_SENTIMENT_SPARSE_EXECUTION, check_model}}}},
+            INT8_SAMPLED_SENTIMENT_REUSED_PREFILL_EXECUTION, INT8_SAMPLED_SENTIMENT_SPARSE_EXECUTION,
+            INT8_SAMPLED_SENTIMENT_SPARSE_REUSED_PREFILL_EXECUTION, check_model}}}},
     tokenizer::untrusted::{SafeBpeWork, SafeBpeWorkLimits, UntrustedEncoding},
 };
 
@@ -147,14 +149,43 @@ impl Int8SampledSentimentJobRecipe {
         Ok(self)
     }
     fn with_projection(mut self, selected: Option<Int8JsonSparseLimits>) -> Result<Self, BatchFault> {
+        self.check_job_limits(self.job)?;
         if let Some(limits) = selected {
             self.max_selected_rows = Some(limits.validate().map_err(|_| BatchCode::InvalidLimits)?);
-            self.execution = INT8_SAMPLED_SENTIMENT_SPARSE_EXECUTION;
-            self.native_execution = INT8_JSON_SAMPLED_SPARSE_EXECUTION;
+            let reuse = self.reuses_prefill();
+            self.execution = if reuse { INT8_SAMPLED_SENTIMENT_SPARSE_REUSED_PREFILL_EXECUTION }
+                else { INT8_SAMPLED_SENTIMENT_SPARSE_EXECUTION };
+            self.native_execution = if reuse { INT8_JSON_SAMPLED_SPARSE_REUSED_PREFILL_EXECUTION }
+                else { INT8_JSON_SAMPLED_SPARSE_EXECUTION };
         }
         self.check_job_limits(self.job)?;
         bounded_json(&self, SAMPLED_SENTIMENT_JOB_RECIPE_BYTES).map_err(|_| BatchCode::InvalidLimits)?;
         Ok(self)
+    }
+    fn with_reused_prefill(mut self) -> Result<Self, BatchFault> {
+        self.check_job_limits(self.job)?;
+        // Bind the explicit physical policy through existing fields. A cold
+        // job keeps its exact canonical recipe and cannot resume into reuse.
+        (self.execution, self.native_execution) = match self.max_selected_rows {
+            Some(_) => (INT8_SAMPLED_SENTIMENT_SPARSE_REUSED_PREFILL_EXECUTION,
+                INT8_JSON_SAMPLED_SPARSE_REUSED_PREFILL_EXECUTION),
+            None => (INT8_SAMPLED_SENTIMENT_REUSED_PREFILL_EXECUTION,
+                INT8_JSON_SAMPLED_REUSED_PREFILL_EXECUTION),
+        };
+        self.check_job_limits(self.job)?;
+        bounded_json(&self, SAMPLED_SENTIMENT_JOB_RECIPE_BYTES).map_err(|_| BatchCode::InvalidLimits)?;
+        Ok(self)
+    }
+    fn reuses_prefill(&self) -> bool {
+        matches!(self.execution, INT8_SAMPLED_SENTIMENT_REUSED_PREFILL_EXECUTION
+            | INT8_SAMPLED_SENTIMENT_SPARSE_REUSED_PREFILL_EXECUTION)
+    }
+    fn sampler_requirement_bytes(&self) -> Result<u64, BatchFault> {
+        if self.reuses_prefill() {
+            json_sampling_reuse_workspace_bytes(self.sampling.samples).map_err(|_| BatchCode::InvalidLimits.into())
+        } else {
+            json_sampling_workspace_bytes().map_err(|_| BatchCode::InvalidLimits.into())
+        }
     }
     fn prefill_limits(&self) -> Option<Int8PrefillLimits> {
         self.prefill.as_ref().map(|prefill| Int8PrefillLimits {
@@ -165,18 +196,23 @@ impl Int8SampledSentimentJobRecipe {
     }
     fn check_job_limits(&self, limits: JobLimits) -> Result<(), BatchFault> {
         limits.validate().map_err(|_| BatchCode::InvalidLimits)?;
-        let (execution, native) = match self.max_selected_rows {
-            Some(max_rows_per_step) => {
-                Int8JsonSparseLimits { max_rows_per_step }.validate().map_err(|_| BatchCode::InvalidLimits)?;
-                (INT8_SAMPLED_SENTIMENT_SPARSE_EXECUTION, INT8_JSON_SAMPLED_SPARSE_EXECUTION)
-            }
-            None => (INT8_SAMPLED_SENTIMENT_EXECUTION, INT8_JSON_SAMPLED_EXECUTION),
+        if let Some(max_rows_per_step) = self.max_selected_rows {
+            Int8JsonSparseLimits { max_rows_per_step }.validate().map_err(|_| BatchCode::InvalidLimits)?;
+        }
+        let (execution, native) = match (self.max_selected_rows.is_some(), self.reuses_prefill()) {
+            (false, false) => (INT8_SAMPLED_SENTIMENT_EXECUTION, INT8_JSON_SAMPLED_EXECUTION),
+            (false, true) => (INT8_SAMPLED_SENTIMENT_REUSED_PREFILL_EXECUTION,
+                INT8_JSON_SAMPLED_REUSED_PREFILL_EXECUTION),
+            (true, false) => (INT8_SAMPLED_SENTIMENT_SPARSE_EXECUTION, INT8_JSON_SAMPLED_SPARSE_EXECUTION),
+            (true, true) => (INT8_SAMPLED_SENTIMENT_SPARSE_REUSED_PREFILL_EXECUTION,
+                INT8_JSON_SAMPLED_SPARSE_REUSED_PREFILL_EXECUTION),
         };
         if limits != self.job || limits.max_id_bytes > 256
             || self.planning.max_input_bytes > limits.max_input_bytes_per_item
             || limits.max_work != (JobWork { model: self.native.max_model_work,
                 mask_node_visits: self.native.max_mask_visits_per_run })
             || self.max_result_bytes() > limits.max_result_bytes as u64
+            || self.sampler_requirement_bytes()? > self.native.max_sampler_bytes
             || self.execution != execution || self.native_execution != native {
             return Err(BatchCode::InvalidLimits.into());
         }
@@ -230,11 +266,25 @@ impl Int8SampledSentimentJobPlanner {
         self.recipe = self.recipe.with_prefill(limits)?;
         Ok(self)
     }
+    /// Freeze per-axis prompt reuse before opening durable state. The full
+    /// cold work/mask allowance still debits every attempt, including failed
+    /// attempts and retries after authenticated restart. Prefixes never span
+    /// different axes or documents, and sample addresses remain unchanged.
+    pub fn with_reused_prefill(mut self) -> Result<Self, BatchFault> {
+        self.recipe = self.recipe.with_reused_prefill()?;
+        self.sampler_bytes = self.recipe.sampler_requirement_bytes()?;
+        // An item prepared under a different execution mode has no authority
+        // in the new factory, even though its semantic draw keys are equal.
+        self.seal = Arc::new(());
+        Ok(self)
+    }
     pub fn execution_identity(&self) -> &ExecutionIdentity { self.planner.execution_identity() }
     pub fn task_budget(&self) -> TaskBudget { self.planner.task_budget() }
     pub fn native_limits(&self) -> Int8SampledSentimentJobLimits { self.native }
     pub fn planning_limits(&self) -> SampledSentimentLimits { self.planner.limits() }
+    pub fn sampling_options(&self) -> &SampledSentimentOptions { self.planner.sampling_options() }
     pub fn selected_rows(&self) -> Option<Int8JsonSparseLimits> { self.planner.selected_rows() }
+    pub fn reuses_prefill(&self) -> bool { self.recipe.reuses_prefill() }
     pub fn document_encoding(&self) -> &UntrustedEncoding { self.planner.input_encoding() }
     pub fn encoding_work_limits(&self) -> Option<SafeBpeWorkLimits> { self.encoding.limits }
     pub fn encoding_work(&self) -> Result<SafeBpeWork, BatchFault> { self.encoding.work() }
@@ -246,7 +296,13 @@ impl Int8SampledSentimentJobPlanner {
     /// Private configuration for the owned job's keyed commitment only.
     pub fn job_recipe(&self) -> &Int8SampledSentimentJobRecipe { &self.recipe }
     pub fn check_job_limits(&self, limits: JobLimits) -> Result<(), BatchFault> {
-        self.recipe.check_job_limits(limits)
+        self.recipe.check_job_limits(limits)?;
+        if self.recipe.max_selected_rows != self.selected_rows().map(|selected| selected.max_rows_per_step)
+            || self.recipe.sampling != *self.sampling_options()
+            || self.sampler_bytes != self.recipe.sampler_requirement_bytes()? {
+            return Err(BatchCode::Admission.into());
+        }
+        Ok(())
     }
 
     /// Model-free preparation preserves stable item addressing and the actual
@@ -255,6 +311,7 @@ impl Int8SampledSentimentJobPlanner {
         document: BatchDocument<SampledSentimentBatchArgs>, control: &mut C)
         -> Result<PreparedInt8SampledSentimentJob, BatchItemFailure> {
         checkpoint(control)?;
+        self.check_job_limits(self.job_limits()).map_err(BatchItemFailure::fatal)?;
         let args = document.task_args.unwrap_or_default();
         let request = SentimentRequest { document: document.text, axes: args.axes,
             budget: args.budget.unwrap_or(self.task_budget()) };
@@ -278,7 +335,14 @@ impl Int8SampledSentimentJobPlanner {
             encoding: Arc::clone(&self.encoding) })
     }
     fn verify(&self, prepared: &PreparedInt8SampledSentimentJob) -> Result<(), BatchItemFailure> {
-        if !Arc::ptr_eq(&self.seal, &prepared.seal) {
+        self.check_job_limits(self.job_limits()).map_err(BatchItemFailure::fatal)?;
+        if !Arc::ptr_eq(&self.seal, &prepared.seal)
+            || prepared.plan.selected_rows() != self.selected_rows()
+            || prepared.plan.execution_version(self.reuses_prefill()) != self.recipe.execution {
+            return Err(BatchItemFailure::fatal(BatchCode::Admission));
+        }
+        if self.reuses_prefill()
+            && prepared.plan.reuse_sampler_requirement_bytes().map_err(task_failure)? != self.sampler_bytes {
             return Err(BatchItemFailure::fatal(BatchCode::Admission));
         }
         self.encoding.verify(&prepared.encoding)
@@ -305,6 +369,16 @@ pub trait Int8SampledSentimentJobAdmission {
     fn admit(&mut self, identity: &ExecutionIdentity, work: Int8Work, kv_bytes: u64,
         sampler_bytes: u64, max_result_bytes: u64)
         -> Result<(ExecutionIdentity, Self::Guard), BatchItemFailure>;
+    /// Reuse adds retained sample addresses to the simultaneous sampler
+    /// payload. Existing admission adapters must explicitly support that
+    /// schedule before a reused job can enter native execution.
+    #[allow(clippy::too_many_arguments)]
+    fn admit_scheduled(&mut self, identity: &ExecutionIdentity, work: Int8Work, kv_bytes: u64,
+        sampler_bytes: u64, max_result_bytes: u64, reuse_prefill: bool)
+        -> Result<(ExecutionIdentity, Self::Guard), BatchItemFailure> {
+        if reuse_prefill { return Err(BatchItemFailure::fatal(BatchCode::Admission)); }
+        self.admit(identity, work, kv_bytes, sampler_bytes, max_result_bytes)
+    }
 }
 
 pub struct Int8SampledSentimentJobProcessor<'e, 'w, A: Int8SampledSentimentJobAdmission> {
@@ -403,18 +477,23 @@ impl<A: Int8SampledSentimentJobAdmission> BatchProcessor for Int8SampledSentimen
             self.run.charge(prepared.model_work(), prepared.masks, context)?;
             checkpoint(control)?;
             let plan = &prepared.plan;
-            let (identity, guard) = self.admission.admit(plan.execution_identity(), plan.planned_work(),
-                self.kv_bytes, self.factory.sampler_bytes, plan.max_result_bytes())?;
+            let reuse_prefill = self.factory.reuses_prefill();
+            let (identity, guard) = self.admission.admit_scheduled(plan.execution_identity(), plan.planned_work(),
+                self.kv_bytes, self.factory.sampler_bytes, plan.max_result_bytes(), reuse_prefill)?;
             plan.verify_identity(&identity).map_err(task_failure)?;
             checkpoint(control)?;
             let budget = native_budget(plan.planned_work(), self.kv_bytes, prepared.masks, self.factory.native);
-            let run = match self.factory.prefill_limits() {
+            let run = if reuse_prefill {
+                plan.execute_reusing_prefill_with_control(self.engine, &identity,
+                    &self.factory.vocabulary, budget, self.factory.native.max_sampler_bytes,
+                    self.factory.prefill_limits(), control)
+            } else { match self.factory.prefill_limits() {
                 Some(prefill) => plan.execute_layer_major_with_control(self.engine, &identity,
                     &self.factory.vocabulary, budget, self.factory.native.max_sampler_bytes, prefill, control),
                 None => plan.execute_with_control(self.engine, &identity, &self.factory.vocabulary,
                     budget, self.factory.native.max_sampler_bytes, control),
-            }.map_err(task_failure)?;
-            if !valid_result(plan, &run, prepared.masks) {
+            } }.map_err(task_failure)?;
+            if !valid_result(plan, &run, prepared.masks, reuse_prefill) {
                 return Err(BatchItemFailure::fatal(BatchCode::InvalidExecution));
             }
             checkpoint(control)?;
@@ -445,9 +524,10 @@ fn native_budget(work: Int8Work, kv_bytes: u64, masks: u64,
         max_forward_positions: work.forward_positions, max_projected_logits: work.projected_logits,
         max_kv_bytes: kv_bytes, mask_limits: limits.masks.per_mask, max_total_mask_node_visits: masks } }
 }
-fn valid_result(plan: &PreparedInt8SampledSentiment, run: &Int8SampledSentimentRun, masks: u64) -> bool {
+fn valid_result(plan: &PreparedInt8SampledSentiment, run: &Int8SampledSentimentRun, masks: u64,
+    reuse_prefill: bool) -> bool {
     let samples = run.dimensions.iter().try_fold(0_usize, |n, axis| n.checked_add(axis.samples.len()));
-    run.schema_version == 1 && run.execution == plan.execution_version(false)
+    run.schema_version == 1 && run.execution == plan.execution_version(reuse_prefill)
         && run.task_spec == "sentiment-v1" && run.sampler_version == JSON_SAMPLER_VERSION
         && run.prompt_template_sha256 == plan.execution_identity().template_digest
         && run.numerics_profile == STRICT_INT8_PROFILE

@@ -2277,6 +2277,10 @@ grammar, encoding, prefill and work policy; skips committed records on resume;
 and keeps failed-attempt charges across interruptions. Explicit input spooling
 allows authenticated replay without reopening the original population.
 One resident model and an optional persistent INT8 team serve pending records.
+Explicit `--reuse-prefill` reuses each current item's private axis prompt across
+independent samples and composes with bounded prompt prefill and selected legal
+rows. Repeat that flag on resume: the authenticated recipe binds the schedule,
+and every attempt still charges its full cold native and mask allowance.
 Stdout is metadata only; result retention and ordered materialization are explicit.
 See [durable sampled populations](docs/native-sampled-sentiment-int8.md#durable-sampled-populations)
 for setup, privacy, limits and APIs. Executable and real-model qualification

@@ -88,9 +88,23 @@ fn retained_document_jobs_reject_unwired_prefill_reuse() {
 }
 
 #[test]
-fn durable_job_rejects_reuse_until_its_recipe_supports_that_schedule() {
-    let failure = super::super::job::definition()
-        .try_get_matches_from(["sentiment-sampled-job", "start", "--reuse-prefill"])
-        .unwrap_err();
-    assert_eq!(failure.kind(), clap::error::ErrorKind::UnknownArgument);
+fn durable_job_admits_reuse_without_renewing_native_or_mask_work() {
+    use super::super::job::tests::{arguments, lifetime};
+    for operation in ["start", "resume"] {
+        let (_, cold) = arguments(operation, &["--samples", "32"]);
+        let (_, reused) = arguments(operation, &["--samples", "32", "--reuse-prefill",
+            "--prefill-rows", "4", "--compute-threads", "4"]);
+        let (_, cold_limits) = cold.validate().unwrap();
+        let (_, reuse_limits) = reused.validate().unwrap();
+        let job = lifetime(&cold, cold_limits);
+        let baseline = cold.lifetime_limits(cold_limits, job).unwrap();
+        let envelope = reused.lifetime_limits(reuse_limits, job).unwrap();
+        assert_eq!(envelope.task, baseline.task);
+        assert_eq!(envelope.max_item_work, baseline.max_item_work);
+        assert_eq!(envelope.masks.max_visits_per_item, baseline.masks.max_visits_per_item);
+        assert_eq!(envelope.masks.max_visits_per_run, job.max_work.mask_node_visits);
+        assert_eq!(envelope.sampler_bytes, json_sampling_reuse_workspace_bytes(32).unwrap());
+        assert!(envelope.sampler_bytes > baseline.sampler_bytes);
+        assert!(reused.sampled.reuse_prefill);
+    }
 }

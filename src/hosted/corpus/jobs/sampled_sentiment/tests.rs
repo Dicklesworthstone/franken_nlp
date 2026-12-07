@@ -89,6 +89,80 @@ fn sampler_cap_does_not_invent_an_allocation_or_discount_the_actual_payload() {
 }
 
 #[test]
+fn reused_job_quotes_retain_sample_addresses_with_every_physical_owner() {
+    let original_work = native();
+    let ordinary_sampler = json_sampling_workspace_bytes().unwrap();
+    for samples in [1_usize, 3, 32] {
+        let expected_extra = (samples as u64)
+            * std::mem::size_of::<crate::native_engine::constrained_int8::Int8JsonSamplingOptions>() as u64;
+        let mut work = original_work;
+        work.max_sampler_bytes = ordinary_sampler + expected_extra;
+        for input in [JobInputMemory::CompletePopulation, JobInputMemory::RetainedRecord] {
+            for (prompt, width) in [(None, None), (Some(prefill(4)), None),
+                (None, Some(3)), (Some(prefill(4)), Some(3))] {
+                let cold = quote(host(), task(), work, job(), input, prompt, width).unwrap();
+                let reused = int8_sampled_sentiment_job_requirements_reusing_prefill(
+                    task(), work, 32 << 20, job(), host(), input, prompt, width, samples).unwrap();
+                assert_eq!(reused.native, cold.native);
+                assert_eq!(reused.input_bytes, cold.input_bytes);
+                assert_eq!(reused.output_reservation_bytes, cold.output_reservation_bytes);
+                assert_eq!(reused.team_workspace_bytes, cold.team_workspace_bytes);
+                assert_eq!(reused.workspace_bytes, cold.workspace_bytes + expected_extra);
+                assert_eq!(reused.total_bytes().unwrap(), cold.total_bytes().unwrap() + expected_extra);
+                // Neither physical schedule changes the same lifetime ledger.
+                assert_eq!(job().max_work.model, work.max_model_work);
+                assert_eq!(job().max_work.mask_node_visits, work.masks.max_visits_per_run);
+            }
+        }
+    }
+}
+
+#[test]
+fn reused_job_quote_checks_exact_address_storage_and_bounded_sample_count() {
+    let mut work = native();
+    let input = JobInputMemory::RetainedRecord;
+    work.max_sampler_bytes = json_sampling_reuse_workspace_bytes(3).unwrap();
+    let exact = int8_sampled_sentiment_job_requirements_reusing_prefill(task(), work,
+        32 << 20, job(), host(), input, Some(prefill(4)), Some(3), 3).unwrap();
+    let mut generous = work;
+    generous.max_sampler_bytes = u64::MAX;
+    assert_eq!(exact, int8_sampled_sentiment_job_requirements_reusing_prefill(task(), generous,
+        32 << 20, job(), host(), input, Some(prefill(4)), Some(3), 3).unwrap());
+    work.max_sampler_bytes -= 1;
+    // The ordinary sampler still fits, but the last address byte does not.
+    assert!(quote(host(), task(), work, job(), input, None, None).is_ok());
+    assert!(int8_sampled_sentiment_job_requirements_reusing_prefill(task(), work,
+        32 << 20, job(), host(), input, None, None, 3).is_err());
+    for samples in [0_usize, 33, usize::MAX] {
+        assert!(int8_sampled_sentiment_job_requirements_reusing_prefill(task(), generous,
+            32 << 20, job(), host(), input, None, None, samples).is_err());
+    }
+}
+
+#[test]
+fn reused_job_quote_never_discounted_durable_work_or_required_storage() {
+    let mut work = native();
+    work.max_sampler_bytes = json_sampling_reuse_workspace_bytes(3).unwrap();
+    let input = JobInputMemory::CompletePopulation;
+    let mut changed = job();
+    changed.max_work.model.forward_positions -= 1;
+    assert!(int8_sampled_sentiment_job_requirements_reusing_prefill(task(), work,
+        32 << 20, changed, host(), input, None, None, 3).is_err());
+    let mut changed = job();
+    changed.max_work.mask_node_visits -= 1;
+    assert!(int8_sampled_sentiment_job_requirements_reusing_prefill(task(), work,
+        32 << 20, changed, host(), input, None, None, 3).is_err());
+    let mut short = host();
+    short.preparation_reserve_bytes = (32 << 20) - 1;
+    assert!(int8_sampled_sentiment_job_requirements_reusing_prefill(task(), work,
+        32 << 20, job(), short, input, None, None, 3).is_err());
+    let mut overflow = host();
+    overflow.native.allocator_reserve_bytes = u64::MAX;
+    assert!(int8_sampled_sentiment_job_requirements_reusing_prefill(task(), work,
+        32 << 20, job(), overflow, input, None, None, 3).is_err());
+}
+
+#[test]
 fn lifetime_work_preparation_full_kv_and_output_are_checked_before_input() {
     let original = host(); let task = task(); let work = native(); let job = job();
     let input = JobInputMemory::CompletePopulation;
