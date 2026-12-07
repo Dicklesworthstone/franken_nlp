@@ -112,6 +112,58 @@ the candidate source CLI explicitly prices both coexisting owners. The result
 type is `HostedInt8TeamResult<Int8SourceTaskRun>` and its guarded output remains
 charged until the caller has finished delivery.
 
+### Finite structured cohorts
+
+Finite collections of prepared extraction and source tasks can share one
+persistent projection team. Each plan occupies an independent causal row,
+keeps its original grammar and source identity, and runs its original semantic
+finalizer.
+
+| Prepared collection | Coordinator method | Persistent-team method |
+|---|---|---|
+| Schema extraction | `execute_int8_extract_cohort` | `execute_int8_extract_cohort_with_threads` |
+| NER, keyphrases, summaries and passage QA | `execute_int8_source_cohort` | `execute_int8_source_cohort_with_threads` |
+
+Both team methods take the resident model, an owned vector of prepared plans,
+an `Arc<ExtractionVocabulary>`, `SourceLimits`, the complete result byte cap,
+an explicit `Int8Kernel`, the compute width and cancellation token, in that
+order. They return `HostedInt8TeamResult<Int8ExtractCohortRun>` or
+`HostedInt8TeamResult<Int8SourceCohortRun>`. Source cohorts can mix the existing
+source-task kinds. Every plan must use the explicitly selected-row policy and
+bind the admitted resident artifact; the host never repairs a foreign plan.
+
+The collection must contain 1 through 64 rows. `compute_threads` is 2 through
+64 including the coordinator, independently of row count, and must fit the
+installed child envelope. Worker buffers are priced for the actual number of
+resident rows using
+`int8_chat_prefill_team_workspace_bytes(compute_threads, prepared.len())`.
+This common quote prices numerical row capacity; these structured entrypoints
+do not expose a packed prompt-prefill schedule.
+
+`SourceLimits.native.context_tokens` and `max_mask_node_visits` remain
+per-row ceilings. Admission sums all five native work axes, checks every
+row's original KV authority and requires the complete result cap to cover all
+original row result caps plus collection framing. The preparation reserve
+covers the aggregate retained plans, vocabulary and variable grammar/source
+state. Both coordinator and team methods additionally charge the **actual
+transferred vector capacity**, context bookkeeping, token/cursor/mask storage
+and simultaneous result/finalizer staging. Spare vector capacity is not free,
+and optional worker memory supplements the native and result reservations.
+
+The original vector, vocabulary, pending or committed native claims, output
+reservation and lease remain in the outer owner through physical worker join.
+The native engine releases its borrowed team before the compute receipt and
+guarded result are formed. The complete collection returns only after every
+row validates and the team joins; a failed later row or cancellation returns
+no partial collection. Keep the returned result guard alive through the
+embedding application's serialization, write and flush.
+
+Seven added regression definitions cover transferred capacity, additional
+workspace and overflow, worker row admission, late invalid rows, all eleven
+cancellation causes, and owned input/result type contracts. Compilation,
+executable tests, native parity, physical-drain qualification and performance
+remain pending the controller-selected production DSR and model gates.
+
 ## Resource accounting
 
 The loader reserves before constructing its tokenizer or materialized weights.

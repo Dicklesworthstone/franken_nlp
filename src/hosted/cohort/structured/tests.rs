@@ -34,9 +34,9 @@ fn aggregate_work_sums_independent_attention_triangles_and_retains_all_results()
 }
 #[test]
 fn missing_extra_and_overflowing_row_prices_cannot_change_cohort_membership() {
-    assert!(price([Ok(quote(1, 10))].into_iter(), 2, limits(), 10000).is_err());
-    assert!(price([Ok(quote(1, 10)), Ok(quote(1, 10))].into_iter(), 1, limits(), 10000).is_err());
-    assert!(price([Ok(quote(1, u64::MAX))].into_iter(), 1, limits(), u64::MAX).is_err());
+    assert!(price([Ok(quote(4, 10))].into_iter(), 2, limits(), 10000).is_err());
+    assert!(price([Ok(quote(4, 10)), Ok(quote(4, 10))].into_iter(), 1, limits(), 10000).is_err());
+    assert!(price([Ok(quote(4, u64::MAX))].into_iter(), 1, limits(), u64::MAX).is_err());
 }
 #[test]
 fn mask_limits_and_each_row_budget_are_not_aggregate_allowances_in_disguise() {
@@ -61,4 +61,117 @@ fn both_closed_input_and_result_families_cross_the_owned_runtime_boundary() {
     fn send<T: Send + 'static>() {}
     send::<Input<Int8ExtractPlan>>(); send::<Input<PreparedInt8SourceTask>>();
     send::<Int8ExtractCohortRun>(); send::<Int8SourceCohortRun>();
+}
+
+#[test]
+fn actual_transferred_vector_capacity_is_charged_in_addition_to_opaque_preparation() {
+    let mut plans = Vec::<[u64; 4]>::with_capacity(73);
+    plans.resize(3, [0; 4]);
+    let compact = input_bytes::<[u64; 4]>(4096, plans.len(), plans.len()).unwrap();
+    let owned = input_bytes::<[u64; 4]>(4096, plans.capacity(), plans.len()).unwrap();
+    assert_eq!(owned - compact, ((plans.capacity() - plans.len()) * std::mem::size_of::<[u64; 4]>()) as u64);
+    assert!(compact > 4096 + 3 * std::mem::size_of::<[u64; 4]>() as u64);
+    for (preparation, capacity, count) in [(0, 3, 3), (4096, 0, 0), (4096, 2, 3),
+        (4096, 65, 65), (u64::MAX, 3, 3), (4096, usize::MAX, 3)] {
+        assert!(input_bytes::<[u64; 4]>(preparation, capacity, count).is_err());
+    }
+}
+
+#[test]
+fn structured_cursor_results_and_masks_add_to_native_and_worker_storage() {
+    let required = Int8MemoryRequirement::for_cohort(&[17, 8]).unwrap();
+    let cap = 4096 + 2 + 8000 + 10000;
+    let allocator = limits().native.allocator_reserve_bytes;
+    let native = required.rope_bytes + required.scratch_payload_bound + allocator;
+    let cursors = 6 * 64 + cap * 8 + 2 * 65536
+        + crate::native_engine::lmhead::NANBEIGE_VOCAB_SIZE.div_ceil(8) as u64;
+    let workspace = workspace_bytes(required, allocator, 2, 6, cap).unwrap();
+    assert_eq!(workspace, native + cursors);
+    for width in [2, 3, 7, 64] {
+        let workers = dispatch::int8_prefill_team_workspace_bytes(width, 2).unwrap();
+        let output = cap * 4 + 6 * 8 + 4096;
+        let input = input_bytes::<u64>(4096, 9, 2).unwrap();
+        assert_eq!(sum(&[input, required.kv_bytes, workspace, workers, output]).unwrap(),
+            input + required.kv_bytes + native + cursors + workers + output);
+        assert!(workers > 0);
+    }
+}
+
+#[test]
+fn structured_workspace_refuses_invalid_or_overflowing_whole_invocation_bounds() {
+    let required = Int8MemoryRequirement::for_cohort(&[17, 8]).unwrap();
+    let max_tokens = 2 * crate::native_engine::rope::DEFAULT_ADMITTED_CONTEXT_CAP as u64;
+    workspace_bytes(required, 4096, 2, max_tokens, 1).unwrap();
+    for (allocator, count, tokens, cap) in [(0, 2, 6, 1), (4096, 0, 6, 1),
+        (4096, 65, 6, 1), (4096, 2, 0, 1), (4096, 2, max_tokens + 1, 1),
+        (4096, 2, 6, 0), (4096, 2, 6, u64::MAX), (u64::MAX, 2, 6, 1)] {
+        assert!(workspace_bytes(required, allocator, count, tokens, cap).is_err());
+    }
+}
+
+#[test]
+fn worker_row_capacity_tracks_the_whole_cohort_independently_of_team_width() {
+    for width in [2, 3, 7, 64] {
+        let one = dispatch::int8_prefill_team_workspace_bytes(width, 1).unwrap();
+        let three = dispatch::int8_prefill_team_workspace_bytes(width, 3).unwrap();
+        let full = dispatch::int8_prefill_team_workspace_bytes(width, MAX_BATCH_ROWS).unwrap();
+        assert!(full > three && three > one);
+        assert_eq!(three, crate::hosted::int8_chat_prefill_team_workspace_bytes(width, 3).unwrap());
+        for rows in [0, MAX_BATCH_ROWS + 1, usize::MAX] {
+            assert!(dispatch::int8_prefill_team_workspace_bytes(width, rows).is_err());
+        }
+    }
+    for width in [0, 1, 65, usize::MAX] {
+        assert!(dispatch::int8_prefill_team_workspace_bytes(width, 3).is_err());
+    }
+}
+
+#[test]
+fn a_later_rows_invalid_output_or_kv_authority_rejects_the_complete_admission() {
+    for axis in 0..5 {
+        let first = quote(17, 8000);
+        let mut last = quote(8, 10000);
+        match axis {
+            0 => last.output_tokens = 0,
+            1 => last.output_tokens = 9,
+            2 => last.output_bytes = 0,
+            3 => last.max_kv_bytes -= 1,
+            _ => last.output_bytes = u64::MAX,
+        }
+        assert!(price([Ok(first), Ok(last)].into_iter(), 2, limits(), u64::MAX).is_err());
+    }
+    assert!(price([Ok(quote(17, 8000)), Err(HostedError::ModelIdentity)].into_iter(),
+        2, limits(), 30000).is_err());
+}
+
+#[test]
+fn every_original_cancellation_cause_survives_structured_admission_checkpoints() {
+    use crate::native_engine::decode::DecodeCancellationKind;
+    struct Stop(DecodeCancellationKind);
+    impl DecodeStepControl for Stop {
+        fn checkpoint(&mut self, _: usize) -> Option<DecodeCancellationKind> { Some(self.0) }
+    }
+    use DecodeCancellationKind::*;
+    for cause in [User, Timeout, Deadline, PollQuota, CostBudget, FailFast, RaceLost,
+        ParentCancelled, ResourceUnavailable, Shutdown, LinkedExit] {
+        assert!(matches!(checkpoint(&mut Stop(cause)),
+            Err(HostedError::Native(StrictInt8Error::Cancelled(original))) if original == cause));
+    }
+}
+
+#[test]
+fn both_complete_admission_owners_and_guarded_team_results_have_owned_lifetimes() {
+    fn send<T: Send + 'static>() {}
+    send::<Admission<Int8ExtractPlan>>();
+    send::<Admission<PreparedInt8SourceTask>>();
+    send::<HostedOutput<Int8ExtractCohortRun>>();
+    send::<HostedOutput<Int8SourceCohortRun>>();
+    send::<HostedInt8TeamResult<Int8ExtractCohortRun>>();
+    send::<HostedInt8TeamResult<Int8SourceCohortRun>>();
+    assert!(std::mem::needs_drop::<Admission<Int8ExtractPlan>>());
+    assert!(std::mem::needs_drop::<Admission<PreparedInt8SourceTask>>());
+    let _extract = NlpEngine::execute_int8_extract_cohort;
+    let _source = NlpEngine::execute_int8_source_cohort;
+    let _extract_team = NlpEngine::execute_int8_extract_cohort_with_threads;
+    let _source_team = NlpEngine::execute_int8_source_cohort_with_threads;
 }
