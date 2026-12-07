@@ -247,3 +247,91 @@ fn compact_encoding_adds_one_workspace_independent_of_axis_and_chunk_counts() {
     overflow.output_reservation_bytes = u64::MAX - quote.input_bytes;
     assert!(overflow.with_input_encoding(&encoding).is_err());
 }
+
+#[test]
+fn cohort_quote_prices_axes_times_chunks_and_preserves_the_complete_document_frontier() {
+    let (memory, task, planning, mapping) = fixture();
+    let serial = memory.requirements(task, planning, mapping).unwrap();
+    for chunks in [1, 2, 8] {
+        let cohort = memory.cohort_requirements(task, planning, mapping, chunks).unwrap();
+        assert_eq!(cohort.max_heads, chunks * memory.max_axes);
+        assert_eq!(cohort.memory.native.kv_bytes,
+            serial.native.kv_bytes * (chunks * memory.max_axes) as u64);
+        assert!(cohort.memory.input_bytes >= serial.input_bytes + cohort.task_workspace_bytes);
+        assert!(cohort.memory.task_workspace_bytes >= cohort.task_workspace_bytes);
+        assert!(cohort.memory.output_reservation_bytes >= 8 * mapping.max_result_bytes);
+        assert_eq!(cohort.max_cohort_output_bytes,
+            task.max_output_bytes.min(planning.max_output_bytes) * chunks as u64 + WRAPPER_BYTES);
+    }
+}
+
+#[test]
+fn cohort_task_kv_boundary_covers_all_axes_independently_of_global_window_capacity() {
+    let (memory, mut task, planning, mapping) = fixture();
+    assert!(memory.cohort_requirements(task, planning, mapping, 8).is_ok());
+    task.max_kv_bytes -= 1;
+    assert!(matches!(memory.cohort_requirements(task, planning, mapping, 8),
+        Err(Int8SentimentMapError::Admission)));
+}
+
+#[test]
+fn cohort_capacity_quote_clips_only_physical_rows_and_never_the_requested_chunk_count() {
+    let (memory, task, planning, mut mapping) = fixture();
+    mapping.chunks.max_chunks = 64;
+    let wide = memory.cohort_requirements(task, planning, mapping, 64).unwrap();
+    assert_eq!(wide.max_heads, 64);
+    assert_eq!(wide.memory.native.kv_bytes,
+        Int8MemoryRequirement::for_context(memory.context_tokens).unwrap().kv_bytes * 64);
+    assert_eq!(wide.max_cohort_output_bytes,
+        task.max_output_bytes.min(planning.max_output_bytes) * 64 + WRAPPER_BYTES);
+    for chunks in [0, 65, usize::MAX] {
+        assert!(memory.cohort_requirements(task, planning, mapping, chunks).is_err());
+    }
+    mapping.chunks.max_chunks = 1;
+    assert!(memory.cohort_requirements(task, planning, mapping, 2).is_err());
+}
+
+#[test]
+fn tight_outer_output_never_discounts_complete_chunk_result_staging() {
+    let (memory, mut task, mut planning, mut mapping) = fixture();
+    planning.max_output_bytes = 1024;
+    task.max_output_bytes = 65_536;
+    let before = memory.cohort_requirements(task, planning, mapping, 2).unwrap();
+    mapping.max_result_bytes = 1;
+    let tight = memory.cohort_requirements(task, planning, mapping, 2).unwrap();
+    assert_eq!(tight.task_workspace_bytes, before.task_workspace_bytes);
+    assert_eq!(tight.memory.input_bytes, before.memory.input_bytes);
+    task.max_output_bytes *= 2;
+    let larger_task = memory.cohort_requirements(task, planning, mapping, 2).unwrap();
+    assert_eq!(larger_task.max_cohort_output_bytes, tight.max_cohort_output_bytes);
+    assert_eq!(larger_task.task_workspace_bytes - tight.task_workspace_bytes, 8 * 2 * 65_536);
+}
+
+#[test]
+fn cohort_encoder_is_charged_once_alongside_simultaneous_native_and_output_owners() {
+    let (memory, task, planning, mapping) = fixture();
+    let policy = SafeBpeLimits { max_input_bytes: 8192, max_output_tokens: 4096,
+        max_pair_checks: 100_000, max_pair_bytes: 1_000_000 };
+    for chunks in [1, 2, 8] {
+        let byte = memory.cohort_requirements(task, planning, mapping, chunks).unwrap();
+        let compact = byte.with_input_encoding(&UntrustedEncoding::SafeBpeV1(policy)).unwrap();
+        assert_eq!(compact.memory.input_bytes - byte.memory.input_bytes,
+            policy.requirements().unwrap().workspace_bytes);
+        assert_eq!(compact.memory.native, byte.memory.native);
+        assert_eq!(compact.task_workspace_bytes, byte.task_workspace_bytes);
+        assert_eq!(compact.memory.output_reservation_bytes, byte.memory.output_reservation_bytes);
+    }
+}
+
+#[test]
+fn oversized_cohort_outputs_and_unclamped_task_staging_overflow_refuse_admission() {
+    let (memory, mut task, mut planning, mapping) = fixture();
+    task.max_output_bytes = 32 * 1024 * 1024;
+    planning.max_output_bytes = task.max_output_bytes;
+    assert!(memory.cohort_requirements(task, planning, mapping, 2).is_err());
+    // A tiny planner cap cannot conceal arithmetic overflow in the original
+    // task caps whose complete results may exist before outer refusal.
+    task.max_output_bytes = u64::MAX;
+    planning.max_output_bytes = 1024;
+    assert!(memory.cohort_requirements(task, planning, mapping, 2).is_err());
+}

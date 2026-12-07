@@ -1,9 +1,9 @@
 //! Complete native INT8 sentiment over a lossless document partition.
 //!
-//! Every chunk and independent axis is planned before any forward. One native
-//! engine reuses its KV storage, while the whole-document work allowance and
-//! tokenizer ledger never renew between chunks. The shared exact reducer keeps
-//! all local results and labels its scalar-weighted mixture explicitly.
+//! Every chunk and independent axis is planned before any forward. Serial and
+//! explicit native chunk cohorts share one whole-document work allowance and
+//! tokenizer ledger. The shared exact reducer keeps all local results and
+//! labels its scalar-weighted mixture explicitly.
 use super::*;
 use std::cell::RefCell;
 use sha2::{Digest, Sha256};
@@ -16,7 +16,10 @@ use crate::{
 };
 
 mod binding;
+mod cohort;
 pub mod memory;
+pub use cohort::{Int8SentimentMapCohortBudget, Int8SentimentMapCohortRun,
+    INT8_SENTIMENT_MAP_COHORT_EXECUTION};
 
 pub const INT8_SENTIMENT_MAP_EXECUTION: &str = "portable-int8-complete-sentiment-map-v1";
 pub const MAX_SENTIMENT_MAP_CHUNKS: usize = 256;
@@ -86,6 +89,9 @@ impl From<SentimentPlanningError> for Int8SentimentMapError {
 }
 impl From<StrictInt8Error> for Int8SentimentMapError {
     fn from(e: StrictInt8Error) -> Self { Self::Sentiment(e.into()) }
+}
+impl From<Int8ScoringError> for Int8SentimentMapError {
+    fn from(e: Int8ScoringError) -> Self { Self::Sentiment(e.into()) }
 }
 impl From<SentimentAggregationError> for Int8SentimentMapError {
     fn from(e: SentimentAggregationError) -> Self { Self::Aggregation(e) }
@@ -159,6 +165,7 @@ pub struct Int8SentimentMapPreflight {
     chunks: usize,
     heads: usize,
     work: Int8Work,
+    projection_steps: u64,
     max_retained_bytes: u64,
     max_result_bytes: u64,
     aggregation: SentimentAggregationPolicy,
@@ -305,6 +312,7 @@ impl SentimentPlanner {
             source_span: VerifiedSourceSpan { byte_start: 0, byte_end: end.byte_end,
                 scalar_start: 0, scalar_end: end.scalar_end },
             chunks: chunks.chunks().len(), heads: request.axes.len(), work: Int8Work::default(),
+            projection_steps: 0,
             max_retained_bytes: limits.max_retained_result_bytes, max_result_bytes: limits.max_result_bytes,
             aggregation: limits.aggregation, chunk_limits, tokenizer_checks: chunks.tokenizer_calls(),
             source_geometry: geometry(chunks.chunks().iter().map(|chunk| (chunk.id(), chunk.span(), chunk.tokens()))),
@@ -328,6 +336,11 @@ impl SentimentPlanner {
             }
             expected.work = expected.work.checked_add(plan.planned_work())?;
             if !fits(expected.work, limits.max_model_work) { return Err(Int8SentimentMapError::Work); }
+            for schedule in &plan.schedules {
+                expected.projection_steps = expected.projection_steps
+                    .checked_add(schedule.scoring.prefix_evaluations as u64)
+                    .ok_or(Int8SentimentMapError::Work)?;
+            }
             plans.push(plan);
         }
         expected.encoding_work = work.checked_sub(previous_work).ok_or(Int8SentimentMapError::Admission)?;

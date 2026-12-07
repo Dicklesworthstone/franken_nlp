@@ -5,7 +5,8 @@
 //! caller-owned parsing/publication and runtime cleanup are separate charges.
 use super::{Int8SentimentMapError, Int8SentimentMapLimits};
 use crate::{
-    native_engine::strict_int8::Int8MemoryRequirement,
+    native_engine::{portable_int8::batch::MAX_BATCH_ROWS,
+        strict_int8::{Int8MemoryRequirement, scoring::cohort::required_task_workspace_bytes}},
     tasks::{ir::TaskBudget, sentiment::SentimentLimits},
     tokenizer::untrusted::UntrustedEncoding,
 };
@@ -45,6 +46,28 @@ pub struct Int8SentimentMapMemoryRequirement {
     pub max_output_bytes: u64,
 }
 
+/// One simultaneous chunk window plus all complete-document owners.
+/// `memory.input_bytes` includes `task_workspace_bytes`; add it only once.
+/// Persistent worker storage and immutable weights remain separate charges.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Int8SentimentMapCohortMemoryRequirement {
+    pub memory: Int8SentimentMapMemoryRequirement,
+    /// All independent axes count toward the native 64-head capacity.
+    pub max_heads: usize,
+    pub task_workspace_bytes: u64,
+    pub max_cohort_output_bytes: u64,
+}
+
+impl Int8SentimentMapCohortMemoryRequirement {
+    pub fn with_input_encoding(
+        mut self,
+        encoding: &UntrustedEncoding,
+    ) -> Result<Self, Int8SentimentMapError> {
+        self.memory = self.memory.with_input_encoding(encoding)?;
+        Ok(self)
+    }
+}
+
 impl Int8SentimentMapMemoryRequirement {
     /// One transient encoder workspace lives beside the retained plans and
     /// is reused across all source probes and axis prompts.
@@ -77,6 +100,62 @@ impl Int8SentimentMapMemoryRequirement {
 }
 
 impl Int8SentimentMapMemoryLimits {
+    /// Price every simultaneous axis before private input/model IO. The
+    /// original task KV allowance still covers all axes of each chunk.
+    /// A clipped capacity quote never permits shrinking an actual overwide
+    /// window: exact prepared preflight rejects it before any native call.
+    pub fn cohort_requirements(
+        self,
+        task: TaskBudget,
+        planning: SentimentLimits,
+        mapping: Int8SentimentMapLimits,
+        cohort_chunks: usize,
+    ) -> Result<Int8SentimentMapCohortMemoryRequirement, Int8SentimentMapError> {
+        let mut memory = self.requirements(task, planning, mapping)?;
+        if cohort_chunks == 0 || cohort_chunks > mapping.chunks.max_chunks
+            || cohort_chunks > MAX_BATCH_ROWS
+        {
+            return Err(Int8SentimentMapError::Limits);
+        }
+        let max_heads = self.max_axes.checked_mul(cohort_chunks)
+            .ok_or(Int8SentimentMapError::Limits)?.min(MAX_BATCH_ROWS);
+        let contexts = [self.context_tokens; MAX_BATCH_ROWS];
+        memory.native = Int8MemoryRequirement::for_cohort(&contexts[..max_heads])?;
+        memory.workspace_bytes = add(&[
+            memory.native.rope_bytes, memory.native.scratch_payload_bound,
+            self.allocator_reserve_bytes,
+        ])?;
+        let per_chunk_output = task.max_output_bytes.min(planning.max_output_bytes);
+        let max_cohort_output_bytes = add(&[
+            multiply(per_chunk_output, cohort_chunks as u64)?, WRAPPER_BYTES,
+        ])?;
+        if max_cohort_output_bytes > MAX_CHUNK_OUTPUT_BYTES {
+            return Err(Int8SentimentMapError::Limits);
+        }
+        // Every original task can finish into owned output before the outer
+        // cohort cap is checked. Never clamp this staging to that final cap.
+        let complete_task_outputs = multiply(task.max_output_bytes, cohort_chunks as u64)?;
+        let task_workspace_bytes = add(&[
+            required_task_workspace_bytes(mapping.max_model_work, max_heads,
+                max_cohort_output_bytes).map_err(|error| Int8SentimentMapError::Sentiment(error.into()))?,
+            multiply(complete_task_outputs, 8)?,
+        ])?;
+        // Keep the existing scalar workspace as well: task finalizers and
+        // the complete reducer run while cohort cursor/result owners exist.
+        let additional_results = multiply(max_cohort_output_bytes
+            .checked_sub(per_chunk_output).ok_or(Int8SentimentMapError::Limits)?, 8)?;
+        memory.input_bytes = add(&[
+            memory.input_bytes, task_workspace_bytes, additional_results,
+        ])?;
+        memory.task_workspace_bytes = add(&[memory.task_workspace_bytes, task_workspace_bytes])?;
+        memory.max_output_bytes = add(&[mapping.max_result_bytes, WRAPPER_BYTES])?;
+        memory.output_reservation_bytes = add(&[multiply(memory.max_output_bytes, 8)?, WRAPPER_BYTES])?;
+        memory.checked_total()?;
+        Ok(Int8SentimentMapCohortMemoryRequirement {
+            memory, max_heads, task_workspace_bytes, max_cohort_output_bytes,
+        })
+    }
+
     /// Checked arithmetic only: no tokenizer, private source, native engine,
     /// runtime or heap-sized context vector is constructed by this method.
     pub fn requirements(

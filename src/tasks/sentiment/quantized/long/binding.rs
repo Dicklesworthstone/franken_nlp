@@ -38,6 +38,19 @@ pub(super) fn result_with_control<C: DecodeStepControl>(run: &Int8SentimentMapRu
     Ok(writer.finish())
 }
 
+/// Bind physical schedule metadata and the original private map owner.
+/// Identical public scores cannot authorize a foreign valid completion.
+pub(super) fn cohort_with_control<C: DecodeStepControl>(run: &Int8SentimentMapCohortRun,
+    cap: u64, control: &mut C) -> Result<[u8; 32], Int8SentimentMapError> {
+    let mut writer = ControlledDigest::new(b"fnlp-int8-sentiment-map-cohort-result-v1", cap, control);
+    writer.hash.update(run.output.request_binding); writer.hash.update([0]);
+    writer.hash.update(run.output.result_binding); writer.hash.update([0]);
+    writer.hash.update((run.effective_cohort_chunks() as u64).to_le_bytes()); writer.hash.update([0]);
+    writer.value(run)?;
+    writer.checkpoint()?;
+    Ok(writer.finish())
+}
+
 /// Refuse over-cap serializations before an output-sized allocation, then
 /// price the actual canonical bytes. Preserve the same caller control before
 /// and after the bounded canonicalization, including its final deadline.
