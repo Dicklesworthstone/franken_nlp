@@ -518,3 +518,27 @@ fn every_cancellation_cause_survives_inside_final_compact_question_encoding() {
         assert!(compact_work(&planner).input_bytes() > before.input_bytes());
     }
 }
+
+/// Real opaque discovery/synthesis finalizers for the consuming document-QA
+/// semantic tests. Only numerical model boundaries are scripted. Unselected
+/// source chunks abstain so the review must still inspect their original text.
+pub(crate) fn semantic_composition_fixture<C: DecodeStepControl>(
+    prepared: PreparedInt8QuestionSynthesis<'_>, no_evidence: bool, abstain: bool, control: &mut C)
+    -> Result<Int8QuestionSynthesisRun, Int8SourceMapError> {
+    let admitted = prepared.execution_identities().cloned().collect::<Vec<_>>();
+    let outputs = prepared.map.chunks.chunks().iter().zip(&prepared.map.plan_indices).filter_map(|(chunk, index)| {
+        index.map(|index| compact_answer(&prepared.map.plans[index], &[(PASSAGE_ID, chunk.text())],
+            if no_evidence || !chunk.text().contains("上海") { None } else { Some("上海") },
+            "private discovery assertion"))
+    }).collect();
+    let (map, continuation) = prepared.into_phases();
+    let discovery = map.execute_with_driver(&admitted, CompactScript { outputs })?;
+    continuation.execute(discovery, control, |plan, _| {
+        let answer = compact_answer(plan, &[("evidence_0", "上海")],
+            if abstain { None } else { Some("上海") }, "The meeting was in 上海.");
+        let work = constrained_int8::planned_work(plan.prompt_tokens(), answer.generated_token_ids.len())
+            .map_err(Int8SourceError::from)?;
+        Ok(Int8SourceTaskRun { schema_version: 1, execution: INT8_SOURCE_EXECUTION.to_owned(),
+            result: SourceTaskResult::Answer(answer), model_work: work })
+    })
+}

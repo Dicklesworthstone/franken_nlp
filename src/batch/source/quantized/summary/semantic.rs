@@ -626,9 +626,12 @@ impl Int8SemanticSummaryDocumentPreflight {
     }
 }
 #[derive(Default)]
-struct ReviewCounts { attempted: usize, decided: usize, work: Int8Work, prompts: usize, heads: usize, rewound: u64 }
+pub(crate) struct ReviewCounts {
+    pub(crate) attempted: usize, pub(crate) decided: usize, pub(crate) work: Int8Work,
+    pub(crate) prompts: usize, pub(crate) heads: usize, pub(crate) rewound: u64,
+}
 impl ReviewCounts {
-    fn add<C: DecodeStepControl>(&mut self, run: &Int8FaithfulnessMapRun, expected: Int8FaithfulnessMapPreflight,
+    pub(crate) fn add<C: DecodeStepControl>(&mut self, run: &Int8FaithfulnessMapRun, expected: Int8FaithfulnessMapPreflight,
         prompts: usize, status: SourceSemanticStatus, control: &mut C)
         -> Result<(), Int8SemanticSummaryDocumentError> {
         expected.verify_completed_with_control(run, control)?;
@@ -645,7 +648,7 @@ impl ReviewCounts {
         Ok(())
     }
 }
-fn review_status(run: &Int8FaithfulnessMapRun) -> SourceSemanticStatus {
+pub(crate) fn review_status(run: &Int8FaithfulnessMapRun) -> SourceSemanticStatus {
     match run.aggregate.relation {
         Some(FaithfulnessRelation::Entailed) => SourceSemanticStatus::Entailed,
         Some(FaithfulnessRelation::Contradicted) => SourceSemanticStatus::Contradicted,
@@ -653,11 +656,11 @@ fn review_status(run: &Int8FaithfulnessMapRun) -> SourceSemanticStatus {
         None => SourceSemanticStatus::JudgeAbstained,
     }
 }
-fn encoding_at_least(a: SafeBpeWork, b: SafeBpeWork) -> bool {
+pub(crate) fn encoding_at_least(a: SafeBpeWork, b: SafeBpeWork) -> bool {
     a.input_bytes() >= b.input_bytes() && a.output_tokens() >= b.output_tokens()
         && a.pair_checks() >= b.pair_checks() && a.pair_bytes() >= b.pair_bytes()
 }
-fn check_encoding_work(policy: &UntrustedEncoding, limits: Option<SafeBpeWorkLimits>, work: SafeBpeWork)
+pub(crate) fn check_encoding_work(policy: &UntrustedEncoding, limits: Option<SafeBpeWorkLimits>, work: SafeBpeWork)
     -> Result<(), Int8SemanticSummaryDocumentError> {
     match (policy, limits) {
         (UntrustedEncoding::ByteFallback, None) if work == SafeBpeWork::default() => Ok(()),
@@ -682,21 +685,21 @@ fn encoding_receipt(policy: &UntrustedEncoding, limits: Option<SafeBpeWorkLimits
         scope: ENCODING_SCOPE, policy: policy.clone(), limits, generation_work, review_work, work,
     }))
 }
-fn add(a: Int8Work, b: Int8Work) -> Result<Int8Work, Int8SemanticSummaryDocumentError> {
+pub(crate) fn add(a: Int8Work, b: Int8Work) -> Result<Int8Work, Int8SemanticSummaryDocumentError> {
     a.checked_add(b).map_err(|_| Int8SemanticSummaryDocumentError::WorkBudget)
 }
-fn reserve_combined(source: Int8Work, review: Int8Work, cap: Int8Work)
+pub(crate) fn reserve_combined(source: Int8Work, review: Int8Work, cap: Int8Work)
     -> Result<Int8Work, Int8SemanticSummaryDocumentError> {
     let total = add(source, review)?;
     if !fits(total, cap) { return Err(Int8SemanticSummaryDocumentError::WorkBudget); }
     Ok(total)
 }
-fn vector<T>(size: usize) -> Result<Vec<T>, Int8SemanticSummaryDocumentError> {
+pub(crate) fn vector<T>(size: usize) -> Result<Vec<T>, Int8SemanticSummaryDocumentError> {
     let mut out = Vec::new();
     out.try_reserve_exact(size).map_err(|_| Int8SemanticSummaryDocumentError::Allocation)?;
     Ok(out)
 }
-fn copy(text: &str) -> Result<String, Int8SemanticSummaryDocumentError> {
+pub(crate) fn copy(text: &str) -> Result<String, Int8SemanticSummaryDocumentError> {
     let mut out = String::new();
     out.try_reserve_exact(text.len()).map_err(|_| Int8SemanticSummaryDocumentError::Allocation)?;
     out.push_str(text); Ok(out)
@@ -747,22 +750,22 @@ fn terminal<T>(result: Result<T, Int8SemanticSummaryDocumentError>, control: &mu
     if result.as_ref().err().and_then(Int8SemanticSummaryDocumentError::cancellation).is_some() { return result; }
     poll_summary(control)?; result
 }
-struct ControlledDigest<'a, C> {
+pub(crate) struct ControlledDigest<'a, C> {
     hash: Sha256, remaining: u64, until_checkpoint: usize, control: &'a mut C,
     exceeded: bool, cancelled: Option<DecodeCancellationKind>,
 }
 impl<'a, C: DecodeStepControl> ControlledDigest<'a, C> {
-    fn new(domain: &[u8], cap: u64, control: &'a mut C) -> Self {
+    pub(crate) fn new(domain: &[u8], cap: u64, control: &'a mut C) -> Self {
         let mut hash = Sha256::new(); hash.update(domain); hash.update([0]);
         Self { hash, remaining: cap, until_checkpoint: 0, control, exceeded: false, cancelled: None }
     }
-    fn seal(&mut self, bytes: &[u8; 32]) { self.hash.update(bytes); self.hash.update([0]); }
-    fn checkpoint(&mut self) -> Result<(), Int8SemanticSummaryDocumentError> {
+    pub(crate) fn seal(&mut self, bytes: &[u8; 32]) { self.hash.update(bytes); self.hash.update([0]); }
+    pub(crate) fn checkpoint(&mut self) -> Result<(), Int8SemanticSummaryDocumentError> {
         if self.cancelled.is_none() { self.cancelled = self.control.prefill_checkpoint(0); }
         if let Some(cause) = self.cancelled { return Err(Int8SemanticSummaryDocumentError::Cancelled(cause)); }
         self.until_checkpoint = 64 * 1024; Ok(())
     }
-    fn value(&mut self, value: &(impl Serialize + ?Sized)) -> Result<(), Int8SemanticSummaryDocumentError> {
+    pub(crate) fn value(&mut self, value: &(impl Serialize + ?Sized)) -> Result<(), Int8SemanticSummaryDocumentError> {
         if serde_json::to_writer(&mut *self, value).is_err() {
             if let Some(cause) = self.cancelled { return Err(Int8SemanticSummaryDocumentError::Cancelled(cause)); }
             return Err(if self.exceeded { Int8SemanticSummaryDocumentError::OutputBudget }
@@ -770,7 +773,7 @@ impl<'a, C: DecodeStepControl> ControlledDigest<'a, C> {
         }
         self.hash.update([0]); Ok(())
     }
-    fn finish(self) -> [u8; 32] { self.hash.finalize().into() }
+    pub(crate) fn finish(self) -> [u8; 32] { self.hash.finalize().into() }
 }
 impl<C: DecodeStepControl> std::io::Write for ControlledDigest<'_, C> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {

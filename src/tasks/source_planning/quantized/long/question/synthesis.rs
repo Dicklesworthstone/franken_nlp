@@ -385,4 +385,4 @@ fn vector<T>(count: usize) -> Result<Vec<T>, Int8SourceMapError> {
     let mut out = Vec::new(); out.try_reserve_exact(count).map_err(|_| Int8SourceMapError::Allocation)?; Ok(out)
 }
 
-#[cfg(test)] mod tests;
+#[cfg(test)] pub(crate) mod tests;

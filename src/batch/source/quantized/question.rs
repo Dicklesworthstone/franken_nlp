@@ -27,6 +27,7 @@ use crate::{
 };
 pub(crate) mod encoding;
 pub mod memory;
+pub mod semantic;
 
 /// Frozen, reconstructed and admitted identities coexist before native work.
 pub const QUESTION_DOCUMENT_CHUNK_METADATA_BYTES: u64 = 32_768;

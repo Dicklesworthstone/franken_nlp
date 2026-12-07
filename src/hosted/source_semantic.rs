@@ -2,6 +2,7 @@
 //! Source bytes and citations retain their original authority; the correlated
 //! second reader is an explicit diagnostic with one nonrenewable work budget.
 pub mod document;
+pub mod question;
 
 use super::*;
 use crate::{
