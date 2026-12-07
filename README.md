@@ -1346,6 +1346,44 @@ are present, with executable/model/performance qualification still pending.
 See the [INT8 document scoring cohort guide](docs/native-int8-scored-document-cohorts.md)
 for all six APIs, resource requirements and completion semantics.
 
+## Implemented candidate INT8 complete-document scoring chunk cohorts
+
+`fnlp candidate classify-map` and `fnlp candidate sentiment-map` accept
+`--cohort-chunks` to share native layers across complete source chunks.
+Every independent label or affect axis remains represented, and the existing
+source-weighted reducers retain all chunk results and original coordinates.
+
+```sh
+fnlp candidate classify-map classification-document.json \
+  --model ./model.fnlpq --memory-mib "$MEMORY_MIB" \
+  --max-labels 2 --cohort-chunks 2 --compute-threads 4
+
+fnlp candidate sentiment-map sentiment-document.json \
+  --model ./model.fnlpq --memory-mib "$MEMORY_MIB" \
+  --cohort-chunks 2 --compute-threads 4
+```
+
+Declare the largest needed classification taxonomy with `--max-labels`
+(1..=128, default 128). A smaller ceiling reduces conservative head and
+retained-plan admission before private input is read. Every actual window
+must fit all its heads within 64 native rows; an oversized later window is
+refused before the first native call. Whole-document work and per-chunk KV
+authority never renew at a cohort boundary.
+
+Both input encodings and persistent CPU teams are supported. Explicit
+cohort width 1 groups one chunk's heads; omission preserves the original
+serial route. Packed `--prefill-rows` cannot combine with chunk cohorts,
+and corpus/job commands retain their existing schedules. The original
+semantic result remains under `output`, with physical counters in a separate
+`cohort` record. Input, native and result ownership remains charged through
+physical worker join and guarded publication.
+
+Five hosted methods expose these complete classification and sentiment maps;
+all five existing sentiment score spaces retain exact schedule accounting.
+Compilation, executable tests and model/performance gates remain pending.
+See the [INT8 scored-map cohort guide](docs/native-int8-scored-map-cohorts.md)
+for requests, resource quotes, library APIs and failure behavior.
+
 ## Implemented candidate INT8 complete-source faithfulness chunk cohorts
 
 `fnlp candidate faithfulness-map` can explicitly share native projections

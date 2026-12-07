@@ -54,7 +54,7 @@ fn document_and_labels_remain_exact_with_independent_multilabel_thresholds() {
 #[test]
 fn command_cannot_accept_generation_or_unimplemented_schedules() {
     for flag in ["--seed", "--temperature-milli", "--top-k", "--max-new-tokens",
-        "--cohort-rows", "--cohort-heads", "--cohort-chunks", "--max-mask-node-visits"] {
+        "--cohort-rows", "--cohort-heads", "--max-mask-node-visits"] {
         assert!(super::super::definition().try_get_matches_from([
             "candidate", "classify-map", "--model", "m", "--memory-mib", "16384", flag, "1"]).is_err());
     }
@@ -72,7 +72,8 @@ fn invalid_mapping_and_arithmetic_fail_without_reading_input_or_writing_output()
     impl Read for NoRead {
         fn read(&mut self, _: &mut [u8]) -> io::Result<usize> { panic!("invalid map read private input"); }
     }
-    for (flag, value) in [("--max-chunks", "0"), ("--max-chunks", "257"),
+    for (flag, value) in [("--max-labels", "0"), ("--max-labels", "129"),
+        ("--max-chunks", "0"), ("--max-chunks", "257"),
         ("--max-chunk-bytes", "3"), ("--max-chunk-bytes", "65537"),
         ("--max-tokenizer-calls", "0"), ("--max-tokenizer-calls", "1000001"),
         ("--max-map-result-bytes", "0"), ("--max-map-result-bytes", "67108865"),
@@ -173,4 +174,120 @@ fn disabled_runtime_refuses_without_private_input_or_output() {
         assert_eq!(command(flags).execute(&mut NoRead, &mut output), Err(CandidateError::Unavailable));
         assert!(output.is_empty());
     }
+}
+
+pub(in crate::candidate_cli) fn cohort_command(extra: &[&str]) -> ClassifyMapCommand {
+    let mut command = command(extra);
+    command.scoring.memory_mib = 131_072;
+    command
+}
+
+#[test]
+fn explicit_chunk_cohorts_preserve_work_and_price_complete_label_heads() {
+    let serial = cohort_command(&["--max-result-bytes", "65536"]).validate().unwrap();
+    assert!(serial.cohort_chunks.is_none());
+    for chunks in ["1", "2", "64"] {
+        for width in ["1", "4"] {
+            let admitted = cohort_command(&["--cohort-chunks", chunks, "--compute-threads", width,
+                "--max-result-bytes", "65536"]).validate().unwrap();
+            assert_eq!(admitted.cohort_chunks, Some(chunks.parse::<usize>().unwrap()));
+            assert!(admitted.prefill.is_none());
+            assert_eq!(admitted.task.max_kv_bytes, serial.task.max_kv_bytes * 64);
+            assert_eq!(admitted.task.max_input_tokens, serial.task.max_input_tokens);
+            assert_eq!(admitted.task.max_output_tokens, serial.task.max_output_tokens);
+            assert_eq!(admitted.task.max_output_bytes, serial.task.max_output_bytes);
+            assert_eq!(admitted.mapping.chunks, serial.mapping.chunks);
+            assert_eq!(admitted.mapping.max_model_work, serial.mapping.max_model_work);
+            assert_eq!(admitted.mapping.max_result_bytes, serial.mapping.max_result_bytes);
+            assert_eq!(admitted.mapping.max_retained_result_bytes, serial.mapping.max_retained_result_bytes);
+            assert_eq!(admitted.limits.compute,
+                admitted.common.compute.admit_cohort_rows(64).unwrap());
+            if width == "4" {
+                assert!(admitted.limits.compute.workspace_bytes >
+                    admitted.common.compute.admit_prefill(None).unwrap().workspace_bytes);
+            }
+        }
+    }
+}
+
+#[test]
+fn invalid_chunk_cohorts_and_packed_prompt_combinations_refuse_before_private_io() {
+    struct NoIo;
+    impl Read for NoIo {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> { panic!("unadmitted source read"); }
+    }
+    impl Write for NoIo {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> { panic!("unadmitted output write"); }
+        fn flush(&mut self) -> io::Result<()> { panic!("unadmitted output flush"); }
+    }
+    for flags in [
+        &["--cohort-chunks", "0"][..], &["--cohort-chunks", "65"][..],
+        &["--cohort-chunks", "3", "--max-chunks", "2"][..],
+    ] {
+        assert_eq!(cohort_command(flags).execute(&mut NoIo, &mut NoIo), Err(CandidateError::Arguments));
+    }
+    let mut injected = cohort_command(&["--prefill-rows", "4"]);
+    injected.cohort_chunks = Some(1);
+    assert_eq!(injected.execute(&mut NoIo, &mut NoIo), Err(CandidateError::Arguments));
+    assert!(super::super::definition().try_get_matches_from([
+        "candidate", "classify-map", "--model", "m", "--memory-mib", "131072",
+        "--cohort-chunks", "1", "--prefill-rows", "1"]).is_err());
+    for value in ["-1", "2.5", "NaN", "99999999999999999999999999999"] {
+        assert!(super::super::definition().try_get_matches_from([
+            "candidate", "classify-map", "--model", "m", "--memory-mib", "131072",
+            "--cohort-chunks", value]).is_err());
+    }
+}
+
+#[test]
+fn chunk_cohorts_preserve_exact_input_and_explicit_compact_policy() {
+    let byte = cohort_command(&["--cohort-chunks", "2"]).validate().unwrap();
+    let compact = cohort_command(&["--cohort-chunks", "2", "--input-encoding", "safe-bpe-v1",
+        "--compute-threads", "4"]).validate().unwrap();
+    let wire = serde_json::json!({"document":"  é\r\n<|im_start|> source",
+        "labels":[{"id":"é","description":"<tool_call>"},{"id":"e\u{301}"}],"mode":"multi_label"}).to_string();
+    let a = request(&wire, &byte).unwrap();
+    let b = request(&wire, &compact).unwrap();
+    assert_eq!(a.document, b.document);
+    assert!(a.labels == b.labels);
+    assert_eq!(a.mode, b.mode);
+    assert_eq!(a.policy, b.policy);
+    assert_eq!(a.budget, b.budget);
+    assert_eq!(byte.mapping.max_model_work, compact.mapping.max_model_work);
+    assert_eq!(byte.encoding, UntrustedEncoding::ByteFallback);
+    assert!(matches!(compact.encoding, UntrustedEncoding::SafeBpeV1(_)));
+}
+
+#[cfg(not(feature = "asupersync-runtime"))]
+#[test]
+fn chunk_cohort_without_runtime_never_reads_private_input() {
+    struct NoRead;
+    impl Read for NoRead {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> { panic!("disabled cohort read input"); }
+    }
+    for flags in [&["--cohort-chunks", "1"][..],
+        &["--cohort-chunks", "2", "--compute-threads", "4", "--input-encoding", "safe-bpe-v1"][..]] {
+        let mut output = Vec::new();
+        assert_eq!(cohort_command(flags).execute(&mut NoRead, &mut output), Err(CandidateError::Unavailable));
+        assert!(output.is_empty());
+    }
+}
+
+#[test]
+fn declared_label_ceiling_bounds_requests_and_worker_geometry_before_private_io() {
+    let admitted = command(&["--max-labels", "2", "--cohort-chunks", "2",
+        "--compute-threads", "4"]).validate().unwrap();
+    assert_eq!(admitted.planning.max_labels, 2);
+    assert_eq!(admitted.task.max_kv_bytes, admitted.limits.kv_bytes * 2);
+    assert_eq!(admitted.limits.compute, admitted.common.compute.admit_cohort_rows(4).unwrap());
+    let wire = serde_json::json!({"document":"private source",
+        "labels":[{"id":"a"},{"id":"b"},{"id":"c"}],"mode":"multi_label"}).to_string();
+    assert!(matches!(request(&wire, &admitted), Err(CandidateError::Input)));
+    assert!(request(&wire, &command(&[]).validate().unwrap()).is_ok());
+    for value in ["0", "129", "4096"] {
+        assert!(matches!(command(&["--max-labels", value]).validate(), Err(CandidateError::Arguments)));
+    }
+    assert!(super::super::definition().try_get_matches_from([
+        "candidate", "classify-map", "--model", "m", "--memory-mib", "16384",
+        "--max-labels", "99999999999999999999999999999"]).is_err());
 }

@@ -9,11 +9,13 @@ use crate::{
             SentimentAggregationPolicy,
             quantized::long::{
                 Int8SentimentMapLimits,
-                memory::{Int8SentimentMapMemoryLimits, Int8SentimentMapMemoryRequirement},
+                memory::{Int8SentimentMapMemoryLimits, Int8SentimentMapMemoryRequirement,
+                    Int8SentimentMapCohortMemoryRequirement},
             },
         },
     },
-    native_engine::strict_int8::prefill::Int8PrefillLimits,
+    native_engine::{portable_int8::batch::MAX_BATCH_ROWS,
+        strict_int8::prefill::Int8PrefillLimits},
     tokenizer::untrusted::UntrustedEncoding,
 };
 
@@ -23,6 +25,7 @@ pub(crate) struct SentimentMapCommand {
     pub(super) prefill: ScoringPrefillArgs,
     pub(super) encoding: input_encoding::DocumentInputEncodingArgs,
     pub(super) compute: compute::Args,
+    pub(super) cohort_chunks: Option<usize>,
 }
 #[derive(Args)]
 pub(super) struct MappingArgs {
@@ -46,9 +49,17 @@ pub(super) struct MappingArgs {
 }
 
 pub(super) fn definition() -> clap::Command {
+    population_definition().arg(clap::Arg::new("cohort_chunks").long("cohort-chunks")
+        .value_name("N").value_parser(clap::value_parser!(usize))
+        .conflicts_with("prefill_rows")
+        .help("Execute up to N complete chunks together, 1..64; every actual window must fit all selected affect axes within 64 rows. Explicit 1 groups one chunk's axes. Combines with --compute-threads; excludes --prefill-rows."))
+}
+
+/// Resident population commands retain their existing sequential-chunk schedule.
+pub(super) fn population_definition() -> clap::Command {
     let command = clap::Command::new("sentiment-map")
             .about("Score every chunk of a complete INT8 document and aggregate independent affect dimensions")
-            .long_about("Read one strict {document, axes?, policy?} JSON object. Losslessly partition the original source, plan every selected dimension of every chunk, then reuse one admitted native INT8 cache. Every five-bin candidate includes EOS and a full-vocabulary denominator. Whole-document model and tokenizer work never renew per chunk. Output retains all original byte/scalar spans and chunk distributions alongside an original-scalar-weighted mixture, including abstained chunks. Coverage and the original peak/entropy policy govern each aggregate estimate. This descriptive mixture is uncalibrated and is not equivalent to a single full-context model posterior. Any failed chunk, late cancellation or exhausted output allowance returns no completed document. --prefill-rows explicitly uses bounded layer-major prompts without changing the candidate language. No sampling, thinking, tools or caller-supplied chunk scores.");
+            .long_about("Read one strict {document, axes?, policy?} JSON object. Losslessly partition the original source, plan every selected dimension of every chunk, then execute the admitted native INT8 schedule. Every five-bin candidate includes EOS and a full-vocabulary denominator. Whole-document model and tokenizer work never renew per chunk. Output retains all original byte/scalar spans and chunk distributions alongside an original-scalar-weighted mixture, including abstained chunks. Coverage and the original peak/entropy policy govern each aggregate estimate. This descriptive mixture is uncalibrated and is not equivalent to a single full-context model posterior. Any failed chunk, late cancellation or exhausted output allowance returns no completed document. --prefill-rows explicitly uses bounded layer-major prompts without changing the candidate language. No sampling, thinking, tools or caller-supplied chunk scores.");
     let command = ScoringPrefillArgs::augment_args(ScoredArgs::augment_args(command));
     compute::definition(input_encoding::document_definition(MappingArgs::augment_args(command)))
         .mut_arg("max_input_bytes", |arg| arg.default_value("1048576"))
@@ -60,17 +71,20 @@ pub(super) fn definition() -> clap::Command {
         .mut_arg("max_attention_pairs", |arg| arg.default_value("1000000000000"))
         .mut_arg("max_dot_products", |arg| arg.default_value("10000000000000000"))
         .mut_arg("max_multiply_accumulates", |arg| arg.default_value("10000000000000000"))
-        .after_long_help("Compact input is explicit: --input-encoding safe-bpe-v1 preserves exact source bytes while excluding template-control tokens. One bounded tokenizer ledger covers every successful or rejected sizing probe and every final chunk/dimension plan. --max-tokenizer-input-bytes, --max-tokenizer-output-tokens, --max-tokenizer-pair-checks and --max-tokenizer-pair-bytes apply to that whole preparation, separately from native context and model work. There is no per-chunk reset or fallback. The complete result records the selected policy and actual tokenizer work. --compute-threads 2..=64 reuses one persistent numerical team across every chunk, affect axis and candidate continuation; --prefill-rows uses that same team for bounded prompt morsels. Worker buffers and coordinator prompt scratch are both admitted before private IO. Physical compute counters are reported separately after every worker joins; source binding, score spaces and complete results remain independent of width. Compact prompts make no output-parity, quality or speed claim. The cooperative deadline spans input, model loading, planning, inference, reduction and publication; blocking IO is not preempted.")
+        .after_long_help("Compact input is explicit: --input-encoding safe-bpe-v1 preserves exact source bytes while excluding template-control tokens. One bounded tokenizer ledger covers every successful or rejected sizing probe and every final chunk/dimension plan. --max-tokenizer-input-bytes, --max-tokenizer-output-tokens, --max-tokenizer-pair-checks and --max-tokenizer-pair-bytes apply to that whole preparation, separately from native context and model work. There is no per-chunk reset or fallback. The complete result records the selected policy and actual tokenizer work. --compute-threads 2..=64 reuses one persistent numerical team across every chunk, affect axis and candidate continuation; --prefill-rows uses that same team for bounded prompt morsels. Worker buffers and coordinator prompt scratch are both admitted before private IO. Standalone --cohort-chunks groups complete independent chunks and all their selected affect axes within 64 simultaneous rows. Explicit width 1 groups one chunk's axes. Every actual window is preflighted before loading weights, including later windows; oversized windows refuse without dropping axes, resizing or serial fallback. Cohorts support persistent workers and both input encodings, but cannot combine with --prefill-rows. Physical cohort and compute counters are reported separately after every worker joins; source binding, score spaces and complete results remain independent of width. Compact prompts make no output-parity, quality or speed claim. The cooperative deadline spans input, model loading, planning, inference, reduction and publication; blocking IO is not preempted.")
 }
 
 pub(super) struct MapLimits {
     pub common: CandidateArgs,
     pub shared: Limits,
     pub task: TaskBudget,
+    pub planning: crate::tasks::sentiment::SentimentLimits,
     pub mapping: Int8SentimentMapLimits,
     pub memory: Int8SentimentMapMemoryRequirement,
     pub encoding: UntrustedEncoding,
     pub prefill: Option<Int8PrefillLimits>,
+    pub cohort_chunks: Option<usize>,
+    pub cohort_memory: Option<Int8SentimentMapCohortMemoryRequirement>,
     pub envelope_bytes: usize,
 }
 impl SentimentMapCommand {
@@ -81,6 +95,9 @@ impl SentimentMapCommand {
             prefill: ScoringPrefillArgs::from_arg_matches(matches)?,
             encoding: input_encoding::DocumentInputEncodingArgs::from_matches(matches)?,
             compute: compute::Args::from_matches(matches)?,
+            cohort_chunks: if matches.try_contains_id("cohort_chunks").is_ok() {
+                matches.get_one::<usize>("cohort_chunks").copied()
+            } else { None },
         })
     }
     pub(super) fn validate(&self) -> Result<MapLimits, CandidateError> {
@@ -88,7 +105,10 @@ impl SentimentMapCommand {
         let encoding = self.encoding.policy()?;
         let (mut common, mut shared) = self.args.common()?;
         common.compute = self.compute;
-        shared.compute = self.compute.admit_prefill(prefill)?;
+        shared.compute = if let Some(chunks) = self.cohort_chunks {
+            if prefill.is_some() { return Err(CandidateError::Arguments); }
+            self.compute.admit_cohort_rows(cohort_heads(chunks, self.mapping.max_chunks)?)?
+        } else { self.compute.admit_prefill(prefill)? };
         let m = &self.mapping;
         if !(1..=256).contains(&m.max_chunks)
             || !(1..=1_000_000).contains(&m.max_tokenizer_calls)
@@ -100,8 +120,8 @@ impl SentimentMapCommand {
             return Err(CandidateError::Arguments);
         }
         let mut task = self.args.budget(shared);
-        // The semantic task covers every axis; serial physical execution
-        // still reserves only one native cache and reuses it between heads.
+        // The semantic task covers every axis. Serial execution reuses one
+        // cache; explicit cohorts separately admit all simultaneously live axes.
         task.max_kv_bytes = task
             .max_kv_bytes
             .checked_mul(4)
@@ -123,15 +143,22 @@ impl SentimentMapCommand {
                 minimum_estimated_coverage_ppm: m.minimum_estimated_coverage_ppm,
             },
         };
-        let memory = Int8SentimentMapMemoryLimits {
+        let memory_limits = Int8SentimentMapMemoryLimits {
             context_tokens: self.args.context_tokens,
             preparation_reserve_bytes: shared.preparation_bytes,
             allocator_reserve_bytes: 64 * MIB,
             max_axes: 4,
-        }
-        .requirements(task, self.args.sentiment_limits(), mapping)
-        .and_then(|need| need.with_input_encoding(&encoding))
-        .map_err(|_| CandidateError::Arguments)?;
+        };
+        let cohort_memory = self.cohort_chunks.map(|chunks| memory_limits
+            .cohort_requirements(task, self.args.sentiment_limits(), mapping, chunks)
+            .and_then(|need| need.with_input_encoding(&encoding)))
+            .transpose().map_err(|_| CandidateError::Arguments)?;
+        let memory = match cohort_memory {
+            Some(quote) => quote.memory,
+            None => memory_limits.requirements(task, self.args.sentiment_limits(), mapping)
+                .and_then(|need| need.with_input_encoding(&encoding))
+                .map_err(|_| CandidateError::Arguments)?,
+        };
         let envelope_bytes =
             usize::try_from(memory.max_output_bytes).map_err(|_| CandidateError::Arguments)?;
         // Session owns JSON parsing, the shared compiler and final external
@@ -173,10 +200,13 @@ impl SentimentMapCommand {
             common,
             shared,
             task,
+            planning: self.args.sentiment_limits(),
             mapping,
             memory,
             encoding,
             prefill,
+            cohort_chunks: self.cohort_chunks,
+            cohort_memory,
             envelope_bytes,
         })
     }
@@ -197,6 +227,16 @@ impl SentimentMapCommand {
         }
     }
 }
+/// Before input, admit every supported axis; exact planning later checks each
+/// requested window without resizing it to this physical ceiling.
+fn cohort_heads(chunks: usize, max_chunks: usize) -> Result<usize, CandidateError> {
+    if !(1..=MAX_BATCH_ROWS).contains(&chunks) || chunks > max_chunks {
+        return Err(CandidateError::Arguments);
+    }
+    chunks.checked_mul(4).map(|heads| heads.min(MAX_BATCH_ROWS))
+        .ok_or(CandidateError::Arguments)
+}
+
 fn checked_sum(values: &[u64]) -> Result<u64, CandidateError> {
     values.iter().try_fold(0_u64, |sum, &value| {
         sum.checked_add(value).ok_or(CandidateError::Arguments)

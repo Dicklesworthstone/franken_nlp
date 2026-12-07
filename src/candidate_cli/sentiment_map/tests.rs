@@ -242,7 +242,6 @@ fn unsupported_execution_modes_are_not_silently_accepted() {
         vec!["--seed", "abcd"],
         vec!["--think"],
         vec!["--cohort-heads", "2"],
-        vec!["--cohort-chunks", "2"],
         vec!["--tools", "tools.json"],
         vec!["--source-dir", "source"],
         vec!["--schema", "schema.json"],
@@ -346,5 +345,102 @@ fn unsupported_team_build_refuses_before_private_io_for_every_prompt_schedule() 
     for flags in [vec!["--compute-threads", "2"],
         vec!["--compute-threads", "4", "--prefill-rows", "7"]] {
         assert_eq!(command(&flags).execute(&mut NoRead, &mut NoWrite), Err(CandidateError::Unavailable));
+    }
+}
+
+fn cohort_command(flags: &[&str]) -> SentimentMapCommand {
+    let mut command = command(flags);
+    command.args.memory_mib = 131_072;
+    command
+}
+
+#[test]
+fn explicit_chunk_cohorts_preserve_semantics_and_admit_every_selected_axis() {
+    let serial = cohort_command(&[]).validate().unwrap();
+    assert!(serial.cohort_chunks.is_none());
+    assert!(serial.cohort_memory.is_none());
+    for chunks in [1_usize, 2, 64] {
+        for width in ["1", "4"] {
+            let count = chunks.to_string();
+            let admitted = cohort_command(&["--cohort-chunks", &count, "--compute-threads", width])
+                .validate().unwrap();
+            let quote = admitted.cohort_memory.unwrap();
+            let heads = (chunks * 4).min(MAX_BATCH_ROWS);
+            assert_eq!(admitted.cohort_chunks, Some(chunks));
+            assert_eq!(quote.max_heads, heads);
+            assert_eq!(admitted.memory, quote.memory);
+            assert_eq!(admitted.memory.native.kv_bytes, serial.memory.native.kv_bytes * heads as u64);
+            assert_eq!(admitted.task, serial.task);
+            assert_eq!(admitted.mapping.chunks, serial.mapping.chunks);
+            assert_eq!(admitted.mapping.max_model_work, serial.mapping.max_model_work);
+            assert_eq!(admitted.mapping.max_result_bytes, serial.mapping.max_result_bytes);
+            assert_eq!(admitted.mapping.max_retained_result_bytes, serial.mapping.max_retained_result_bytes);
+            assert_eq!(admitted.shared.compute, admitted.common.compute.admit_cohort_rows(heads).unwrap());
+            assert!(admitted.prefill.is_none());
+            assert!(quote.task_workspace_bytes > 0);
+            assert!(admitted.memory.input_bytes >= quote.task_workspace_bytes);
+            if width == "4" {
+                assert!(admitted.shared.compute.workspace_bytes >
+                    admitted.common.compute.admit_prefill(None).unwrap().workspace_bytes);
+            }
+        }
+    }
+}
+
+#[test]
+fn cohort_windows_and_prompt_packing_are_rejected_before_private_io() {
+    for flags in [
+        &["--cohort-chunks", "0"][..], &["--cohort-chunks", "65"][..],
+        &["--cohort-chunks", "3", "--max-chunks", "2"][..],
+    ] {
+        assert_eq!(cohort_command(flags).execute(&mut NoRead, &mut NoWrite), Err(CandidateError::Arguments));
+    }
+    assert!(parsed(&["--cohort-chunks", "1", "--prefill-rows", "1"]).is_err());
+    let mut injected = cohort_command(&["--prefill-rows", "4"]);
+    injected.cohort_chunks = Some(2);
+    assert_eq!(injected.execute(&mut NoRead, &mut NoWrite), Err(CandidateError::Arguments));
+    for value in ["-1", "2.5", "NaN", "99999999999999999999999999999"] {
+        assert!(parsed(&["--cohort-chunks", value]).is_err());
+    }
+}
+
+#[test]
+fn complete_cohort_memory_and_workers_must_fit_before_source_or_model_io() {
+    for chunks in ["1", "2", "16"] {
+        let mut command = cohort_command(&["--cohort-chunks", chunks, "--compute-threads", "4"]);
+        let admitted = command.validate().unwrap();
+        let execution = admitted.memory.native.kv_bytes + admitted.memory.workspace_bytes
+            + admitted.memory.input_bytes + admitted.memory.output_reservation_bytes
+            + admitted.shared.compute.workspace_bytes + admitted.shared.weight_bytes + 192 * MIB + 65_536;
+        let loading = admitted.shared.weight_bytes + 192 * MIB + 64 * 1024 + 65_536;
+        let peak = admitted.shared.preparation_bytes + execution.max(loading);
+        command.args.memory_mib = (peak - 1) / MIB;
+        assert_eq!(command.execute(&mut NoRead, &mut NoWrite), Err(CandidateError::Arguments));
+    }
+}
+
+#[test]
+fn cohort_compact_input_keeps_one_document_encoder_workspace_and_unchanged_work() {
+    let byte = cohort_command(&["--cohort-chunks", "2"]).validate().unwrap();
+    let compact = cohort_command(&["--cohort-chunks", "2", "--compute-threads", "4",
+        "--input-encoding", "safe-bpe-v1", "--max-tokenizer-input-bytes", "500000",
+        "--max-tokenizer-output-tokens", "400000", "--max-tokenizer-pair-checks", "1000000",
+        "--max-tokenizer-pair-bytes", "16000000"]).validate().unwrap();
+    let UntrustedEncoding::SafeBpeV1(policy) = compact.encoding else { panic!("compact input required"); };
+    assert_eq!(compact.memory.native, byte.memory.native);
+    assert_eq!(compact.memory.input_bytes - byte.memory.input_bytes,
+        policy.requirements().unwrap().workspace_bytes);
+    assert_eq!(compact.task, byte.task);
+    assert_eq!(compact.mapping.max_model_work, byte.mapping.max_model_work);
+    assert_eq!(compact.cohort_memory.unwrap().task_workspace_bytes,
+        byte.cohort_memory.unwrap().task_workspace_bytes);
+}
+
+#[cfg(not(feature = "asupersync-runtime"))]
+#[test]
+fn chunk_cohort_without_runtime_refuses_before_private_io() {
+    for flags in [&["--cohort-chunks", "1"][..],
+        &["--cohort-chunks", "2", "--compute-threads", "4", "--input-encoding", "safe-bpe-v1"][..]] {
+        assert_eq!(cohort_command(flags).execute(&mut NoRead, &mut NoWrite), Err(CandidateError::Unavailable));
     }
 }

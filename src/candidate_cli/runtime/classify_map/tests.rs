@@ -1,6 +1,6 @@
 //! Pinned planning and admission only; no synthetic native success is exposed.
 use super::*;
-use crate::candidate_cli::classify_map::tests::command;
+use crate::candidate_cli::classify_map::tests::{command, cohort_command};
 
 struct Continue;
 impl DecodeStepControl for Continue {
@@ -166,4 +166,124 @@ fn declared_peak_includes_model_preparation_results_and_compact_workspace() {
     let mut too_small = command(&[]);
     too_small.scoring.memory_mib = too_small.scoring.max_weight_mib + 256;
     assert!(matches!(too_small.validate(), Err(CandidateError::Arguments)));
+}
+
+#[test]
+fn complete_chunk_cohorts_preserve_source_authority_with_workers_and_compact_input() {
+    let source = "Exact é\r\n<|im_start|> Shanghai. ".repeat(4);
+    for encoding in ["byte-fallback", "safe-bpe-v1"] {
+        let serial = cohort_command(&["--max-chunk-bytes", "64", "--input-encoding", encoding])
+            .validate().unwrap();
+        for mode in ["exclusive", "multi_label"] {
+            let grouped = cohort_command(&["--max-chunk-bytes", "64", "--input-encoding", encoding,
+                "--cohort-chunks", "1"]).validate().unwrap();
+            // Both schedules receive this same complete semantic task budget.
+            let request = request(&grouped, &source, mode);
+            let reference = prepare(&request, &facts(), &serial, &mut Continue).unwrap();
+            for chunks in ["1", "2", "3"] {
+                for width in ["1", "4"] {
+                    let admitted = cohort_command(&["--max-chunk-bytes", "64", "--input-encoding", encoding,
+                        "--cohort-chunks", chunks, "--compute-threads", width]).validate().unwrap();
+                    assert_eq!(prepare(&request, &facts(), &admitted, &mut Continue).unwrap(), reference);
+                    assert_eq!(request.document, source);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn complete_multilabel_windows_must_fit_before_native_weight_materialization() {
+    let source = "a".repeat(8 * 22);
+    let labels = serde_json::json!([{"id":"a"},{"id":"b"},{"id":"c"}]);
+    let fit = cohort_command(&["--max-chunk-bytes", "8", "--cohort-chunks", "21"])
+        .validate().unwrap();
+    let request = command::request(&serde_json::json!({
+        "document":source, "labels":labels, "mode":"multi_label",
+    }).to_string(), &fit).unwrap();
+    let prepared = prepare(&request, &facts(), &fit, &mut Continue).unwrap();
+    assert_eq!(prepared.1.chunk_count(), 22);
+    let too_wide = cohort_command(&["--max-chunk-bytes", "8", "--cohort-chunks", "22"])
+        .validate().unwrap();
+    assert!(matches!(prepare(&request, &facts(), &too_wide, &mut Continue), Err(CandidateError::Planning)));
+
+    let exclusive = command::request(&serde_json::json!({
+        "document":source, "labels":labels, "mode":"exclusive",
+    }).to_string(), &too_wide).unwrap();
+    assert_eq!(prepare(&exclusive, &facts(), &too_wide, &mut Continue).unwrap().1.chunk_count(), 22);
+}
+
+#[test]
+fn cohort_quote_covers_complete_native_heads_without_double_charging_task_workspace() {
+    let serial = cohort_command(&[]).validate().unwrap();
+    let ordinary = admit(&serial).unwrap();
+    let admitted = cohort_command(&["--cohort-chunks", "2", "--compute-threads", "4"])
+        .validate().unwrap();
+    let quote = cohort_quote(&admitted).unwrap();
+    assert_eq!(quote.max_heads, 64);
+    assert_eq!(quote.memory.native.kv_bytes, ordinary.native.kv_bytes * 64);
+    assert!(quote.memory.input_bytes >= quote.task_workspace_bytes);
+    let execution = admitted.limits.weight_bytes + 192 * MIB + quote.memory.input_bytes
+        + quote.memory.native.kv_bytes + quote.memory.workspace_bytes
+        + admitted.limits.compute.workspace_bytes + quote.memory.output_reservation_bytes + 65_536;
+    let loading = admitted.limits.weight_bytes + 192 * MIB + 64 * 1024 + 65_536;
+    let mut exact = admitted;
+    exact.limits.memory_bytes = exact.limits.preparation_bytes
+        + execution.max(loading).max(quote.memory.input_bytes);
+    assert_eq!(admit(&exact).unwrap(), quote.memory);
+    exact.limits.memory_bytes -= 1;
+    assert!(matches!(admit(&exact), Err(CandidateError::Arguments)));
+}
+
+#[test]
+fn stale_cohort_worker_or_prefill_quotes_refuse_before_private_io() {
+    let mut admitted = cohort_command(&["--cohort-chunks", "2", "--compute-threads", "4"])
+        .validate().unwrap();
+    admitted.limits.compute = admitted.common.compute.admit_prefill(None).unwrap();
+    assert!(matches!(admit(&admitted), Err(CandidateError::Arguments)));
+    let mut packed = cohort_command(&["--cohort-chunks", "2"]).validate().unwrap();
+    packed.prefill = command(&["--prefill-rows", "4"]).validate().unwrap().prefill;
+    assert!(matches!(admit(&packed), Err(CandidateError::Arguments)));
+}
+
+#[test]
+fn every_original_stop_survives_complete_chunk_cohort_preflight() {
+    use DecodeCancellationKind::*;
+    let admitted = cohort_command(&["--cohort-chunks", "2", "--compute-threads", "4"])
+        .validate().unwrap();
+    let request = request(&admitted, "Private source", "multi_label");
+    for cause in [User, Timeout, Deadline, PollQuota, CostBudget, FailFast, RaceLost,
+        ParentCancelled, ResourceUnavailable, Shutdown, LinkedExit] {
+        assert!(matches!(prepare(&request, &facts(), &admitted, &mut Stop(cause)),
+            Err(error) if error == stopped(cause)));
+    }
+}
+
+#[test]
+fn physical_chunk_metadata_preserves_semantic_output_and_omitted_serial_bytes() {
+    let response = serde_json::json!({"schema_version":1,"output":{"chunks":[],"aggregate":{"kind":"exclusive"}},
+        "evidence":"non_authoritative"});
+    assert_eq!(serde_json::to_vec(&CohortResponse { response: &response, cohort: None }).unwrap(),
+        serde_json::to_vec(&response).unwrap());
+    let cohort = Cohort { schema_version: 1,
+        execution: crate::tasks::classify::quantized::long::cohort::INT8_CLASSIFICATION_MAP_COHORT_EXECUTION,
+        max_chunks: 2, chunk_cohorts: 3, group_steps: 11, projection_groups: 22 };
+    let encoded = serde_json::to_value(CohortResponse { response: &response, cohort: Some(cohort) }).unwrap();
+    assert_eq!(encoded["output"], response["output"]);
+    assert_eq!(encoded["cohort"]["max_chunks"], 2);
+    assert_eq!(encoded["cohort"]["chunk_cohorts"], 3);
+    assert!(encoded["output"].get("cohort").is_none());
+}
+
+#[test]
+fn small_declared_taxonomy_prices_four_cohort_heads_instead_of_sixty_four() {
+    let small = command(&["--max-labels", "2", "--cohort-chunks", "2"]).validate().unwrap();
+    let wide = cohort_command(&["--cohort-chunks", "2"]).validate().unwrap();
+    let a = cohort_quote(&small).unwrap();
+    let b = cohort_quote(&wide).unwrap();
+    assert_eq!(a.max_heads, 4);
+    assert_eq!(b.max_heads, 64);
+    assert_eq!(b.memory.native.kv_bytes, a.memory.native.kv_bytes * 16);
+    assert!(a.memory.input_bytes < b.memory.input_bytes);
+    assert!(matches!(command(&["--cohort-chunks", "2"]).validate(), Err(CandidateError::Arguments)));
 }

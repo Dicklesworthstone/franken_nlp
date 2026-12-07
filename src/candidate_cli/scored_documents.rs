@@ -73,9 +73,9 @@ pub(super) struct Admitted {
 
 pub(super) fn definitions() -> Vec<clap::Command> {
     [
-        (scored::inline_labels::corpus_help(classify_map::definition()), "classify-corpus",
+        (scored::inline_labels::corpus_help(classify_map::population_definition()), "classify-corpus",
             "Classify complete NDJSON documents with one resident INT8 model"),
-        (sentiment_map::definition(), "sentiment-corpus",
+        (sentiment_map::population_definition(), "sentiment-corpus",
             "Score complete NDJSON documents with one resident INT8 model"),
     ].into_iter().map(|(command, name, about)| {
         TransportArgs::augment_args(command.name(name).about(about)
@@ -119,18 +119,24 @@ impl DocumentCorpusCommand {
             Task::Sentiment(_) => (scored_batch::ScoreTask::Sentiment, None),
         };
         let host = self.scoring();
-        scored_batch::parse_corpus_defaults(kind, host.classification_limits(), host.max_input_bytes, json, inline, task)
+        let planning = match &self.task {
+            Task::Classify(command) => command.planning_limits()?,
+            Task::Sentiment(_) => host.classification_limits(),
+        };
+        scored_batch::parse_corpus_defaults(kind, planning, host.max_input_bytes, json, inline, task)
     }
 
     pub(super) fn validate(&self) -> Result<Admitted, CandidateError> {
         let (common, limits, task, mapping, encoding, prefill, output_line_bytes) = match &self.task {
             Task::Classify(command) => {
+                if command.cohort_chunks.is_some() { return Err(CandidateError::Arguments); }
                 let admitted = command.validate()?;
                 (admitted.common, admitted.limits, admitted.task,
                     Mapping::Classify { planning: admitted.planning, mapping: admitted.mapping },
                     admitted.encoding, admitted.prefill, admitted.envelope_bytes)
             }
             Task::Sentiment(command) => {
+                if command.cohort_chunks.is_some() { return Err(CandidateError::Arguments); }
                 let admitted = command.validate()?;
                 (admitted.common, admitted.shared, admitted.task,
                     Mapping::Sentiment { planning: command.args.sentiment_limits(), mapping: admitted.mapping },

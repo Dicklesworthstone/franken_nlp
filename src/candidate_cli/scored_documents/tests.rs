@@ -180,3 +180,27 @@ fn missing_runtime_refuses_valid_populations_before_opening_any_source() {
         assert!(matches!(command(name, &[]).execute_owned(NoIo, NoIo), Err(CandidateError::Unavailable)));
     }
 }
+
+#[test]
+fn standalone_chunk_schedule_cannot_be_injected_into_resident_populations() {
+    for name in ["classify-corpus", "sentiment-corpus"] {
+        let mut command = command(name, &[]);
+        match &mut command.task {
+            Task::Classify(command) => command.cohort_chunks = Some(1),
+            Task::Sentiment(command) => command.cohort_chunks = Some(1),
+        }
+        assert!(matches!(command.execute_owned(NoIo, NoIo), Err(CandidateError::Arguments)));
+    }
+}
+
+#[test]
+fn declared_taxonomy_ceiling_reaches_corpus_planning_and_both_defaults_routes() {
+    let limited = command("classify-corpus", &["--max-labels", "2"]);
+    let admitted = limited.validate().unwrap();
+    let Mapping::Classify { planning, .. } = admitted.mapping else { panic!("classification required"); };
+    assert_eq!(planning.max_labels, 2);
+    let defaults = r#"{"labels":[{"id":"a"},{"id":"b"},{"id":"c"}],"mode":"multi_label"}"#;
+    assert!(matches!(limited.parse_defaults(Some(defaults), admitted.task), Err(CandidateError::Input)));
+    let inline = command("classify-corpus", &["--max-labels", "2", "--labels", "a,b,c", "--multi"]);
+    assert!(matches!(inline.parse_defaults(None, admitted.task), Err(CandidateError::Input)));
+}
