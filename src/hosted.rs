@@ -86,7 +86,8 @@ mod sampled_sentiment;
 pub use sampled_sentiment::{Int8SampledSentimentHostLimits, Int8SampledSentimentMapHostConfig,
     Int8SampledSentimentDocumentBatchHostConfig};
 #[cfg(all(feature = "metadata-store", target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
-pub use sampled_sentiment::{Int8SampledSentimentDocumentJobRequirements, int8_sampled_sentiment_document_job_requirements};
+pub use sampled_sentiment::{Int8SampledSentimentDocumentJobRequirements, int8_sampled_sentiment_document_job_requirements,
+    int8_sampled_sentiment_document_job_requirements_reusing_prefill};
 mod redact;
 pub use redact::{RedactConfig, RedactionPseudonyms};
 mod resolve;

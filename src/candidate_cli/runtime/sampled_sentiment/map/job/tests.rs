@@ -44,6 +44,9 @@ fn cli_and_host_agree_for_original_or_retained_input_and_all_supported_schedules
         &["--compute-threads", "4", "--prefill-rows", "7"][..],
         &["--input-encoding", "safe-bpe-v1", "--compute-threads", "4", "--prefill-rows", "7"][..],
         &["--max-selected-rows", "4096", "--compute-threads", "4", "--prefill-rows", "7"][..],
+        &["--reuse-prefill"][..],
+        &["--reuse-prefill", "--samples", "32", "--max-selected-rows", "4096",
+            "--input-encoding", "safe-bpe-v1", "--compute-threads", "4", "--prefill-rows", "7"][..],
     ] { for retained in [false, true] {
         let mut flags = schedule.to_vec();
         if retained { flags.extend(["--use-retained-input", "--max-retained-input-mib", "8"]); }
@@ -82,7 +85,7 @@ fn cli_and_host_agree_for_original_or_retained_input_and_all_supported_schedules
 #[test]
 fn runtime_revalidates_actual_storage_retention_and_map_before_any_private_io() {
     for fault in 0..3 {
-        let mut selected = parsed("resume", &[]);
+        let mut selected = parsed("resume", &["--reuse-prefill"]);
         let admitted = selected.args.validate().unwrap();
         match fault {
             0 => selected.args.storage.store_results = false,
@@ -98,6 +101,20 @@ fn runtime_revalidates_actual_storage_retention_and_map_before_any_private_io() 
     let failure = read_config(std::path::Path::new("never-opened.json"),
         &|| Err(CandidateError::Timeout)).unwrap_err();
     assert_eq!(failure.cancellation, Some(DecodeCancellationKind::Deadline));
+}
+
+#[test]
+fn reused_document_refuses_a_cold_or_short_sampler_quote() {
+    let cold = parsed("resume", &[]);
+    let admitted = cold.args.validate().unwrap();
+    let lifetime = lifetime(&cold, &admitted);
+    let old_quote = cold.args.lifetime_limits(admitted, lifetime).unwrap();
+    let reused = parsed("resume", &["--reuse-prefill"]);
+    assert!(check_host_quote(&reused.args, &old_quote, lifetime, Duration::from_secs(30)).is_err());
+    let mut exact = reused.args.lifetime_limits(reused.args.validate().unwrap(), lifetime).unwrap();
+    check_host_quote(&reused.args, &exact, lifetime, Duration::from_secs(30)).unwrap();
+    exact.native.max_sampler_bytes -= 1;
+    assert!(check_host_quote(&reused.args, &exact, lifetime, Duration::from_secs(30)).is_err());
 }
 
 #[test]
@@ -223,7 +240,7 @@ fn only_verified_complete_progress_becomes_metadata_without_source_seed_or_sampl
     }
     let report = progress_report(progress(), id, fixed, true, selected.mode, "sentiment-sampled-map").unwrap();
     let logical = "cd".repeat(32); let source = "ef".repeat(32);
-    let response = Response {
+    let mut response = Response {
         protocol: "fnlp-candidate-int8-sentiment-sampled-document-job-v1", schema_version: 1,
         scope: "real-artifact-current-candidate", evidence: "non_authoritative",
         task: "sentiment-sampled-map", durable_unit: "complete_sampled_document",
@@ -232,7 +249,7 @@ fn only_verified_complete_progress_becomes_metadata_without_source_seed_or_sampl
         candidate_format: "fixture-portable-int8", quant_recipe: "fixture-int8",
         input_encoding: None, compute_threads: Some(4),
         prefill_schedule: admitted.prefill.map(PrefillSchedule::new).transpose().unwrap(),
-        max_selected_rows: None,
+        max_selected_rows: None, prefill_reuse_execution: None,
         output: &report,
     };
     let mut bytes = Vec::new();
@@ -252,5 +269,13 @@ fn only_verified_complete_progress_becomes_metadata_without_source_seed_or_sampl
     let text = String::from_utf8(bytes).unwrap();
     for secret in [SEED, "never-opened-job", "never-opened-key", "never-opened-limits"] {
         assert!(!text.contains(secret));
+    }
+    assert!(!value.as_object().unwrap().contains_key("prefill_reuse_execution"));
+    for execution in [INT8_SAMPLED_SENTIMENT_MAP_REUSED_PREFILL_EXECUTION,
+        INT8_SAMPLED_SENTIMENT_MAP_SPARSE_REUSED_PREFILL_EXECUTION] {
+        response.prefill_reuse_execution = Some(execution);
+        let value = serde_json::to_value(&response).unwrap();
+        assert_eq!(value["prefill_reuse_execution"], execution);
+        assert_public_metadata(&value);
     }
 }

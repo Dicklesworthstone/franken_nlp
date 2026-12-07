@@ -44,7 +44,8 @@ fn complete_document_job_preserves_sampler_source_and_all_physical_schedule_opti
         let c = command(operation, &["population.ndjson", "--samples", "7", "--temperature-milli", "800",
             "--top-p-ppm", "950000", "--top-k", "9", "--max-chunks", "11",
             "--max-chunk-bytes", "2048", "--max-tokenizer-calls", "1234",
-            "--input-encoding", "safe-bpe-v1", "--compute-threads", "4", "--prefill-rows", "7"]);
+            "--input-encoding", "safe-bpe-v1", "--compute-threads", "4", "--prefill-rows", "7",
+            "--reuse-prefill"]);
         let document = c.args.validate().unwrap();
         assert_eq!(c.mode.name(), operation);
         assert_eq!(document.common.input, PathBuf::from("population.ndjson"));
@@ -52,6 +53,7 @@ fn complete_document_job_preserves_sampler_source_and_all_physical_schedule_opti
         assert_eq!((options.samples, options.temperature_milli, options.top_p_ppm, options.top_k),
             (7, 800, 950000, Some(9)));
         assert_eq!(document.shared.compute.threads, 4);
+        assert!(c.args.document.sampled.reuse_prefill);
         assert_eq!(document.prefill.unwrap().max_batch_rows, 7);
         assert_eq!(document.mapping.chunks.max_chunks, 11);
         assert_eq!(document.mapping.chunks.max_chunk_bytes, 2048);
@@ -60,7 +62,7 @@ fn complete_document_job_preserves_sampler_source_and_all_physical_schedule_opti
     }
     let resumed = command("resume", &["--discard-uncommitted-tail"]);
     assert!(matches!(resumed.mode, RunMode::Resume { discard_uncommitted: true }));
-    for flags in [vec!["--discard-uncommitted-tail"], vec!["--reuse-prefill"],
+    for flags in [vec!["--discard-uncommitted-tail"],
         vec!["--bins", "5"], vec!["--ndjson"]] {
         let mut words = argv("start"); words.extend(flags.into_iter().map(str::to_owned));
         assert!(definition().try_get_matches_from(words).is_err());
@@ -78,6 +80,37 @@ fn complete_document_job_projection_cap_is_explicit_for_start_and_resume() {
         assert_eq!(a.memory, b.memory); assert_eq!(a.minimum_memory_bytes, b.minimum_memory_bytes);
         assert_eq!(dense.args.document.sampled.options().unwrap(), selected.args.document.sampled.options().unwrap());
         for cap in ["0", "166145"] { assert!(command(operation, &["--max-selected-rows", cap]).args.validate().is_err()); }
+    }
+}
+
+#[test]
+fn document_reuse_prices_one_address_array_without_multiplying_or_discounting_lifetime_work() {
+    for samples in [1_usize, 4, 32] {
+        let count = samples.to_string();
+        for chunks in ["1", "64"] {
+            for operation in ["start", "resume"] {
+                let flags = ["--samples", count.as_str(), "--max-chunks", chunks,
+                    "--max-selected-rows", "4096", "--compute-threads", "4", "--prefill-rows", "7"];
+                let cold = command(operation, &flags);
+                let mut reused_flags = flags.to_vec(); reused_flags.push("--reuse-prefill");
+                let reused = command(operation, &reused_flags);
+                let cold_document = cold.args.validate().unwrap();
+                let job = lifetime(&cold, &cold_document);
+                let a = cold.args.lifetime_limits(cold_document, job).unwrap();
+                let b = reused.args.lifetime_limits(reused.args.validate().unwrap(), job).unwrap();
+                let extra = (samples as u64)
+                    * std::mem::size_of::<crate::native_engine::constrained_int8::Int8JsonSamplingOptions>() as u64;
+                assert_eq!(b.native.max_sampler_bytes, a.native.max_sampler_bytes + extra);
+                assert_eq!(b.document.memory.workspace_bytes, a.document.memory.workspace_bytes + extra);
+                assert_eq!(b.execution_bytes, a.execution_bytes + extra);
+                assert_eq!(b.buffer_bytes, a.buffer_bytes);
+                assert_eq!(b.document.memory.output_reservation_bytes, a.document.memory.output_reservation_bytes);
+                assert_eq!(b.native.max_item_work, a.native.max_item_work);
+                assert_eq!(b.native.max_model_work, job.max_work.model);
+                assert_eq!(b.native.masks.max_visits_per_run, job.max_work.mask_node_visits);
+                assert_eq!(b.document.task, a.document.task);
+            }
+        }
     }
 }
 
@@ -102,7 +135,7 @@ fn top_level_candidate_dispatch_selects_owned_complete_document_jobs() {
 
 #[test]
 fn all_six_lifetime_axes_remain_exact_as_transport_items_and_attempts_change() {
-    let mut c = command("resume", &[]);
+    let mut c = command("resume", &["--reuse-prefill"]);
     let document = c.args.validate().unwrap();
     let fixed = lifetime(&c, &document);
     let a = c.args.lifetime_limits(document, fixed).unwrap();
@@ -140,7 +173,9 @@ fn all_six_lifetime_axes_remain_exact_as_transport_items_and_attempts_change() {
 #[test]
 fn exact_map_preparation_output_and_simultaneous_memory_are_independently_priced() {
     for flags in [&[][..], &["--compute-threads", "64"][..], &["--prefill-rows", "64"][..],
-        &["--input-encoding", "safe-bpe-v1", "--compute-threads", "4", "--prefill-rows", "7"][..]] {
+        &["--reuse-prefill"][..],
+        &["--reuse-prefill", "--max-selected-rows", "4096", "--input-encoding", "safe-bpe-v1",
+            "--compute-threads", "4", "--prefill-rows", "7"][..]] {
         let c = command("start", flags);
         let document = c.args.validate().unwrap();
         let fixed = lifetime(&c, &document);

@@ -56,6 +56,17 @@ fn recipe() -> Int8SampledSentimentDocumentJobRecipe {
     Int8SampledSentimentDocumentJobRecipe::new(task(), options(), planning(), mapping(), native(),
         UntrustedEncoding::ByteFallback, limits()).unwrap()
 }
+fn reuse_native() -> Int8SampledSentimentBatchLimits {
+    let mut native = native();
+    native.max_sampler_bytes = json_sampling_reuse_workspace_bytes(options().samples).unwrap();
+    native
+}
+fn scheduled_recipe(reuse: bool, selected: bool) -> Int8SampledSentimentDocumentJobRecipe {
+    let recipe = Int8SampledSentimentDocumentJobRecipe::new(task(), options(), planning(), mapping(),
+        reuse_native(), UntrustedEncoding::ByteFallback, limits()).unwrap()
+        .with_projection(selected.then_some(Int8JsonSparseLimits { max_rows_per_step: 32 })).unwrap();
+    if reuse { recipe.with_reused_prefill().unwrap() } else { recipe }
+}
 fn identity() -> ExecutionIdentity {
     static IDENTITY: OnceLock<ExecutionIdentity> = OnceLock::new();
     IDENTITY.get_or_init(|| Int8SampledSentimentPlanner::for_model(&facts(), options(), task(), planning())
@@ -170,6 +181,106 @@ fn document_selected_projection_binds_cap_and_all_nested_execution_profiles() {
         assert!(mixed.check_job_limits(limits()).is_err());
     }
 }
+
+#[test]
+fn reused_document_recipe_binds_the_complete_schedule_without_changing_semantic_or_cold_fields() {
+    use crate::canonjson::canonical_bytes;
+    let plain = recipe();
+    let original_bytes = canonical_bytes(&plain).unwrap();
+    assert_eq!(original_bytes, canonical_bytes(&recipe().with_projection(None).unwrap()).unwrap());
+    let value = serde_json::to_value(&plain).unwrap();
+    assert_eq!(value["version"], 1);
+    for absent in ["reuse_prefill", "prefill", "max_selected_rows"] {
+        assert!(value.get(absent).is_none());
+    }
+    for selected in [false, true] {
+        let cold = scheduled_recipe(false, selected);
+        let reused = scheduled_recipe(true, selected);
+        assert!(reused.reuses_prefill());
+        assert!(!cold.reuses_prefill());
+        reused.check_job_limits(limits()).unwrap();
+        let mut restored = serde_json::to_value(&reused).unwrap();
+        let cold_value = serde_json::to_value(&cold).unwrap();
+        for field in ["execution", "child_execution", "native_execution"] {
+            assert_ne!(restored[field], cold_value[field]);
+            restored[field] = cold_value[field].clone();
+        }
+        // Prompt seed, exact chunk geometry, input encoding, every work and
+        // attempt ceiling and selected-row policy survive unchanged.
+        assert_eq!(canonical_bytes(&restored).unwrap(), canonical_bytes(&cold).unwrap());
+        assert_eq!(freeze(&cold).binding.compare(&freeze(&reused).binding),
+            Err(JobError::Mismatch(MismatchField::Recipe)));
+        let prefill = Int8PrefillLimits { max_batch_rows: 4,
+            max_extra_scratch_bytes: Int8PrefillLimits::required_extra_scratch_bytes(4).unwrap() };
+        let before = scheduled_recipe(false, selected).with_prefill(prefill).unwrap().with_reused_prefill().unwrap();
+        let after = scheduled_recipe(true, selected).with_prefill(prefill).unwrap();
+        assert_eq!(canonical_bytes(&before).unwrap(), canonical_bytes(&after).unwrap());
+        assert_eq!(canonical_bytes(&after).unwrap(),
+            canonical_bytes(&after.with_reused_prefill().unwrap()).unwrap());
+    }
+}
+
+#[test]
+fn reused_document_recipe_refuses_mixed_nested_versions_and_unfunded_sample_addresses() {
+    assert!(recipe().with_reused_prefill().is_err());
+    let mut short = reuse_native();
+    short.max_sampler_bytes -= 1;
+    let short = Int8SampledSentimentDocumentJobRecipe::new(task(), options(), planning(), mapping(),
+        short, UntrustedEncoding::ByteFallback, limits()).unwrap();
+    assert!(short.with_reused_prefill().is_err());
+    for selected in [false, true] { for reuse in [false, true] { for field in 0..3 {
+        let mut mixed = scheduled_recipe(reuse, selected);
+        let opposite = scheduled_recipe(!reuse, selected);
+        match field {
+            0 => mixed.execution = opposite.execution,
+            1 => mixed.child_execution = opposite.child_execution,
+            _ => mixed.native_execution = opposite.native_execution,
+        }
+        assert!(mixed.check_job_limits(limits()).is_err(), "selected={selected} reuse={reuse} field={field}");
+        // Applying another valid builder cannot repair a substituted recipe.
+        assert!(mixed.with_reused_prefill().is_err());
+    } } }
+}
+
+fn factory_for_schedule(reuse: bool, selected: bool) -> Int8SampledSentimentDocumentJobPlanner {
+    let planner = Int8SampledSentimentPlanner::for_model(&facts(), options(), task(), planning()).unwrap();
+    let planner = if selected {
+        planner.with_selected_rows(Int8JsonSparseLimits { max_rows_per_step: 32 }).unwrap()
+    } else { planner };
+    let factory = Int8SampledSentimentDocumentJobPlanner::new(planner,
+        Arc::new(SampledSentimentVocabulary::pinned().unwrap()), mapping(), reuse_native(), limits()).unwrap();
+    if reuse { factory.with_reused_prefill().unwrap() } else { factory }
+}
+
+#[test]
+fn reused_document_factory_retains_actual_compiler_owners_and_authenticates_its_mode() {
+    for selected in [false, true] {
+        let factory = factory_for_schedule(false, selected);
+        let expected = factory.base_execution_identity().clone();
+        let preparation = factory.preparation_requirement_bytes();
+        let (before_planner, before_vocabulary) = factory.retained_owners();
+        let reused = factory.with_reused_prefill().unwrap();
+        let (after_planner, after_vocabulary) = reused.retained_owners();
+        assert!(Arc::ptr_eq(&before_planner, &after_planner));
+        assert!(Arc::ptr_eq(&before_vocabulary, &after_vocabulary));
+        assert_eq!(reused.base_execution_identity(), &expected);
+        assert_eq!(reused.sampling_options(), &options());
+        assert_eq!(reused.preparation_requirement_bytes(), preparation);
+        assert_eq!(reused.job_limits(), limits());
+        assert_eq!(reused.mapping_limits().max_model_work, native().max_item_work);
+        assert_eq!(reused.native_limits().max_model_work, native().max_model_work);
+        assert_eq!(reused.native_limits().masks.max_visits_per_run, native().masks.max_visits_per_run);
+        assert!(reused.reuses_prefill());
+        assert!(reused.compiler.reuses_prefill());
+        reused.check_job_limits(limits()).unwrap();
+        let mut switched_recipe = factory_for_schedule(false, selected);
+        switched_recipe.recipe = switched_recipe.recipe.with_reused_prefill().unwrap();
+        assert!(switched_recipe.check_job_limits(limits()).is_err());
+        let mut changed_seed = factory_for_schedule(true, selected);
+        changed_seed.recipe.sampling.effective_seed[0] ^= 1;
+        assert!(changed_seed.check_job_limits(limits()).is_err());
+    }
+}
 #[test]
 fn actual_factory_keeps_effective_seed_native_identity_encoding_and_retained_owners() {
     let vocabulary = Arc::new(SampledSentimentVocabulary::pinned().unwrap());
@@ -239,6 +350,9 @@ impl Fixture {
     fn new(events: Rc<Events>, fail: bool) -> Self {
         Self { identity: identity(), recipe: recipe(), events, fail }
     }
+    fn scheduled(events: Rc<Events>, fail: bool, reuse: bool, selected: bool) -> Self {
+        Self { identity: identity(), recipe: scheduled_recipe(reuse, selected), events, fail }
+    }
 }
 impl BatchProcessor for Fixture {
     type Args = SampledSentimentBatchArgs;
@@ -294,6 +408,86 @@ fn retained_restart_keeps_failed_attempt_debits_and_commits_each_complete_item_o
     assert!(complete.step(&mut Continue).unwrap().is_none());
     assert_eq!(*events.ids.borrow(), vec!["alpha", "alpha", "beta"]);
 }
+
+#[test]
+fn reused_original_and_retained_populations_keep_complete_attempt_debits_and_committed_records() {
+    for retained in [false, true] { for selected in [false, true] {
+        let root = Root::new(); let events = Rc::new(Events::default()); let population = inputs();
+        let failed = Fixture::scheduled(Rc::clone(&events), true, true, selected);
+        let mut first = if retained {
+            JobRunner::create_with_retained_inputs(&root.0, key(), JobId([9; 16]), limits(), retention(),
+                &population, failed, &mut Continue)
+        } else {
+            JobRunner::create(&root.0, key(), JobId([9; 16]), limits(), &population, failed, &mut Continue)
+        }.unwrap();
+        assert!(first.step(&mut Continue).is_err());
+        assert_eq!(first.progress().attempts, 1);
+        assert_eq!(first.progress().committed, 0);
+        assert_eq!(first.progress().reserved_work,
+            JobWork { model: work(1), mask_node_visits: native().masks.max_visits_per_item });
+        drop(first);
+        let pending = Fixture::scheduled(Rc::clone(&events), false, true, selected);
+        let mut resumed = if retained {
+            JobRunner::resume_with_retained_inputs(&root.0, key(), JobId([9; 16]), limits(), retention(),
+                pending, TailPolicy::Refuse, &mut Continue)
+        } else {
+            JobRunner::resume(&root.0, key(), JobId([9; 16]), limits(), &population,
+                pending, TailPolicy::Refuse, &mut Continue)
+        }.unwrap();
+        let progress = resumed.run(&mut Continue).unwrap();
+        assert_eq!(progress.attempts, 3);
+        assert_eq!(progress.committed, 2);
+        assert_eq!(progress.reserved_work, limits().max_work);
+        assert_eq!(*events.ids.borrow(), vec!["alpha", "alpha", "beta"]);
+        assert_eq!(resumed.read_committed(0, &mut Continue).unwrap(), br#""alpha""#);
+        assert_eq!(resumed.read_committed(1, &mut Continue).unwrap(), br#""beta""#);
+        assert!(!events.live.get());
+        drop(resumed);
+        let complete = Fixture::scheduled(Rc::clone(&events), false, true, selected);
+        let mut complete = if retained {
+            JobRunner::resume_with_retained_inputs(&root.0, key(), JobId([9; 16]), limits(), retention(),
+                complete, TailPolicy::Refuse, &mut Continue)
+        } else {
+            JobRunner::resume(&root.0, key(), JobId([9; 16]), limits(), &population,
+                complete, TailPolicy::Refuse, &mut Continue)
+        }.unwrap();
+        assert!(complete.step(&mut Continue).unwrap().is_none());
+        assert_eq!(complete.progress().attempts, 3);
+        assert_eq!(*events.ids.borrow(), vec!["alpha", "alpha", "beta"]);
+    } }
+}
+
+#[test]
+fn changed_document_reuse_mode_refuses_original_and_retained_resume_before_tail_repair() {
+    use std::io::Write;
+    for retained in [false, true] { for stored_reuse in [false, true] {
+        let root = Root::new(); let events = Rc::new(Events::default()); let population = inputs();
+        let original = Fixture::scheduled(Rc::clone(&events), false, stored_reuse, true);
+        let started = if retained {
+            JobRunner::create_with_retained_inputs(&root.0, key(), JobId([9; 16]), limits(), retention(),
+                &population, original, &mut Continue)
+        } else {
+            JobRunner::create(&root.0, key(), JobId([9; 16]), limits(), &population, original, &mut Continue)
+        }.unwrap();
+        drop(started);
+        let mut spool = fs::OpenOptions::new().append(true).open(root.0.join("results.spool")).unwrap();
+        spool.write_all(b"uncommitted schedule tail").unwrap();
+        spool.sync_all().unwrap();
+        drop(spool);
+        let before = fs::read(root.0.join("results.spool")).unwrap();
+        let changed = Fixture::scheduled(Rc::clone(&events), false, !stored_reuse, true);
+        let resumed = if retained {
+            JobRunner::resume_with_retained_inputs(&root.0, key(), JobId([9; 16]), limits(), retention(),
+                changed, TailPolicy::DiscardUncommitted, &mut Continue)
+        } else {
+            JobRunner::resume(&root.0, key(), JobId([9; 16]), limits(), &population,
+                changed, TailPolicy::DiscardUncommitted, &mut Continue)
+        };
+        assert_eq!(resumed.err().unwrap(), JobRunError::Storage(JobError::Mismatch(MismatchField::Recipe)));
+        assert_eq!(fs::read(root.0.join("results.spool")).unwrap(), before);
+        assert!(events.ids.borrow().is_empty());
+    } }
+}
 #[test]
 fn changed_private_seed_refuses_before_replay_or_result_tail_repair() {
     use std::io::Write;
@@ -333,7 +527,7 @@ fn changing_selected_cap_refuses_retained_resume_before_tail_repair_or_execution
 }
 #[test]
 fn each_lifetime_work_axis_remains_spent_after_restart() {
-    for axis in 0..6 {
+    for reuse in [false, true] { for axis in 0..6 {
         let root = Root::new(); let events = Rc::new(Events::default()); let population = inputs();
         let mut selected = limits();
         selected.max_work = JobWork { model: work(1), mask_node_visits: native().masks.max_visits_per_item };
@@ -354,7 +548,7 @@ fn each_lifetime_work_axis_remains_spent_after_restart() {
             _ => cap.mask_node_visits = selected.max_work.mask_node_visits }
         selected.max_work = cap;
         let make = |fail| {
-            let mut fixture = Fixture::new(Rc::clone(&events), fail);
+            let mut fixture = Fixture::scheduled(Rc::clone(&events), fail, reuse, false);
             fixture.recipe.native.max_model_work = selected.max_work.model;
             fixture.recipe.native.max_mask_visits_per_run = selected.max_work.mask_node_visits;
             fixture.recipe.job = selected; fixture
@@ -367,6 +561,6 @@ fn each_lifetime_work_axis_remains_spent_after_restart() {
         let error = resumed.step(&mut Continue).unwrap_err();
         assert_eq!(error, JobRunError::Storage(JobError::WorkLimit));
         assert_eq!(resumed.progress().attempts, 1);
-        assert_eq!(events.ids.borrow().len(), 1, "axis {axis}");
-    }
+        assert_eq!(events.ids.borrow().len(), 1, "reuse={reuse} axis={axis}");
+    } }
 }

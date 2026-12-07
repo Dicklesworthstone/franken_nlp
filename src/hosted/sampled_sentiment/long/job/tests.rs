@@ -104,6 +104,97 @@ fn compact_encoding_and_composed_prefill_teams_are_each_charged_once() {
 }
 
 #[test]
+fn reused_document_jobs_reserve_sample_addresses_once_across_storage_and_worker_modes() {
+    let mut reuse_work = work();
+    reuse_work.max_sampler_bytes = json_sampling_reuse_workspace_bytes(options().samples).unwrap();
+    let extra = (options().samples as u64)
+        * std::mem::size_of::<crate::native_engine::constrained_int8::Int8JsonSamplingOptions>() as u64;
+    assert_eq!(reuse_work.max_sampler_bytes, work().max_sampler_bytes + extra);
+    for encoding in [UntrustedEncoding::ByteFallback, UntrustedEncoding::SafeBpeV1(SafeBpeLimits {
+        max_input_bytes: 65536, max_output_tokens: 65536,
+        max_pair_checks: 4_000_000, max_pair_bytes: 64_000_000 })] {
+        for input in [JobInputMemory::CompletePopulation, JobInputMemory::RetainedRecord] {
+            for (prompt, threads) in [(None, None), (Some(prefill(4)), None),
+                (None, Some(4)), (Some(prefill(4)), Some(4))] {
+                let original = quote(&encoding, input, prompt, threads);
+                let reused = int8_sampled_sentiment_document_job_requirements_reusing_prefill(
+                    task(), planning(), mapping(), &options(), &encoding, reuse_work,
+                    limits(), host(&encoding), input, prompt, threads).unwrap();
+                assert_eq!(reused.document.native, original.document.native);
+                assert_eq!(reused.document.input_bytes, original.document.input_bytes);
+                assert_eq!(reused.document.output_reservation_bytes, original.document.output_reservation_bytes);
+                assert_eq!(reused.document.max_output_bytes, original.document.max_output_bytes);
+                assert_eq!(reused.document.max_output_tokens, original.document.max_output_tokens);
+                assert_eq!(reused.team_workspace_bytes, original.team_workspace_bytes);
+                assert_eq!(reused.document.workspace_bytes, original.document.workspace_bytes + extra);
+                assert_eq!(reused.total_bytes().unwrap(), original.total_bytes().unwrap() + extra);
+                // The map quote reserves its full sampler cap; the explicit
+                // schedule validates that allowance without charging it twice.
+                let same_allowance = int8_sampled_sentiment_document_job_requirements(
+                    task(), planning(), mapping(), &options(), &encoding, reuse_work,
+                    limits(), host(&encoding), input, prompt, threads).unwrap();
+                assert_eq!(reused, same_allowance);
+            }
+        }
+    }
+}
+
+#[test]
+fn reused_document_job_checks_address_capacity_before_storage_or_native_execution() {
+    let encoding = UntrustedEncoding::ByteFallback;
+    let input = JobInputMemory::RetainedRecord;
+    let mut short = work();
+    short.max_sampler_bytes = json_sampling_reuse_workspace_bytes(options().samples).unwrap() - 1;
+    assert!(int8_sampled_sentiment_document_job_requirements(task(), planning(), mapping(),
+        &options(), &encoding, short, limits(), host(&encoding), input, None, None).is_ok());
+    assert!(int8_sampled_sentiment_document_job_requirements_reusing_prefill(task(), planning(), mapping(),
+        &options(), &encoding, short, limits(), host(&encoding), input, None, None).is_err());
+    let mut generous = work();
+    generous.max_sampler_bytes = json_sampling_reuse_workspace_bytes(32).unwrap();
+    for samples in [0_usize, 33, usize::MAX] {
+        let mut bad = options();
+        bad.samples = samples;
+        assert!(int8_sampled_sentiment_document_job_requirements_reusing_prefill(task(), planning(), mapping(),
+            &bad, &encoding, generous, limits(), host(&encoding), input, None, None).is_err());
+    }
+    let mut overflow = work();
+    overflow.max_sampler_bytes = u64::MAX;
+    assert!(int8_sampled_sentiment_document_job_requirements_reusing_prefill(task(), planning(), mapping(),
+        &options(), &encoding, overflow, limits(), host(&encoding), input, None, None).is_err());
+}
+
+#[test]
+fn reused_document_jobs_keep_all_six_lifetime_work_axes_and_complete_output_reservations() {
+    let encoding = UntrustedEncoding::ByteFallback;
+    let mut reuse_work = work();
+    reuse_work.max_sampler_bytes = json_sampling_reuse_workspace_bytes(options().samples).unwrap();
+    for axis in 0..6 {
+        let mut changed = limits();
+        match axis {
+            0 => changed.max_work.model.forward_positions -= 1,
+            1 => changed.max_work.model.projected_logits -= 1,
+            2 => changed.max_work.model.attention_pairs -= 1,
+            3 => changed.max_work.model.projections.dot_products -= 1,
+            4 => changed.max_work.model.projections.multiply_accumulates -= 1,
+            _ => changed.max_work.mask_node_visits -= 1,
+        }
+        assert!(int8_sampled_sentiment_document_job_requirements_reusing_prefill(task(), planning(), mapping(),
+            &options(), &encoding, reuse_work, changed, host(&encoding), JobInputMemory::RetainedRecord,
+            Some(prefill(4)), Some(4)).is_err(), "lifetime work axis {axis}");
+    }
+    let mut too_small = limits();
+    too_small.max_result_bytes -= 1;
+    assert!(int8_sampled_sentiment_document_job_requirements_reusing_prefill(task(), planning(), mapping(),
+        &options(), &encoding, reuse_work, too_small, host(&encoding), JobInputMemory::CompletePopulation,
+        None, None).is_err());
+    let mut too_small = host(&encoding);
+    too_small.preparation_reserve_bytes -= 1;
+    assert!(int8_sampled_sentiment_document_job_requirements_reusing_prefill(task(), planning(), mapping(),
+        &options(), &encoding, reuse_work, limits(), too_small, JobInputMemory::CompletePopulation,
+        None, None).is_err());
+}
+
+#[test]
 fn every_lifetime_work_axis_is_exact_before_any_job_storage_opens() {
     let encoding = UntrustedEncoding::ByteFallback;
     for axis in 0..6 {

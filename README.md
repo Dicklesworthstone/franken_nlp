@@ -2244,8 +2244,8 @@ The command requires `--model`, `--memory-mib` and a 64-digit lowercase hexadeci
 output are admitted before weights load. Byte-preserving source encoding is the
 default; explicit `--input-encoding safe-bpe-v1` and `--prefill-rows 1..64` add
 compact source encoding and bounded layer-major prompts. By default samples start
-with fresh logical KV. Explicit `--reuse-prefill` on the one-request and resident
-`sentiment-sampled-batch` routes retains the current axis's private prompt prefix
+with fresh logical KV. Explicit `--reuse-prefill` on all six one-request,
+resident and durable sampled routes retains the current axis's private prompt prefix
 inside one session and replays its final token for later independent samples.
 It composes with prefill and persistent workers, preserves semantic draw addresses,
 keeps conservative cold-work admission and reports actual per-sample work.
@@ -2301,6 +2301,13 @@ mask and output limits. Explicit compact encoding, bounded prompt prefill and
 persistent INT8 workers compose with the same document plan. Failed chunks
 cannot produce a completed document. See the
 [complete-document usage and API guide](docs/native-sampled-sentiment-int8.md#complete-document-sampled-maps).
+
+`sentiment-sampled-document-job start|resume` also accepts `--reuse-prefill`.
+It reuses only each current chunk/axis prompt, authenticates the complete
+document and nested execution modes, and retains full cold work charges for
+every attempted document. A failed chunk leaves the document uncommitted;
+resume preserves prior charges and the original sample addresses. Both
+original-population and explicitly retained-input replay use this contract.
 
 ### Resident and durable complete-document populations
 

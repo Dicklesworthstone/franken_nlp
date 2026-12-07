@@ -43,7 +43,7 @@ pub(in crate::candidate_cli) fn definition() -> clap::Command {
             .long_help("Retain only the current chunk and axis's private prompt prefix across samples. Preserves semantic sample addresses and the complete cold-work allowance while reporting actual work. Composes with selected rows, compact input, numerical teams and bounded layer-major prefill. Extra sample-address storage is admitted before private IO. No cross-chunk or cross-request cache; cold execution remains the default."))
 }
 
-// Retained-job recipes do not yet implement document reuse.
+// The public map, corpus and retained-job routes attach explicit reuse above.
 fn definition_without_reuse() -> clap::Command {
     let command = SampledSentimentCommand::augment_args(
         clap::Command::new("sentiment-sampled-map")

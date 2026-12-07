@@ -109,8 +109,8 @@ pub(super) fn definition() -> clap::Command {
             .help("Reuse the current axis's exact in-session prompt prefix across independently addressed samples"))
 }
 
-// Retained jobs inherit the common arguments without accepting an execution
-// schedule that their immutable processor recipe does not implement.
+// Routes attach their supported execution controls explicitly to these common
+// arguments; the derived argument struct never silently enables a schedule.
 fn definition_without_reuse() -> clap::Command {
     compute::definition(input_encoding::definition(SampledSentimentCommand::augment_args(
         clap::Command::new("sentiment-sampled")

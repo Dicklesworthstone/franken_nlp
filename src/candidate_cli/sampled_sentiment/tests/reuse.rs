@@ -77,13 +77,27 @@ fn invalid_reused_sample_counts_refuse_before_input_or_output_io() {
 }
 
 #[test]
-fn retained_document_jobs_reject_unwired_prefill_reuse() {
-    for args in [
-        vec!["candidate", "sentiment-sampled-document-job", "start", "--reuse-prefill"],
-        vec!["candidate", "sentiment-sampled-document-job", "resume", "--reuse-prefill"],
-    ] {
-        let failure = crate::candidate_cli::definition().try_get_matches_from(args).unwrap_err();
-        assert_eq!(failure.kind(), clap::error::ErrorKind::UnknownArgument);
+fn retained_document_jobs_route_explicit_reuse_to_the_complete_map_policy() {
+    let seed = "4a".repeat(32);
+    for operation in ["start", "resume"] {
+        let matches = crate::candidate_cli::definition().try_get_matches_from([
+            "candidate", "sentiment-sampled-document-job", operation,
+            "--reuse-prefill", "--samples", "3", "--max-selected-rows", "4096",
+            "--prefill-rows", "4", "--compute-threads", "4",
+            "--model", "unopened-model.fnlpq", "--memory-mib", "131072", "--seed", seed.as_str(),
+            "--store-results", "--job-dir", "unopened-job", "--key-file", "unopened-key",
+            "--job-id", "00112233445566778899aabbccddeeff00", "--limits", "unopened-limits.json",
+        ]).unwrap();
+        let CandidateCommand::SampledSentimentDocumentJob(command) =
+            CandidateCommand::from_matches(&matches).unwrap()
+            else { panic!("complete document job route required"); };
+        let admitted = command.args.validate().unwrap();
+        assert!(command.args.document.sampled.reuse_prefill);
+        assert_eq!(command.args.document.sampled.sampler_bytes().unwrap(),
+            json_sampling_reuse_workspace_bytes(3).unwrap());
+        assert_eq!(command.args.document.sampled.max_selected_rows, Some(4096));
+        assert_eq!(admitted.prefill.unwrap().max_batch_rows, 4);
+        assert_eq!(admitted.shared.compute.threads, 4);
     }
 }
 

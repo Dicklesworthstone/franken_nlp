@@ -8,7 +8,8 @@ pub use long::{Int8SampledSentimentMapHostConfig, Int8SampledSentimentDocumentBa
 #[cfg(all(feature = "metadata-store", target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub use long::{Int8SampledSentimentDocumentJobRequirements,
-    int8_sampled_sentiment_document_job_requirements};
+    int8_sampled_sentiment_document_job_requirements,
+    int8_sampled_sentiment_document_job_requirements_reusing_prefill};
 
 use super::*;
 use crate::{

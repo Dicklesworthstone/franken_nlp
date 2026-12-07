@@ -11,7 +11,8 @@ use crate::{
     jobs::{JobInputMemory, JobLimits, JobProgress, JobWork, population::JobPopulation,
         runner::{JobRunError, sampled_sentiment::quantized::long::{Int8SampledSentimentDocumentJobPlanner,
             Int8SampledSentimentDocumentJobProcessor}}},
-    native_engine::strict_int8::projection::Int8ProjectionExecutor,
+    native_engine::{constrained_int8::json_sampling_reuse_workspace_bytes,
+        strict_int8::projection::Int8ProjectionExecutor},
     tasks::sentiment::sampled::quantized::long::memory::MIN_INT8_SAMPLED_SENTIMENT_MAP_PREPARATION_BYTES,
 };
 use super::corpus::DocumentAdmission;
@@ -43,7 +44,40 @@ pub fn int8_sampled_sentiment_document_job_requirements(task: TaskBudget,
     work: Int8SampledSentimentBatchLimits, job: JobLimits, host: JobHostLimits,
     input: JobInputMemory, prefill: Option<Int8PrefillLimits>, compute_threads: Option<usize>)
     -> Result<Int8SampledSentimentDocumentJobRequirements, HostedJobError> {
+    document_job_requirements(task, planning, mapping, options, encoding, work, job,
+        host, input, prefill, compute_threads, false)
+}
+
+/// Price explicit same-chunk/axis prompt reuse for a retained population.
+/// The exact sample addresses must fit the declared sampler allowance, which
+/// the complete-document quote already reserves once. Cold native and mask
+/// work remains the immutable lifetime debit on success, failure and resume.
+#[allow(clippy::too_many_arguments)]
+pub fn int8_sampled_sentiment_document_job_requirements_reusing_prefill(task: TaskBudget,
+    planning: SampledSentimentLimits, mapping: Int8SampledSentimentMapLimits,
+    options: &SampledSentimentOptions, encoding: &UntrustedEncoding,
+    work: Int8SampledSentimentBatchLimits, job: JobLimits, host: JobHostLimits,
+    input: JobInputMemory, prefill: Option<Int8PrefillLimits>, compute_threads: Option<usize>)
+    -> Result<Int8SampledSentimentDocumentJobRequirements, HostedJobError> {
+    document_job_requirements(task, planning, mapping, options, encoding, work, job,
+        host, input, prefill, compute_threads, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn document_job_requirements(task: TaskBudget,
+    planning: SampledSentimentLimits, mapping: Int8SampledSentimentMapLimits,
+    options: &SampledSentimentOptions, encoding: &UntrustedEncoding,
+    work: Int8SampledSentimentBatchLimits, job: JobLimits, host: JobHostLimits,
+    input: JobInputMemory, prefill: Option<Int8PrefillLimits>, compute_threads: Option<usize>,
+    reuse_prefill: bool) -> Result<Int8SampledSentimentDocumentJobRequirements, HostedJobError> {
     work.validate().map_err(HostedError::BatchSetup)?;
+    if reuse_prefill {
+        let sampler_bytes = json_sampling_reuse_workspace_bytes(options.samples)
+            .map_err(|error| HostedError::SampledSentiment(error.into()))?;
+        if sampler_bytes > work.max_sampler_bytes {
+            return Err(HostedError::Limits("INT8 sampled document job reused sampler admission").into());
+        }
+    }
     let buffers = host.required_buffer_bytes_for_input(job, input)?;
     let lifetime = JobWork { model: work.max_model_work, mask_node_visits: work.masks.max_visits_per_run };
     if job.max_work != lifetime || job.max_id_bytes > 256
@@ -99,6 +133,8 @@ impl NlpEngine {
     /// Start or resume independent sampled maps over complete original
     /// documents. SourceJobRequest explicitly chooses original input or
     /// authenticated retained replay. Failed attempts never refund work.
+    /// Prompt reuse is selected only by the immutable planner; each current
+    /// chunk/axis prefix remains private to this invocation and is not saved.
     pub fn job_int8_sampled_sentiment_documents<R>(&self, model: &ResidentInt8,
         planner: Int8SampledSentimentDocumentJobPlanner, request: SourceJobRequest,
         limits: JobHostLimits, reader: R, cancellation: CancellationToken)
@@ -135,10 +171,10 @@ impl NlpEngine {
         check_model_identity(model.artifact_identity(), planner.base_execution_identity())?;
         planner.check_job_limits(request.limits).map_err(HostedError::BatchSetup)?;
         let prefill = planner.prefill_limits();
-        let required = int8_sampled_sentiment_document_job_requirements(planner.task_budget(),
+        let required = document_job_requirements(planner.task_budget(),
             planner.planning_limits(), planner.mapping_limits(), planner.sampling_options(),
             planner.document_encoding(), planner.native_limits(), request.limits, limits,
-            request.mode.input_memory(), prefill, team.map(|(_, width)| width))?;
+            request.mode.input_memory(), prefill, team.map(|(_, width)| width), planner.reuses_prefill())?;
         if planner.preparation_requirement_bytes() > limits.preparation_reserve_bytes {
             return Err(HostedError::Limits("INT8 sampled document job retained compiler").into());
         }
@@ -176,6 +212,7 @@ impl<R: BufRead> JobExecution<R> {
         let mapping = planner.mapping_limits(); let work = planner.native_limits();
         let options = planner.sampling_options().clone();
         let selected_rows = planner.selected_rows();
+        let reuse_prefill = planner.reuses_prefill();
         let population = match read_population(&mut self.input.value.reader, &request, self.limits.transport, control) {
             Ok(Population::Original(original)) => {
                 // Keep these same authenticated bytes outside the runner and
@@ -198,10 +235,10 @@ impl<R: BufRead> JobExecution<R> {
         self._kv = Some(self.kv.take().ok_or(HostedError::Limits("INT8 sampled job KV admission consumed"))?.commit()?);
         self._scratch = Some(self.scratch.take()
             .ok_or(HostedError::Limits("INT8 sampled job scratch admission consumed"))?.commit()?);
-        let admission = DocumentAdmission::for_job(&self.lease, model.artifact_identity(),
+        let admission = DocumentAdmission::for_job_scheduled(&self.lease, model.artifact_identity(),
             self.limits.native.context_tokens, need.native.kv_bytes, mapping, work,
             self.limits.preparation_reserve_bytes, need.output_reservation_bytes,
-            need.max_output_bytes, need.max_output_tokens, &options, selected_rows);
+            need.max_output_bytes, need.max_output_tokens, &options, selected_rows, reuse_prefill);
         let result = (|| {
             let processor = Int8SampledSentimentDocumentJobProcessor::new(planner, &mut engine, admission)
                 .map_err(JobRunError::Processor)?;

@@ -8,6 +8,7 @@ use crate::{
         sampled_sentiment::map::job::{JobArgs, JobExecutionLimits, storage_failure},
         runtime::owned_jobs::{self as owned, open_mode, progress_report}},
     hosted::{int8_sampled_sentiment_document_job_requirements,
+        int8_sampled_sentiment_document_job_requirements_reusing_prefill,
         corpus::jobs::{HostedJobError, JobHostLimits, SourceJobRequest}},
     jobs::{JobError, JobLimits, JobSecret,
         runner::{JobRunError, sampled_sentiment::quantized::long::Int8SampledSentimentDocumentJobPlanner}},
@@ -42,6 +43,9 @@ pub(in crate::candidate_cli) fn execute<R: Read + Send + 'static>(mode: RunMode,
         |error| task_failure(error.into()))?);
     let planner = checked_stage(Int8SampledSentimentDocumentJobPlanner::new(compiler, vocabulary,
         document.mapping, limits.native, lifetime), &check, batch_failure)?;
+    let planner = checked_stage(if job.document.sampled.reuse_prefill {
+        planner.with_reused_prefill()
+    } else { Ok(planner) }, &check, batch_failure)?;
     let planner = checked_stage(match document.prefill {
         Some(prefill) => planner.with_layer_major_prefill(prefill),
         None => Ok(planner),
@@ -51,6 +55,7 @@ pub(in crate::candidate_cli) fn execute<R: Read + Send + 'static>(mode: RunMode,
         || planner.max_result_bytes() != document.memory.max_output_bytes
         || planner.document_encoding() != &document.encoding
         || planner.selected_rows() != checked_stage(job.document.sampled.selected_rows(), &check, setup_failure)?
+        || planner.reuses_prefill() != job.document.sampled.reuse_prefill
         || planner.task_budget() != document.task
         || planner.prefill_limits().map(|p| (p.max_batch_rows, p.max_extra_scratch_bytes))
             != document.prefill.map(|p| (p.max_batch_rows, p.max_extra_scratch_bytes)) {
@@ -89,6 +94,10 @@ pub(in crate::candidate_cli) fn execute<R: Read + Send + 'static>(mode: RunMode,
         compute_threads: (document.shared.compute.threads > 1).then_some(document.shared.compute.threads),
         prefill_schedule: document.prefill.map(PrefillSchedule::new).transpose().map_err(setup_failure)?,
         max_selected_rows: job.document.sampled.max_selected_rows,
+        prefill_reuse_execution: job.document.sampled.reuse_prefill.then_some(
+            if job.document.sampled.max_selected_rows.is_some() {
+                INT8_SAMPLED_SENTIMENT_MAP_SPARSE_REUSED_PREFILL_EXECUTION
+            } else { INT8_SAMPLED_SENTIMENT_MAP_REUSED_PREFILL_EXECUTION }),
         output: &report,
     };
     // The host has joined every numerical worker and durable item commit.
@@ -99,11 +108,18 @@ pub(in crate::candidate_cli) fn execute<R: Read + Send + 'static>(mode: RunMode,
 fn check_host_quote(job: &JobArgs, limits: &JobExecutionLimits, lifetime: JobLimits, remaining: Duration)
     -> Result<(), Failure> {
     let document = &limits.document;
-    let quote = int8_sampled_sentiment_document_job_requirements(document.task, limits.planning,
-        document.mapping, &job.document.sampled.options().map_err(setup_failure)?,
-        &document.encoding, limits.native, lifetime, host_limits(limits, remaining),
-        job.storage.input_retention.input_memory().map_err(storage_failure)?, document.prefill,
-        (document.shared.compute.threads > 1).then_some(document.shared.compute.threads)).map_err(job_failure)?;
+    let options = job.document.sampled.options().map_err(setup_failure)?;
+    let input = job.storage.input_retention.input_memory().map_err(storage_failure)?;
+    let threads = (document.shared.compute.threads > 1).then_some(document.shared.compute.threads);
+    let quote = if job.document.sampled.reuse_prefill {
+        int8_sampled_sentiment_document_job_requirements_reusing_prefill(document.task, limits.planning,
+            document.mapping, &options, &document.encoding, limits.native, lifetime,
+            host_limits(limits, remaining), input, document.prefill, threads)
+    } else {
+        int8_sampled_sentiment_document_job_requirements(document.task, limits.planning,
+            document.mapping, &options, &document.encoding, limits.native, lifetime,
+            host_limits(limits, remaining), input, document.prefill, threads)
+    }.map_err(job_failure)?;
     if quote.document != document.memory || quote.document.input_bytes != limits.buffer_bytes
         || quote.team_workspace_bytes != document.shared.compute.workspace_bytes
         || quote.total_bytes().map_err(map_host_failure)? != limits.execution_bytes
@@ -208,6 +224,8 @@ struct Response<'a, T: Serialize> {
     prefill_schedule: Option<PrefillSchedule>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_selected_rows: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prefill_reuse_execution: Option<&'static str>,
     output: &'a T,
 }
 

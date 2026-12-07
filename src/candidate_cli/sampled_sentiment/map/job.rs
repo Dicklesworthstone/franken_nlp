@@ -26,9 +26,9 @@ pub(in crate::candidate_cli) struct JobArgs {
 
 pub(in crate::candidate_cli) fn definition() -> clap::Command {
     let operation = |name: &'static str, about: &'static str| {
-        let command = StorageArgs::augment_args(super::definition_without_reuse().name(name).about(about)
+        let command = StorageArgs::augment_args(super::definition().name(name).about(about)
             .long_about("Retain and resume complete sampled sentiment documents from an exact {id,text,task_args?} NDJSON population on one resident INT8 candidate. Every original source is losslessly partitioned and all chunk/axis/sample generations must validate before its complete result can commit. Omitted task_args selects all four axes; records may choose axes and a complete tighter task budget. The seed, sampler, chunking, encoding, result limits and optional prefill schedule are authenticated and must match on resume. Requires --store-results, an existing protected --job-dir, --key-file, --job-id and immutable --limits. JobLimits.max_work owns all five native lifetime counters and mask_node_visits, including failed attempts. Chunks, samples, item count and restart never replenish that work. CLI work and mask flags cap one complete document. Pending documents keep their original item/chunk/axis/sample addresses. Repeat the COMPLETE original population unless explicit retained-input creation and replay are selected. Stdout contains metadata only. --materialize publishes complete verified results after all items commit. --compute-threads retains one team across every chunk and item and composes with bounded --prefill-rows; worker width may change on resume, while the declared prefill policy stays fixed. Compact safe-bpe-v1 shares one tokenizer-work ledger across all probes, chunk plans, records and refused preparations in this invocation. That finite policy is authenticated; its invocation allowance does not replenish persisted native work or attempts. Complete planner, durable population, sampler, result and physical-schedule memory are admitted before key/model/population IO. No flush controls, automatic retry, partial-document commits, truncation or calibrated-confidence claim. Requires metadata-store and asupersync-runtime on Linux x86-64/AArch64.")
-            .after_help(job_cli::INPUT_RETENTION_HELP)
+            .after_help(format!("--reuse-prefill keeps only the current chunk/axis prompt across its independent samples. The authenticated document, chunk and native execution versions must match on resume. Every complete document still reserves its full cold native and mask attempt charge. Reuse composes with selected rows, compact input, bounded prompt morsels and persistent workers; its one sample-address array is admitted before key/model/population IO.\n\n{}", job_cli::INPUT_RETENTION_HELP))
             .after_long_help("Repeat all semantic options on resume. Original source bytes and the actual private sampler recipe authenticate before tail repair or inference. A pending document restarts as one durable unit. Diagnostics never contain source, samples, seed or private recipe hashes. Reporting failure may occur after committed progress; authenticate status or explicitly resume before deciding what remains.")
             .mut_arg("input", |arg| arg.help("COMPLETE original NDJSON population; omit with --use-retained-input; '-' reads stdin"))
             .mut_arg("max_input_bytes", |arg| arg.help("Outer cap on each complete NDJSON envelope; immutable stored input ceiling must fit"))
@@ -111,7 +111,7 @@ impl JobArgs {
             masks: ExtractionMaskBudget { per_mask: sampled.masks(),
                 max_visits_per_item: sampled.max_mask_node_visits,
                 max_visits_per_run: job.max_work.mask_node_visits },
-            max_sampler_bytes: json_sampling_workspace_bytes().map_err(|_| CandidateError::Arguments)?,
+            max_sampler_bytes: sampled.sampler_bytes()?,
         };
         native.validate().map_err(|_| Failure::usage("int8_sampled_document_job_lifetime_work"))?;
         let transport = PopulationReadLimits {

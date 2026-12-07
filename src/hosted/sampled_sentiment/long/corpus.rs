@@ -252,12 +252,11 @@ impl<R: BufRead, W: Write> StreamExecution<R, W> {
             .ok_or(HostedError::Limits("INT8 sampled stream KV admission consumed"))?.commit()?);
         self._scratch = Some(self.scratch.take()
             .ok_or(HostedError::Limits("INT8 sampled stream scratch admission consumed"))?.commit()?);
-        let mut admission = DocumentAdmission::for_job(&self.lease, model.artifact_identity(),
+        let admission = DocumentAdmission::for_job_scheduled(&self.lease, model.artifact_identity(),
             config.document.native.context_tokens, self.required.native.kv_bytes,
             config.document.mapping, config.work_limits(), self.required.input_bytes,
             self.required.output_reservation_bytes, self.required.max_output_bytes,
-            self.required.max_output_tokens, &config.document.options, config.document.selected_rows);
-        admission.capacity.reuse_prefill = reuse_prefill;
+            self.required.max_output_tokens, &config.document.options, config.document.selected_rows, reuse_prefill);
         let result = {
             let mut processor = match config.document.prefill {
                 None => NativeInt8SampledSentimentDocumentBatch::new(planner, &mut engine, admission),
@@ -300,15 +299,16 @@ impl<'a> DocumentAdmission<'a> {
     /// Retained jobs use the same admission and retain the guarded complete
     /// output through spool synchronization and journal acknowledgement.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn for_job(lease: &'a EngineLease, model: &'a ArtifactIdentity,
+    pub(super) fn for_job_scheduled(lease: &'a EngineLease, model: &'a ArtifactIdentity,
         context: usize, kv_bytes: u64, mapping: Int8SampledSentimentMapLimits,
         work: Int8SampledSentimentBatchLimits, preparation_bytes: u64,
         output_reservation_bytes: u64, max_output_bytes: u64, max_output_tokens: u64,
-        options: &SampledSentimentOptions, selected_rows: Option<Int8JsonSparseLimits>) -> Self {
+        options: &SampledSentimentOptions, selected_rows: Option<Int8JsonSparseLimits>,
+        reuse_prefill: bool) -> Self {
         Self { lease, model, capacity: DocumentCapacity { context, kv_bytes, mapping, work,
             preparation_bytes, output_reservation_bytes, max_output_bytes, max_output_tokens,
             samples_per_axis: options.samples, max_sample_tokens: options.max_sample_tokens,
-            selected_rows, reuse_prefill: false } }
+            selected_rows, reuse_prefill } }
     }
 }
 impl Int8SampledSentimentDocumentBatchAdmission for DocumentAdmission<'_> {

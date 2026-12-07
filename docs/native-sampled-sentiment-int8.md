@@ -71,8 +71,8 @@ qualification.
 ## Reusing prompts across independent samples
 
 Add `--reuse-prefill` to `sentiment-sampled`,
-`sentiment-sampled-batch`, `sentiment-sampled-job`, `sentiment-sampled-map` or
-`sentiment-sampled-corpus` to avoid repeating the complete prompt forward for
+`sentiment-sampled-batch`, `sentiment-sampled-job`, `sentiment-sampled-map`,
+`sentiment-sampled-corpus` or `sentiment-sampled-document-job` to avoid repeating the complete prompt forward for
 every sample of an axis or document chunk. The first sample prefills normally. Before each later
 sample, the engine retains the same session's KV prefix through the penultimate
 prompt token, discards the previous continuation, invalidates the final hidden
@@ -160,11 +160,8 @@ not a measured throughput claim. No full-vocabulary probability denominator,
 omitted-row diagnostics or calibrated confidence is implied.
 
 The option composes with compact input, bounded layer-major prefill and
-persistent teams. On the one-request, resident single-context, standalone
-complete-document map and resident document-population routes it also
-composes with `--reuse-prefill`. Single-context durable jobs also accept that
-composition; complete-document durable jobs retain their cold-per-sample
-schedule. Durable recipes authenticate the selected
+persistent teams. All six sampled routes, including both durable job types,
+also compose with `--reuse-prefill`. Durable recipes authenticate the selected
 cap and nested native/task execution versions; resume with a changed policy
 fails before tail repair or another item executes. Omitting the option retains
 the existing full-head recipe serialization.
@@ -521,8 +518,8 @@ markers and their completion checks. A cold expectation refuses a reused
 result, and changing a marker cannot disguise cold work as reused work.
 These accounting and binding regressions are model-free definitions;
 model-present output parity and performance qualification remain pending.
-Retained document jobs continue to reject this flag because their current
-processor recipes do not implement reuse.
+Retained document jobs also accept this flag and authenticate the document,
+chunk and native execution versions before recovery or pending inference.
 
 ### Complete-document library APIs
 
@@ -682,7 +679,7 @@ fnlp candidate sentiment-sampled-document-job start documents.ndjson \
   --job-id 0123456789abcdef0123456789abcdef \
   --key-file /path/to/raw-32-byte.key \
   --limits /path/to/immutable-job-limits.json \
-  --samples 4 --max-chunks 64 --prefill-rows 8 --compute-threads 4
+  --samples 4 --max-chunks 64 --reuse-prefill --prefill-rows 8 --compute-threads 4
 ```
 
 For ordinary resume, repeat those semantic and storage arguments with
@@ -693,11 +690,22 @@ lifetime allowances.
 
 The private recipe binds the actual model identity, seed and sampling policy,
 prompt/grammar/compiler policy, exact source population, complete-document
-mapping and output limits, encoding policy, and prefill schedule. Changed
+mapping and output limits, encoding policy, prefill schedule and private prompt
+reuse. Changed
 recipes or populations refuse resume before pending inference or tail repair.
 Worker count is physical scheduling metadata and may change on resume.
 Optional `--discard-uncommitted-tail` authorizes repair only after
 authentication.
+
+With `--reuse-prefill`, every chunk/axis gets its own private prefix, and every
+sample retains the original document/chunk/axis/ordinal address. Prefixes are
+discarded before the next chunk or document and are never retained in job
+storage. Reuse composes with `--max-selected-rows`, compact encoding, prompt
+morsels and persistent numerical workers. It must be repeated on resume;
+switching either direction between cold and reused execution refuses before
+tail repair. One sample-address array is priced from the fixed sample count
+and reserved once for the invocation, without multiplication by chunks, axes,
+items or attempts. The complete original document remains the durable unit.
 
 The five native counters and mask visits in the immutable job limits are
 copied exactly as lifetime ceilings. They are never multiplied by records,
@@ -722,10 +730,15 @@ cause even if its write or flush fails.
 
 Library users have
 `jobs::runner::sampled_sentiment::quantized::long::Int8SampledSentimentDocumentJobPlanner`,
-`int8_sampled_sentiment_document_job_requirements`, and the
+`int8_sampled_sentiment_document_job_requirements`, its explicit
+`_reusing_prefill` quote, and the
 `NlpEngine::job_int8_sampled_sentiment_documents` serial/team APIs.
 The planner derives its immutable recipe from the actual model-bound planner;
 callers cannot replace that authority with a deserialized result envelope.
+Select reuse with its checked `with_reused_prefill()` builder and provide a
+sampler allowance covering `json_sampling_reuse_workspace_bytes(options.samples)`.
+The result and private recipe bind the same complete-document and child modes;
+foreign prepared records refuse before another job attempt is charged.
 
 The resident and durable adapters, command routes, memory and accounting
 regression definitions have source review. Compilation, executed regressions,

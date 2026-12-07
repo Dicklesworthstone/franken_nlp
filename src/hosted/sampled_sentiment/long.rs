@@ -7,7 +7,8 @@ pub use corpus::Int8SampledSentimentDocumentBatchHostConfig;
 #[cfg(all(feature = "metadata-store", target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod job;
 #[cfg(all(feature = "metadata-store", target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
-pub use job::{Int8SampledSentimentDocumentJobRequirements, int8_sampled_sentiment_document_job_requirements};
+pub use job::{Int8SampledSentimentDocumentJobRequirements, int8_sampled_sentiment_document_job_requirements,
+    int8_sampled_sentiment_document_job_requirements_reusing_prefill};
 use super::*;
 use crate::{
     native_engine::{decode::DecodeStepControl, constrained_int8::sparse::Int8JsonSparseLimits},
