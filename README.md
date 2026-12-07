@@ -4440,6 +4440,21 @@ whole-request work allowance and deadline. See
 [INT4 summary and answer review](docs/source-semantic.md) for complete options,
 CLI examples, evidence scope, resource admission and the hosted API.
 
+Complete documents can use `summarize-semantic-map` and
+`answer-semantic-map --question FILE --synthesize-answer`. Summaries support
+the exact final bullet union or explicit flat/hierarchical synthesis; QA
+supports flat or hierarchical answer synthesis. Every final bullet or exact
+question/answer claim is reviewed against all chunks of the original source.
+The original generation, source citations and native receipts remain intact.
+
+These two complete-document commands share one nonrefundable five-axis
+generation-plus-review allowance and one cumulative compact-tokenizer ledger,
+including failed preparation. Serial execution and one persistent numerical
+team are available; source, compiler, private question and output owners stay
+charged through physical join and checked publication. See the
+[complete-document INT4 summary/QA review guide](docs/int4-semantic-source-document.md)
+for the five modes, complete policy JSON, commands and resource contract.
+
 The single-request summary and answer review commands also accept
 `--prefill-rows 1..64` for generation and every complete-statement review.
 This composes with `--compute-threads` and compact input. Coordinator prompt

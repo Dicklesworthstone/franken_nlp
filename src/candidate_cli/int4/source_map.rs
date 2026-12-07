@@ -120,6 +120,12 @@ pub(super) fn definitions() -> Vec<clap::Command> {
             .after_long_help(format!("{details}\n\n--compute-threads N forms one persistent output-row team across the complete NER, keyphrase, cited-summary or question-answering document. The default width of 1 keeps serial execution. Widths 2..64 retain each chunk's independent causal context, original-source evidence, and the complete-document native, mask and verification budgets. Byte-fallback and safe-bpe-v1 share the same team path and complete invocation encoding ledger. Exact summary and keyphrase reducers run after every chunk completes; independent QA preserves every answer, abstention and whitespace span. Explicit neural summary/answer synthesis and hierarchies retain the same team across discovery and every dependent evidence pass, with one admitted scratch allocation and the original complete-document ceilings. Neural synthesis and every hierarchy level share that same nonrenewable tokenizer ledger. Actual projection counts appear only in the optional compute receipt; worker count does not change semantic identity. Chunk cohorts, hierarchy-group cohorts, corpora and durable jobs retain their separate schedules."))
     }).collect()
 }
+/// Complete generation plus semantic review has its own serial/team schedule.
+pub(super) fn semantic_document_definitions() -> Vec<clap::Command> {
+    definitions_with_cohorts(false).into_iter()
+        .filter(|command| matches!(command.get_name(), "summarize-map" | "answer-map"))
+        .map(encoding::definition).map(compute::definition).collect()
+}
 pub(super) fn document_job_definitions() -> Vec<clap::Command> {
     definitions_with_cohorts(true).into_iter().map(|command| {
         if command.get_name() == "ner-map" { EntityReductionArgs::augment_args(command) } else { command }
@@ -149,7 +155,7 @@ fn definitions_with_cohorts(cohorts: bool) -> Vec<clap::Command> {
                 Kind::Answer => question::definition(command),
                 _ => command,
             };
-            let command = if matches!(kind, Kind::Summarize | Kind::Answer) {
+            let command = if cohorts && matches!(kind, Kind::Summarize | Kind::Answer) {
                 command.arg(clap::Arg::new("cohort_hierarchy_groups").long("cohort-hierarchy-groups")
                     .value_name("N").value_parser(clap::value_parser!(usize))
                     .requires(if kind == Kind::Summarize { "hierarchical_summary" } else { "hierarchical_answer" })
@@ -203,7 +209,19 @@ impl MapArgs {
             question: if kind == Kind::Answer { Some(question::QuestionArgs::from_arg_matches(matches)?) } else { None } })
     }
     pub(super) fn validate(&self, args: &Int4Args) -> Result<MapLimits, CandidateError> {
-        self.validate_mode(args, false, false)
+        self.validate_mode(args, false, false, false)
+    }
+    pub(super) fn validate_semantic_document(&self, args: &Int4Args) -> Result<MapLimits, CandidateError> {
+        if !matches!(self.kind, Kind::Summarize | Kind::Answer)
+            || self.cohort_chunks.is_some() || self.cohort_hierarchy_groups.is_some()
+            || args.prefill()?.is_some() {
+            return Err(CandidateError::Arguments);
+        }
+        let document = self.validate_mode(args, false, false, true)?;
+        if self.kind == Kind::Answer && document.question_synthesis.is_none() {
+            return Err(CandidateError::Arguments);
+        }
+        Ok(document)
     }
     pub(super) fn validate_document_job(&self, args: &Int4Args, map_only: bool)
         -> Result<MapLimits, CandidateError> {
@@ -219,7 +237,7 @@ impl MapArgs {
         self.validate_population(args, false)
     }
     fn validate_population(&self, args: &Int4Args, map_only: bool) -> Result<MapLimits, CandidateError> {
-        let mut document = self.validate_mode(args, map_only, true)?;
+        let mut document = self.validate_mode(args, map_only, true, false)?;
         if let Some(settings) = document.entities {
             // validate_mode already prices this simultaneous owner into the
             // memory floor. The population host takes one combined frontier.
@@ -228,7 +246,8 @@ impl MapArgs {
         }
         Ok(document)
     }
-    fn validate_mode(&self, args: &Int4Args, map_only: bool, document_job: bool) -> Result<MapLimits, CandidateError> {
+    fn validate_mode(&self, args: &Int4Args, map_only: bool, document_job: bool,
+        semantic_review: bool) -> Result<MapLimits, CandidateError> {
         let m = self.mapping;
         let threaded = args.compute.threads() != 1;
         let prefill = args.prefill()?;
@@ -244,7 +263,21 @@ impl MapArgs {
         }
         // QA always admits its full question/manifest/source envelope below.
         let neural_synthesis = self.summary.is_some_and(|summary| summary.synthesis.synthesize_summary);
-        let encoding = m.encoding.limits(args, &m, neural_synthesis, self.kind == Kind::Answer)?;
+        let mut encoding = m.encoding.limits(args, &m, neural_synthesis, self.kind == Kind::Answer)?;
+        if semantic_review {
+            if let Some(encoding) = &mut encoding {
+                use crate::tokenizer::untrusted::{SafeBpeLimits, SafeBpeWork};
+                // Complete-source reviews encode a final claim together with
+                // original evidence. Retain one admitted envelope for both
+                // stages; discovery still obeys its smaller chunk/context caps.
+                encoding.call.max_input_bytes = SafeBpeLimits::MAX_INPUT_BYTES;
+                encoding.call.max_output_tokens = SafeBpeLimits::MAX_OUTPUT_TOKENS;
+                if encoding.complete.remaining_call(SafeBpeWork::default(), encoding.call)
+                    .map_err(|_| CandidateError::Arguments)? != encoding.call {
+                    return Err(CandidateError::Arguments);
+                }
+            }
+        }
         // Single-source storage validation prices the original input envelope.
         // Compact map probes instead use the separately quoted per-chunk
         // workspace and the complete-invocation ledger below.
@@ -329,7 +362,9 @@ impl MapArgs {
         let preparation_passes = m.max_chunks as u64 + synthesis_passes;
         let preparation_floor = sum(&[times(per_chunk, preparation_passes)?, 256 * MIB,
             args.max_input_bytes as u64 * 64, (m.max_map_result_bytes as u64 + 4096) * 2,
-            question_preparation, encoding.map(encoding::EncodingLimits::workspace_bytes).transpose()?.unwrap_or(0)])?;
+            question_preparation,
+            if semantic_review { source_semantic::OPTIONS_BYTES as u64 * 16 } else { 0 },
+            encoding.map(encoding::EncodingLimits::workspace_bytes).transpose()?.unwrap_or(0)])?;
         if common.preparation_bytes < preparation_floor { return Err(CandidateError::Arguments); }
         let workspace_bytes = match &self.question {
             Some(question) => match question_synthesis {

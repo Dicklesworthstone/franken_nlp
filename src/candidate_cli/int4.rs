@@ -165,6 +165,7 @@ enum Int4Task {
     RedactCorpus(redact::long::corpus::CorpusArgs),
     Source(crate::candidate_cli::source::Kind, source::SourceArgs),
     SourceSemantic(crate::candidate_cli::source::Kind, source_semantic::SemanticSourceArgs),
+    SourceSemanticDocument(source_semantic::document::DocumentArgs),
     SourceSemanticBatch(source_semantic::corpus::BatchArgs),
     SourceSemanticJob,
     SourceBatch(source_batch::BatchArgs),
@@ -269,6 +270,7 @@ pub(super) fn definition() -> clap::Command {
         .subcommand(semantic::corpus::definition())
         .subcommand(semantic::jobs::definition())
         .subcommands(source_semantic::definitions().into_iter().map(prefill::definition))
+        .subcommands(source_semantic::document::definitions())
         .subcommands(source_semantic::corpus::definitions().into_iter().map(prefill::definition))
         .subcommands(source_semantic::jobs::definitions())
         .subcommand(compute::definition(extract_batch::definition()))
@@ -428,6 +430,11 @@ impl Int4Command {
                 crate::candidate_cli::source::Kind::named(name.trim_end_matches("-semantic")).ok_or_else(||
                     clap::Error::raw(clap::error::ErrorKind::InvalidSubcommand, "source semantic task refused"))?,
                 source_semantic::SemanticSourceArgs::from_matches_with_prefill(matches)?),
+            "summarize-semantic-map" | "answer-semantic-map" => Int4Task::SourceSemanticDocument(
+                source_semantic::document::DocumentArgs::from_matches(
+                    crate::candidate_cli::source::Kind::named(name.trim_end_matches("-semantic-map")).ok_or_else(||
+                        clap::Error::raw(clap::error::ErrorKind::InvalidSubcommand, "source semantic document task refused"))?,
+                    matches)?),
             "summarize-semantic-batch" | "answer-semantic-batch" => Int4Task::SourceSemanticBatch(
                 source_semantic::corpus::BatchArgs::from_matches(
                     crate::candidate_cli::source::Kind::named(name.trim_end_matches("-semantic-batch")).ok_or_else(||
@@ -469,6 +476,7 @@ impl Int4Command {
         if matches!(name, "generate" | "chat" | "classify" | "classify-map" | "classify-corpus" | "sentiment" | "sentiment-sampled" | "sentiment-sampled-map" | "sentiment-sampled-corpus" | "sentiment-sampled-batch" | "sentiment-map" | "sentiment-corpus" | "judge" | "faithfulness-map" | "faithfulness-corpus" | "extract" | "ner" | "keyphrases" | "summarize" | "answer" | "score-batch"
             | "redact" | "redact-document" | "redact-corpus" | "resolve" | "resolve-corpus"
             | "extract-batch" | "ner-batch" | "keyphrases-batch" | "summarize-batch" | "answer-batch"
+            | "summarize-semantic-map" | "answer-semantic-map"
             | "ner-map" | "keyphrases-map" | "summarize-map" | "answer-map"
             | "ner-corpus" | "keyphrases-corpus" | "summarize-corpus" | "answer-corpus") {
             args.input_encoding = input_encoding::InputEncodingArgs::from_matches(matches)?;
@@ -480,6 +488,7 @@ impl Int4Command {
             | "faithfulness-corpus" | "redact" | "redact-document" | "redact-corpus" | "resolve" | "resolve-corpus"
             | "extract-semantic" | "extract-semantic-map" | "extract-semantic-document-corpus" | "extract-semantic-batch" | "summarize-semantic" | "answer-semantic"
             | "summarize-semantic-batch" | "answer-semantic-batch"
+            | "summarize-semantic-map" | "answer-semantic-map"
             | "ner-map" | "keyphrases-map" | "summarize-map" | "answer-map"
             | "ner-corpus" | "keyphrases-corpus" | "summarize-corpus" | "answer-corpus") {
             args.compute = compute::Args::from_matches(matches)?;
@@ -492,6 +501,8 @@ impl Int4Command {
     ) -> ExitCode {
         let result = match self {
             Self { task: Int4Task::SemanticObjectMap(options), args, batch: None, job: None } =>
+                return options.run(args, &mut input, &mut output, diagnostics),
+            Self { task: Int4Task::SourceSemanticDocument(options), args, batch: None, job: None } =>
                 return options.run(args, &mut input, &mut output, diagnostics),
             Self { task: Int4Task::SemanticObjectCorpus(options), args, batch: None, job: None } =>
                 return options.run_owned(args, input, output, diagnostics),
@@ -584,7 +595,7 @@ impl Int4Command {
     pub(super) fn execute(self, input: &mut impl Read, output: &mut impl Write) -> Result<(), CandidateError> {
         // These executable routes use the typed task failure boundary above.
         if matches!(self.task, Int4Task::SemanticObjectMap(_) | Int4Task::SemanticObjectCorpus(_)
-            | Int4Task::SemanticObjectDocumentJob) {
+            | Int4Task::SourceSemanticDocument(_) | Int4Task::SemanticObjectDocumentJob) {
             return Err(CandidateError::Arguments);
         }
         if matches!(self.task, Int4Task::SampledSentiment(_) | Int4Task::SampledSentimentMap(_) | Int4Task::SampledSentimentCorpus(_) | Int4Task::SampledSentimentBatch(_) | Int4Task::SampledSentimentJob | Int4Task::SampledSentimentDocumentJob) {
@@ -637,8 +648,9 @@ impl Int4Command {
             return options.execute(self.args, input, output);
         }
         let limits = match &self.task {
-            Int4Task::SemanticJob | Int4Task::SourceSemanticJob | Int4Task::SemanticObjectMap(_)
-                | Int4Task::SemanticObjectCorpus(_) | Int4Task::SemanticObjectDocumentJob => return Err(CandidateError::Arguments),
+            Int4Task::SemanticJob | Int4Task::SourceSemanticJob | Int4Task::SourceSemanticDocument(_)
+                | Int4Task::SemanticObjectMap(_) | Int4Task::SemanticObjectCorpus(_)
+                | Int4Task::SemanticObjectDocumentJob => return Err(CandidateError::Arguments),
             Int4Task::SampledSentiment(_) | Int4Task::SampledSentimentMap(_) | Int4Task::SampledSentimentCorpus(_) | Int4Task::SampledSentimentBatch(_) | Int4Task::SampledSentimentJob | Int4Task::SampledSentimentDocumentJob => return Err(CandidateError::Arguments),
             Int4Task::Text(_) => self.args.validate_text_compute()?,
             Int4Task::Classify(scoring) => scoring.validate_with_threaded_prefill(&self.args)?,
