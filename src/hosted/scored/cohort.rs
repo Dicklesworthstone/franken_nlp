@@ -1,6 +1,7 @@
 //! Process-owned finite-head cohorts on the existing resident model and runtime.
 //! All prompts/cursors/KV coexist; no serial-memory discount or renewed work.
 use super::*;
+mod document;
 use serde::Serialize;
 use crate::{native_engine::{decode::DecodeStepControl, strict_int8::{Int8Work, cohort::Int8CohortEngine,
     scoring::cohort::{Int8ScoredCohort, Int8ScoringCohortBudget}}},

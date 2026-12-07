@@ -1295,6 +1295,34 @@ definitions are present; DSR compilation and executable/model qualification
 remain pending. See the [resident judgment guide](docs/candidate-judge-corpus.md)
 for corpus limits and `NlpEngine::batch_int8_judge_scheduled`.
 
+## Implemented native INT8 document scoring cohorts
+
+Embedding applications can run a bounded collection of complete
+classification, dimensional sentiment or judgment tasks through one resident
+model and one native cohort. The new `NlpEngine` methods are
+`execute_int8_classify_document_cohort`,
+`execute_int8_sentiment_document_cohort` and
+`execute_int8_judge_document_cohort`, each with a corresponding
+`_with_threads` variant for one persistent CPU team.
+
+These methods consume the complete vector of sealed prepared tasks and
+return an ordered, guarded collection. All original label heads, sentiment
+axes, pairwise orders, rubric criteria and faithfulness evidence heads must
+fit the 64-head native limit together. Each task retains its original
+identity, score space, KV/output caps and semantic finalizer; all five work
+axes also have one explicit whole-cohort allowance. A failed later head
+returns no partial collection.
+
+Admission charges all simultaneous native state, retained plans, actual
+outer-vector capacity, worker rows and intermediate complete results,
+including cases where the final output cap is smaller than their summed
+bounds. Owners stay charged through physical worker join. This is an
+explicit finite library operation; streaming corpora and durable jobs keep
+their existing record contracts. Source review and regression definitions
+are present, with executable/model/performance qualification still pending.
+See the [INT8 document scoring cohort guide](docs/native-int8-scored-document-cohorts.md)
+for all six APIs, resource requirements and completion semantics.
+
 ## Implemented candidate INT8 complete-source faithfulness chunk cohorts
 
 `fnlp candidate faithfulness-map` can explicitly share native projections
