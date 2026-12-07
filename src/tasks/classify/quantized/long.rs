@@ -1,8 +1,9 @@
 //! Complete-document classification on the existing native INT8 scorer.
 //!
 //! Every original-source chunk and independent label head is planned before
-//! native execution. One work allowance spans the whole document; one cache
-//! is reused serially. A source-scalar mixture is an explicit descriptive
+//! native execution. One work allowance spans the whole document. The default
+//! route reuses one cache; explicit cohorts retain independent head caches.
+//! A source-scalar mixture is an explicit descriptive
 //! reduction, never a full-context model probability or calibrated confidence.
 use super::*;
 use std::{cell::RefCell, io};
@@ -18,6 +19,10 @@ use crate::{
     tokenizer::untrusted::{SafeBpeLimits, SafeBpeWork, UntrustedEncoding},
     validation::grounded_fields::VerifiedSourceSpan,
 };
+
+pub mod cohort;
+pub use cohort::{Int8ClassificationMapCohortBudget, Int8ClassificationMapCohortRun,
+    INT8_CLASSIFICATION_MAP_COHORT_EXECUTION};
 
 pub const INT8_CLASSIFICATION_MAP_EXECUTION: &str = "portable-int8-complete-classification-map-v1";
 pub const MAX_CLASSIFICATION_MAP_CHUNKS: usize = 256;
