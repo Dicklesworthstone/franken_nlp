@@ -36,6 +36,7 @@ pub(crate) mod encoding;
 pub(crate) mod task;
 pub(crate) mod planning;
 pub(crate) mod backend;
+pub mod semantic;
 mod stream;
 pub use task::{Int4SourceDocumentTask, Int4SourceDocumentLifetime};
 pub use backend::{Int4SourceDocumentAdmission, Int4SourceDocumentBatchAdmission, Int4SourceDocumentRun};

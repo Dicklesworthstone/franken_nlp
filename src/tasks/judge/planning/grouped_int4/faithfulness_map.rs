@@ -295,11 +295,21 @@ impl Int4JudgePlanner {
     pub(crate) fn plan_faithfulness_document_with_encoding_work<'a, C: DecodeStepControl>(&self,
         request: &'a JudgeRequest, limits: Int4FaithfulnessMapLimits, control: &mut C,
         work: &mut SafeBpeWork) -> Result<PreparedInt4FaithfulnessMap<'a>, Int4FaithfulnessMapError> {
+        self.plan_faithfulness_document_with_encoding_budget(request, limits, control,
+            self.document_encoding(), work)
+    }
+    /// A complete source composition retains the actual remaining document
+    /// grant. Only these per-pass work caps may tighten; policy stays sealed.
+    pub(crate) fn plan_faithfulness_document_with_encoding_budget<'a, C: DecodeStepControl>(&self,
+        request: &'a JudgeRequest, limits: Int4FaithfulnessMapLimits, control: &mut C,
+        encoding: &UntrustedEncoding, work: &mut SafeBpeWork)
+        -> Result<PreparedInt4FaithfulnessMap<'a>, Int4FaithfulnessMapError> {
         checkpoint(control)?;
+        check_encoding_budget(self.document_encoding(), encoding)?;
         limits.validate(request.budget())?;
         let before = *work;
-        let chunk_budget = self.faithfulness_source_budget_with_work(request,
-            limits.chunks.context_tokens, work, control)?;
+        let chunk_budget = self.faithfulness_source_budget_with_encoding_budget(request,
+            limits.chunks.context_tokens, encoding, work, control)?;
         let byte_capacity = match self.document_encoding() {
             UntrustedEncoding::ByteFallback => limits.chunks.max_chunk_bytes,
             UntrustedEncoding::SafeBpeV1(_) => self.faithfulness_source_byte_limit(request)?,
@@ -308,10 +318,10 @@ impl Int4JudgePlanner {
             byte_capacity, self.group_width(), self.semantic_configuration(), self.document_encoding(),
             work, before, control,
             |source, control, work| {
-                let tokens = self.source_tokens_with_work(source, work, control)?;
-                chunk_budget.probe(source, tokens, self.document_encoding()).map_err(Into::into)
+                let tokens = self.source_tokens_with_encoding_budget(source, encoding, work, control)?;
+                chunk_budget.probe(source, tokens, encoding).map_err(Into::into)
             },
-            |request, control, work| self.plan_with_encoding_work(request, control, work))
+            |request, control, work| self.plan_with_encoding_budget(request, control, encoding, work))
     }
 }
 impl<'a> PreparedInt4FaithfulnessMap<'a> {

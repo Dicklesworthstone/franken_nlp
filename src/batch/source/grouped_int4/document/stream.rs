@@ -13,6 +13,10 @@ pub struct PreparedInt4SourceDocumentBatch {
     operation: Arc<SourceTaskPlanner>,
 }
 impl PreparedInt4SourceDocumentBatch {
+    pub(super) fn original_source(&self) -> &str { &self.source }
+    pub(super) fn source_capacity_bytes(&self) -> usize { self.source.capacity() }
+    pub(super) fn expected(&self) -> planning::Expected { self.expected }
+    pub(super) fn operation(&self) -> &SourceTaskPlanner { &self.operation }
     pub fn chunk_count(&self) -> usize { self.expected.chunk_count() }
     pub fn planned_work(&self) -> Int4Work { self.work.model }
     pub fn reserved_mask_visits(&self) -> u64 { self.work.mask_node_visits }
@@ -46,7 +50,7 @@ impl Int4SourceDocumentBatchPlanner {
         Ok(PreparedInt4SourceDocumentBatch { source: document.text, identities, expected, work,
             owner: Arc::clone(&self.owner), operation })
     }
-    fn owns(&self, prepared: &PreparedInt4SourceDocumentBatch) -> Result<(), BatchItemFailure> {
+    pub(super) fn owns(&self, prepared: &PreparedInt4SourceDocumentBatch) -> Result<(), BatchItemFailure> {
         if !Arc::ptr_eq(&self.owner, &prepared.owner) { return Err(BatchItemFailure::fatal(BatchCode::Admission)); }
         encoding::verify_operation(&self.planner, &prepared.operation)
     }

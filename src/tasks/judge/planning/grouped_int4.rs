@@ -104,10 +104,20 @@ impl JudgePlanner {
     pub(super) fn compile_int4_with_work<C: DecodeStepControl>(&self, request: &JudgeRequest,
         context: &PlanContext<'_>, limits: JudgeLimits, group_width: usize,
         control: &mut C, work: &mut SafeBpeWork) -> Result<PreparedInt4Judge, Int4JudgeError> {
+        self.compile_int4_with_encoding_budget(request, context, limits, group_width, control,
+            self.document_encoding(), work)
+    }
+    /// Tighten one planning pass while retaining the original immutable policy
+    /// and identity. Failed tokenizer calls still debit the caller's counter.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn compile_int4_with_encoding_budget<C: DecodeStepControl>(&self, request: &JudgeRequest,
+        context: &PlanContext<'_>, limits: JudgeLimits, group_width: usize,
+        control: &mut C, encoding: &UntrustedEncoding, work: &mut SafeBpeWork)
+        -> Result<PreparedInt4Judge, Int4JudgeError> {
         checkpoint(control)?;
         check_profile(context.execution_identity())?;
-        let inner = self.plan_with_profile_and_work(request, context, limits,
-            NumericsProfile::StrictQuantized { version: 2 }, control, work)?;
+        let inner = self.plan_with_profile_and_encoding_budget(request, context, limits,
+            NumericsProfile::StrictQuantized { version: 2 }, control, encoding, work)?;
         checkpoint(control)?;
         PreparedInt4Judge::compile(inner, request.budget(), request.request_digest()?, group_width, control)
     }

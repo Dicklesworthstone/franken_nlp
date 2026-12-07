@@ -78,6 +78,36 @@ impl Int4JudgePlanner {
     pub(crate) fn semantic_configuration(&self) -> (TaskBudget, JudgeLimits) {
         (self.ceiling, self.limits)
     }
+    pub(super) fn faithfulness_source_budget_with_encoding_budget<C: DecodeStepControl>(&self,
+        request: &JudgeRequest, context_tokens: usize, encoding: &UntrustedEncoding,
+        work: &mut SafeBpeWork, control: &mut C)
+        -> Result<super::super::faithfulness::FaithfulnessChunkBudget, Int4JudgeError> {
+        check_encoding_budget(self.document_encoding(), encoding)?;
+        if encoding == self.document_encoding() {
+            return self.faithfulness_source_budget_with_work(request, context_tokens, work, control);
+        }
+        let JudgeRequest::Faithfulness { claim, policy, budget, .. } = request else {
+            return Err(JudgeError::Contract("faithfulness map requires faithfulness mode").into());
+        };
+        self.compiler.faithfulness.source_budget_with_work(claim, *policy, *budget,
+            self.ceiling, self.limits, context_tokens, encoding, work, control).map_err(Into::into)
+    }
+    pub(super) fn source_tokens_with_encoding_budget<C: DecodeStepControl>(&self, source: &str,
+        encoding: &UntrustedEncoding, work: &mut SafeBpeWork, control: &mut C)
+        -> Result<usize, Int4JudgeError> {
+        check_encoding_budget(self.document_encoding(), encoding)?;
+        if encoding == self.document_encoding() { return self.source_tokens_with_work(source, work, control); }
+        self.compiler.faithfulness.source_tokens_with_work(source, encoding, work, control).map_err(Into::into)
+    }
+    pub(super) fn plan_with_encoding_budget<C: DecodeStepControl>(&self, request: &JudgeRequest,
+        control: &mut C, encoding: &UntrustedEncoding, work: &mut SafeBpeWork)
+        -> Result<PreparedInt4Judge, Int4JudgeError> {
+        let context = PlanContext::new(&self.identity, self.ceiling)
+            .map_err(|_| JudgeError::Contract("judge plan context"))?;
+        check_model(context.execution_identity(), &self.model)?;
+        self.compiler.compile_int4_with_encoding_budget(request, &context, self.limits,
+            self.group_width(), control, encoding, work)
+    }
     #[cfg(all(feature = "metadata-store", target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
     pub(crate) fn durable_configuration(&self) -> (TaskBudget, JudgeLimits) {
         (self.ceiling, self.limits)

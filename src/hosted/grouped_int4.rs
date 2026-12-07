@@ -50,6 +50,8 @@ pub use semantic::{Int4SemanticJobRequirements, int4_semantic_job_requirements,
     int4_semantic_object_job_requirements};
 mod source_semantic;
 pub use source_semantic::{Int4SourceSemanticHostLimits, Int4SourceSemanticHostRequirements,
+    Int4SemanticSourceDocumentHostLimits, Int4SemanticSourceDocumentRequirements,
+    int4_semantic_source_document_requirements,
     Int4SourceSemanticCorpusConfig, Int4SourceSemanticCorpusRequirements,
     int4_source_semantic_corpus_requirements, int4_source_semantic_corpus_requirements_with_prefill};
 #[cfg(all(feature = "metadata-store", target_os = "linux",
@@ -154,6 +156,7 @@ pub enum Int4HostError {
     SemanticExtraction(crate::tasks::extract::semantic::grouped_int4::Int4SemanticError),
     SemanticObjectDocument(crate::tasks::extract::semantic::grouped_int4::document::Int4SemanticObjectDocumentError),
     SourceSemantic(crate::tasks::source_planning::grouped_int4::semantic::Int4SourceSemanticError),
+    SemanticSourceDocument(crate::batch::source::grouped_int4::document::semantic::Int4SemanticSourceDocumentError),
     ExtractionMap(crate::batch::extract::grouped_int4::long::Int4ExtractionMapError),
     ObjectExtractionMap(crate::batch::extract::grouped_int4::long::object::Int4ObjectExtractionMapError),
     SourceTask(crate::tasks::source_planning::grouped_int4::Int4SourceError),
@@ -184,6 +187,7 @@ impl fmt::Display for Int4HostError {
             Self::SemanticExtraction(_) => "INT4 extraction second-reader execution or finalization refused",
             Self::SemanticObjectDocument(_) => "INT4 complete-object extraction or full-source field review refused",
             Self::SourceSemantic(_) => "INT4 summary or answer second-reader execution or finalization refused",
+            Self::SemanticSourceDocument(_) => "INT4 complete-document summary or answer generation and full-source review refused",
             Self::ExtractionMap(_) => "INT4 complete-document extraction or reduction refused",
             Self::ObjectExtractionMap(_) => "INT4 complete-document root-object reconciliation refused",
             Self::SourceTask(_) => "INT4 source task execution or finalization refused",
@@ -211,6 +215,7 @@ impl Error for Int4HostError {
             Self::SemanticExtraction(e) => Some(e),
             Self::SemanticObjectDocument(e) => Some(e),
             Self::SourceSemantic(e) => Some(e),
+            Self::SemanticSourceDocument(e) => Some(e),
             Self::SourceMap(e) => Some(e), Self::SourceSummary(e) => Some(e), Self::SourceKeyphrases(e) => Some(e) }
     }
 }
