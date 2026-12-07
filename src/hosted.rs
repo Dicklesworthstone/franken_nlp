@@ -79,9 +79,11 @@ pub use grouped_int4::{HostedInt4ChatTeamResult, HostedInt4TeamResult, Int4Compu
     int4_chat_team_workspace_bytes, int4_chat_prefill_team_workspace_bytes, int4_task_team_workspace_bytes};
 mod scored;
 pub use scored::{Int8ClassificationMapHostConfig, Int8ClassificationMapMemoryRequirement,
+    Int8ClassificationMapCohortMemoryRequirement,
     Int8FaithfulnessMapHostConfig, Int8FaithfulnessMapMemoryRequirement, Int8FaithfulnessMapCohortMemoryRequirement};
 mod sentiment;
-pub use sentiment::{SentimentHostLimits, Int8SentimentMapHostConfig};
+pub use sentiment::{SentimentHostLimits, Int8SentimentMapHostConfig,
+    Int8SentimentMapCohortMemoryRequirement};
 mod sampled_sentiment;
 pub use sampled_sentiment::{Int8SampledSentimentHostLimits, Int8SampledSentimentMapHostConfig,
     Int8SampledSentimentDocumentBatchHostConfig};

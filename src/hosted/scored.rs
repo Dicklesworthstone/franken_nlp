@@ -12,7 +12,8 @@ mod cohort;
 mod document;
 mod faithfulness;
 mod parallel;
-pub use document::{Int8ClassificationMapHostConfig, Int8ClassificationMapMemoryRequirement};
+pub use document::{Int8ClassificationMapHostConfig, Int8ClassificationMapMemoryRequirement,
+    Int8ClassificationMapCohortMemoryRequirement};
 pub use faithfulness::{Int8FaithfulnessMapHostConfig, Int8FaithfulnessMapMemoryRequirement,
     Int8FaithfulnessMapCohortMemoryRequirement};
 

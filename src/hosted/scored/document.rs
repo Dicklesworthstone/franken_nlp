@@ -13,6 +13,9 @@ use crate::{
     tokenizer::{pinned_controls, untrusted::UntrustedEncoding},
 };
 
+mod cohort;
+pub use cohort::Int8ClassificationMapCohortMemoryRequirement;
+
 const MIN_PREPARATION_BYTES: u64 = 128 * 1024 * 1024;
 const BASE_IDENTITY_BYTES: u64 = 16_384;
 
@@ -163,8 +166,8 @@ struct MapTeamAdmission {
     _lease: EngineLease,
 }
 impl MapTeamAdmission {
-    fn finish(&mut self, result: Int8ClassificationMapRun, compute: Int8ComputeReceipt)
-        -> Result<HostedInt8TeamResult<Int8ClassificationMapRun>, HostedError> {
+    fn finish<T>(&mut self, result: T, compute: Int8ComputeReceipt)
+        -> Result<HostedInt8TeamResult<T>, HostedError> {
         let pending = self.output.take().ok_or(HostedError::Limits("INT8 classification map output consumed"))?;
         match pending.commit() {
             Ok(memory) => Ok(HostedInt8TeamResult::from_guarded(GuardedOutput::new(result, memory), compute)),

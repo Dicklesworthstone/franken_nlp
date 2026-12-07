@@ -21,6 +21,9 @@ use crate::{
     tokenizer::untrusted::UntrustedEncoding,
 };
 
+mod cohort;
+pub use cohort::Int8SentimentMapCohortMemoryRequirement;
+
 /// One immutable task context, per-chunk planning ceilings and nonrenewable
 /// whole-document work/output allowances. The supplied planner fixes the
 /// scoring policy and byte-preserving input encoder.
@@ -87,8 +90,8 @@ struct MapTeamAdmission {
     _lease: EngineLease,
 }
 impl MapTeamAdmission {
-    fn finish(&mut self, result: Int8SentimentMapRun, compute: Int8ComputeReceipt)
-        -> Result<HostedInt8TeamResult<Int8SentimentMapRun>, HostedError> {
+    fn finish<T>(&mut self, result: T, compute: Int8ComputeReceipt)
+        -> Result<HostedInt8TeamResult<T>, HostedError> {
         let pending = self.output.take()
             .ok_or(HostedError::Limits("INT8 sentiment map output consumed"))?;
         match pending.commit() {
