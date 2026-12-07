@@ -138,3 +138,10 @@ fn corpus_requires_owned_stdio_and_cannot_enable_unimplemented_modes() {
 fn unavailable_runtime_refuses_a_valid_corpus_before_any_private_io() {
     assert!(matches!(command(&[]).execute_owned(NoIo, NoIo), Err(CandidateError::Unavailable)));
 }
+
+#[test]
+fn transferred_one_document_cohort_selection_cannot_enter_the_corpus_route() {
+    let mut command = command(&[]);
+    command.document.cohort_chunks = Some(1);
+    assert!(matches!(command.execute_owned(NoIo, NoIo), Err(CandidateError::Arguments)));
+}

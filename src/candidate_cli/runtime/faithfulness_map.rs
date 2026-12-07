@@ -4,10 +4,13 @@ use super::*;
 use super::source_tasks::Session;
 use crate::{
     candidate_cli::faithfulness_map::{self as command, MapLimits},
-    hosted::{HostedError, Int8FaithfulnessMapHostConfig, Int8FaithfulnessMapMemoryRequirement},
-    native_engine::decode::{DecodeCancellationKind, DecodeStepControl},
+    hosted::{HostedError, Int8ComputeReceipt, Int8FaithfulnessMapHostConfig,
+        Int8FaithfulnessMapMemoryRequirement, Int8FaithfulnessMapCohortMemoryRequirement},
+    native_engine::{decode::{DecodeCancellationKind, DecodeStepControl},
+        strict_int8::{Int8MemoryBudget, Int8RunBudget}},
     tasks::{ir::PlanContext, judge::{JudgePlanner, JudgeRequest,
-        quantized::faithfulness_map::{Int8FaithfulnessMapError, Int8FaithfulnessMapPreflight}}},
+        quantized::faithfulness_map::{Int8FaithfulnessMapError, Int8FaithfulnessMapPreflight,
+            Int8FaithfulnessMapRun, Int8FaithfulnessMapCohortBudget}}},
 };
 
 fn config(admitted: &MapLimits, elapsed: Duration) -> Int8FaithfulnessMapHostConfig {
@@ -21,20 +24,34 @@ fn config(admitted: &MapLimits, elapsed: Duration) -> Int8FaithfulnessMapHostCon
     }
 }
 
+fn cohort_quote(admitted: &MapLimits)
+    -> Result<Int8FaithfulnessMapCohortMemoryRequirement, CandidateError> {
+    let chunks = admitted.cohort_chunks.ok_or(CandidateError::Arguments)?;
+    if admitted.prefill.is_some() { return Err(CandidateError::Arguments); }
+    config(admitted, Duration::from_secs(admitted.common.timeout_seconds))
+        .cohort_requirements(admitted.task, chunks)
+        .and_then(|quote| quote.with_input_encoding(&admitted.encoding))
+        .map_err(|_| CandidateError::Arguments)
+}
+
 /// Price simultaneously live ownership before opening private input. The CLI
 /// lease spans both alternative load/execution peaks; host plans are separate.
 pub(in crate::candidate_cli) fn admit(admitted: &MapLimits)
     -> Result<Int8FaithfulnessMapMemoryRequirement, CandidateError> {
-    if admitted.limits.compute != admitted.common.compute.admit_prefill(admitted.prefill)? {
-        return Err(CandidateError::Arguments);
-    }
-    let quote = config(admitted, Duration::from_secs(admitted.common.timeout_seconds))
-        .requirements_with_encoding(admitted.task, &admitted.encoding)
-        .map_err(|_| CandidateError::Arguments)?;
-    let quote = match admitted.prefill {
-        Some(prefill) => quote.with_prefill(prefill).map_err(|_| CandidateError::Arguments)?,
-        None => quote,
+    let (quote, expected_compute) = if admitted.cohort_chunks.is_some() {
+        let cohort = cohort_quote(admitted)?;
+        (cohort.memory, admitted.common.compute.admit_cohort_rows(cohort.max_heads)?)
+    } else {
+        let quote = config(admitted, Duration::from_secs(admitted.common.timeout_seconds))
+            .requirements_with_encoding(admitted.task, &admitted.encoding)
+            .map_err(|_| CandidateError::Arguments)?;
+        let quote = match admitted.prefill {
+            Some(prefill) => quote.with_prefill(prefill).map_err(|_| CandidateError::Arguments)?,
+            None => quote,
+        };
+        (quote, admitted.common.compute.admit_prefill(admitted.prefill)?)
     };
+    if admitted.limits.compute != expected_compute { return Err(CandidateError::Arguments); }
     let sum = |values: &[u64]| values.iter().try_fold(0_u64,
         |total, &bytes| total.checked_add(bytes).ok_or(CandidateError::Arguments));
     let loading = sum(&[admitted.limits.weight_bytes, 192 * MIB, 64 * 1024, 65_536])?;
@@ -96,6 +113,19 @@ fn prepare(request: &JudgeRequest, facts: &ArtifactIdentity, admitted: &MapLimit
     let context = PlanContext::new(&identity, admitted.task).map_err(|_| CandidateError::Planning)?;
     let plan = planner.plan_int8_faithfulness_document_with_control(request, &context,
         admitted.planning, admitted.mapping, control).map_err(planning_error)?;
+    if let Some(chunks) = admitted.cohort_chunks {
+        let quote = cohort_quote(admitted)?;
+        let identities = plan.identities().map_err(planning_error)?;
+        plan.preflight_cohorts_with_control(&identities, facts, chunks,
+            Int8FaithfulnessMapCohortBudget {
+                native: Int8RunBudget::exact(plan.planned_work()),
+                memory: Int8MemoryBudget { max_kv_bytes: quote.memory.native.kv_bytes,
+                    max_rope_bytes: quote.memory.native.rope_bytes,
+                    max_scratch_payload_bytes: quote.memory.native.scratch_payload_bound },
+                max_task_workspace_bytes: quote.task_workspace_bytes,
+                max_output_bytes: quote.max_cohort_output_bytes,
+            }, control).map_err(planning_error)?;
+    }
     let expected = plan.preflight_metadata();
     drop(plan);
     poll(control)?;
@@ -105,7 +135,11 @@ fn prepare(request: &JudgeRequest, facts: &ArtifactIdentity, admitted: &MapLimit
 pub(in crate::candidate_cli) fn execute(admitted: MapLimits,
     input: &mut impl Read, output: &mut impl Write) -> Result<(), CandidateError> {
     let quote = admit(&admitted)?;
-    let session = Session::new_with_prefill(&admitted.common, admitted.limits, admitted.prefill)?;
+    let session = if admitted.cohort_chunks.is_some() {
+        Session::new_with_cohort_rows(&admitted.common, admitted.limits, cohort_quote(&admitted)?.max_heads)?
+    } else {
+        Session::new_with_prefill(&admitted.common, admitted.limits, admitted.prefill)?
+    };
     let text = session.read(&admitted.common.input, input, admitted.common.max_input_bytes)?;
     let request = command::request(&text, &admitted)?;
     drop(text);
@@ -121,6 +155,26 @@ pub(in crate::candidate_cli) fn execute(admitted: MapLimits,
     let cancellation = CancellationToken::default();
     let model = session.load(&admitted.common, admitted.limits, &facts, cancellation.clone())?;
     let config = config(&admitted, session.remaining()?);
+    if let Some(chunks) = admitted.cohort_chunks {
+        let kernel = crate::native_engine::simd::config::process_kernel();
+        let result = if admitted.limits.compute.threads == 1 {
+            compute::Completion::Serial(session.engine.map_int8_faithfulness_cohorts_with_encoding(
+                &model, request, identity, config, admitted.encoding.clone(), chunks, kernel,
+                cancellation).map_err(host_error)?)
+        } else {
+            compute::Completion::Team(session.engine.map_int8_faithfulness_cohorts_with_threads(
+                &model, request, identity, config, admitted.encoding.clone(), chunks, kernel,
+                admitted.limits.compute.threads, cancellation).map_err(host_error)?)
+        };
+        expected.verify_completed_cohorts_with_control(result.result(), chunks, &mut session.control())
+            .map_err(completion_error)?;
+        let run = result.result();
+        let cohort = Cohort { schema_version: run.schema_version, execution: &run.execution,
+            max_chunks: chunks, chunk_cohorts: run.chunk_cohorts,
+            group_steps: run.group_steps, projection_groups: run.projection_groups };
+        return publish_result(&run.output, result.compute(), Some(cohort), &facts, &admitted,
+            &session, output);
+    }
     let result = if admitted.limits.compute.threads == 1 {
         compute::Completion::Serial(match admitted.prefill {
             None => session.engine.map_int8_faithfulness_with_encoding(&model, request,
@@ -141,14 +195,35 @@ pub(in crate::candidate_cli) fn execute(admitted: MapLimits,
     };
     expected.verify_completed_with_control(result.result(), &mut session.control())
         .map_err(completion_error)?;
+    publish_result(result.result(), result.compute(), None, &facts, &admitted, &session, output)
+}
+
+#[derive(Serialize)]
+struct Cohort<'a> {
+    schema_version: u32, execution: &'a str,
+    max_chunks: usize, chunk_cohorts: usize, group_steps: u64, projection_groups: u64,
+}
+
+#[derive(Serialize)]
+struct CohortResponse<'a, T: Serialize> {
+    #[serde(flatten)]
+    response: &'a T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cohort: Option<Cohort<'a>>,
+}
+
+fn publish_result(run: &Int8FaithfulnessMapRun, compute: Option<&Int8ComputeReceipt>,
+    cohort: Option<Cohort<'_>>, facts: &ArtifactIdentity, admitted: &MapLimits,
+    session: &Session, output: &mut impl Write) -> Result<(), CandidateError> {
     session.remaining()?;
     let response = CandidateResponse { schema_version: 1, scope: "real-artifact-current-candidate",
         evidence: "non_authoritative", model_id: &facts.model_id, source_revision: &facts.revision,
         source_root_sha256: &facts.source_root_sha256, logical_model_sha256: &facts.logical_model_sha256,
-        quant_recipe: &facts.recipe_id, output: result.result() };
-    let response = compute::Response { response: &response, compute: result.compute() };
+        quant_recipe: &facts.recipe_id, output: run };
+    let response = compute::Response { response: &response, compute };
     let response = input_encoding::Response { response: &response,
         input_encoding: input_encoding::reported_policy(&admitted.encoding) };
+    let response = CohortResponse { response: &response, cohort };
     // Native output and CLI staging ownership survive both write and flush.
     publish_checked(&response, admitted.envelope_bytes, output, &|| session.remaining().map(|_| ()))
 }

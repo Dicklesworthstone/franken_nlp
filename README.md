@@ -1295,6 +1295,40 @@ definitions are present; DSR compilation and executable/model qualification
 remain pending. See the [resident judgment guide](docs/candidate-judge-corpus.md)
 for corpus limits and `NlpEngine::batch_int8_judge_scheduled`.
 
+## Implemented candidate INT8 complete-source faithfulness chunk cohorts
+
+`fnlp candidate faithfulness-map` can explicitly share native projections
+across multiple complete source chunks and all their evidence heads:
+
+```sh
+fnlp candidate faithfulness-map request.json \
+  --model ./model.fnlpq --memory-mib "$MEMORY_MIB" \
+  --context-tokens 2048 --max-chunks 64 \
+  --cohort-chunks 2 --compute-threads 4
+```
+
+The input is one strict `{mode:"faithfulness",source,claim,policy}` object.
+Every original source chunk and unchanged claim remains represented, with
+full-vocabulary candidate scoring, scored EOS and the existing complete
+evidence/conflict reduction. Each cohort must fit all its judgment heads
+within 64 native rows. Every future window is admitted before inference;
+an oversized window fails without dropping evidence or shrinking the schedule.
+
+Byte fallback and explicit `--input-encoding safe-bpe-v1` both support
+cohorts and persistent CPU teams. Omitting `--cohort-chunks` keeps the
+existing sequential route; explicit width 1 groups one chunk's evidence
+heads. Packed `--prefill-rows` remains a separate schedule and cannot
+combine with chunk cohorts. The original semantic result stays under
+`output`, with physical grouping counters in an additional `cohort` record.
+
+The host prices simultaneous KV, cursor/prompt workspace, all retained
+plans and complete output, and retains ownership through physical worker
+join. Whole-document work never renews at a cohort boundary. Source review
+and regression definitions are present; compilation, executable regressions,
+model parity and performance remain pending the controller's DSR gates.
+See the [complete-source INT8 faithfulness guide](docs/native-faithfulness-map-int8.md)
+for input, admission, library APIs and result semantics.
+
 ## Implemented candidate INT8 complete-source faithfulness corpora
 
 `fnlp candidate faithfulness-corpus` checks an ordered retrieval or evidence

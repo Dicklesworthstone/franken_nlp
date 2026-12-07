@@ -43,7 +43,7 @@ pub(in crate::candidate_cli) struct Admitted {
 }
 
 pub(in crate::candidate_cli) fn definition() -> clap::Command {
-    TransportArgs::augment_args(super::definition().name("faithfulness-corpus")
+    TransportArgs::augment_args(super::base_definition().name("faithfulness-corpus")
         .about("Check complete claim/source documents with one resident native INT8 judge")
         .long_about("Read ordered {id,text,task_args:{claim}} NDJSON. text is the complete original source; every record supplies an unchanged claim. --policy selects one strict FaithfulnessPolicy JSON object for the invocation. Losslessly partition each source into context-sized chunks and preserve every chunk judgment, contrary evidence, original byte/scalar coordinates and the complete-source reduction. A failed chunk produces no successful document result. One resident model serves the stream. All five native work ceilings, tokenizer totals and the original cooperative deadline span every record and failed attempt; flush resets only the duplicate-ID epoch. Earlier completed records remain valid after a later error. Require run_complete and exit 0 for whole-run success. Policies are uncalibrated; evidence membership does not establish factual correctness or single-context equivalence.")
         .mut_arg("input", |arg| arg.help("NDJSON file or '-' for stdin; strict {id,text,task_args:{claim}} records"))
@@ -64,6 +64,7 @@ impl FaithfulnessCorpusCommand {
     }
 
     pub(in crate::candidate_cli) fn validate(&self) -> Result<Admitted, CandidateError> {
+        if self.document.cohort_chunks.is_some() { return Err(CandidateError::Arguments); }
         let document = self.document.validate()?;
         let args = &self.transport;
         if args.policy.as_os_str().is_empty() || args.policy.as_os_str() == "-"

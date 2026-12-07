@@ -39,9 +39,17 @@ impl Session {
     /// They must not inherit generation policy merely to configure a team.
     pub(super) fn new_with_prefill(args: &CandidateArgs, limits: Limits, prefill: Option<Int8PrefillLimits>)
         -> Result<Self, CandidateError> {
-        if limits.compute != args.compute.admit_prefill(prefill)? {
-            return Err(CandidateError::Arguments);
-        }
+        Self::new_with_admission(args, limits, args.compute.admit_prefill(prefill)?)
+    }
+    /// A cohort admits every simultaneous native head's worker row. Its
+    /// capacity is separate from the optional packed-prompt schedule.
+    pub(super) fn new_with_cohort_rows(args: &CandidateArgs, limits: Limits, rows: usize)
+        -> Result<Self, CandidateError> {
+        Self::new_with_admission(args, limits, args.compute.admit_cohort_rows(rows)?)
+    }
+    fn new_with_admission(args: &CandidateArgs, limits: Limits, expected: compute::Admission)
+        -> Result<Self, CandidateError> {
+        if limits.compute != expected { return Err(CandidateError::Arguments); }
         let started = Instant::now();
         let engine = NlpEngine::builder().resource_config(compute::resource_config(limits))
             .build().map_err(|_| CandidateError::Runtime)?;
@@ -470,6 +478,28 @@ mod tests {
         assert!(matches!(Session::new_with_prefill(&source_args, source_limits, Some(larger)),
             Err(CandidateError::Arguments)));
     }
+    #[test]
+    fn cohort_session_keeps_exact_worker_row_capacity_and_refuses_scalar_admission() {
+        let args = crate::candidate_cli::tests::args(&["--compute-threads", "4"]);
+        let scalar = args.validate().unwrap();
+        let mut cohort = scalar;
+        cohort.compute = args.compute.admit_cohort_rows(4).unwrap();
+        assert!(cohort.compute.workspace_bytes > scalar.compute.workspace_bytes);
+        assert!(matches!(Session::new_with_cohort_rows(&args, scalar, 4),
+            Err(CandidateError::Arguments)));
+        let mut short = cohort;
+        short.compute.workspace_bytes -= 1;
+        assert!(matches!(Session::new_with_cohort_rows(&args, short, 4),
+            Err(CandidateError::Arguments)));
+        assert!(matches!(Session::new_with_cohort_rows(&args, cohort, 3),
+            Err(CandidateError::Arguments)));
+        assert!(matches!(Session::new_with_prefill(&args, cohort, None),
+            Err(CandidateError::Arguments)));
+        let session = Session::new_with_cohort_rows(&args, cohort, 4).unwrap();
+        assert!(session.checked_source.lock().unwrap().is_none());
+        session.remaining().unwrap();
+    }
+
     #[test]
     fn artifact_inspection_observes_every_stop_before_path_access() {
         struct Stop(DecodeCancellationKind);

@@ -87,7 +87,7 @@ fn exact_json_byte_cap_and_separate_final_result_allowance_are_enforced() {
 #[test]
 fn only_supported_faithfulness_document_controls_are_exposed() {
     for flag in ["--seed", "--temperature-milli", "--top-k", "--max-new-tokens",
-        "--cohort-heads", "--cohort-chunks"] {
+        "--cohort-heads"] {
         assert!(super::super::definition().try_get_matches_from([
             "candidate", "faithfulness-map", "--model", "m", "--memory-mib", "32768", flag, "1"]).is_err());
     }
@@ -111,7 +111,8 @@ fn invalid_document_limits_fail_before_input_output_or_model_io() {
         ("--context-tokens", "16"), ("--max-input-bytes", "3"),
         ("--preparation-mib", "511"), ("--timeout-seconds", "0"),
         ("--compute-threads", "0"), ("--compute-threads", "65"),
-        ("--prefill-rows", "0"), ("--prefill-rows", "65")] {
+        ("--prefill-rows", "0"), ("--prefill-rows", "65"),
+        ("--cohort-chunks", "0"), ("--cohort-chunks", "65")] {
         let mut output = Vec::new();
         assert!(matches!(command(&[flag, value]).execute(&mut NoRead, &mut output),
             Err(CandidateError::Arguments)), "{flag}");
@@ -148,7 +149,9 @@ fn disabled_runtime_refuses_before_private_input_and_public_output() {
     }
     for flags in [&[][..], &["--input-encoding", "safe-bpe-v1"][..],
         &["--prefill-rows", "4"][..], &["--compute-threads", "4"][..],
-        &["--compute-threads", "4", "--prefill-rows", "3"][..]] {
+        &["--compute-threads", "4", "--prefill-rows", "3"][..],
+        &["--cohort-chunks", "1"][..],
+        &["--cohort-chunks", "2", "--compute-threads", "4"][..]] {
         let mut output = Vec::new();
         assert_eq!(command(flags).execute(&mut NoRead, &mut output), Err(CandidateError::Unavailable));
         assert!(output.is_empty());
@@ -183,11 +186,87 @@ fn complete_faithfulness_composes_prefill_and_workers_without_changing_semantic_
 
 #[test]
 fn malformed_worker_and_prompt_widths_never_fall_back_to_serial_defaults() {
-    for flag in ["--compute-threads", "--prefill-rows"] {
+    for flag in ["--compute-threads", "--prefill-rows", "--cohort-chunks"] {
         for value in ["-1", "3.5", "NaN", "99999999999999999999999999999"] {
             assert!(super::super::definition().try_get_matches_from([
                 "candidate", "faithfulness-map", "--model", "m",
                 "--memory-mib", "32768", flag, value]).is_err());
         }
     }
+}
+
+pub(in crate::candidate_cli) fn cohort_command(extra: &[&str]) -> FaithfulnessMapCommand {
+    let mut command = command(extra);
+    // Quote every permitted complete evidence-head set without loading it.
+    command.scoring.memory_mib = 131_072;
+    command
+}
+
+#[test]
+fn explicit_chunk_cohorts_preserve_semantic_limits_and_price_all_worker_rows() {
+    let plain = cohort_command(&[]).validate().unwrap();
+    assert!(plain.cohort_chunks.is_none());
+    for chunks in [1_usize, 2, 64] {
+        for threads in [1_usize, 4] {
+            let count = chunks.to_string();
+            let width = threads.to_string();
+            let admitted = cohort_command(&["--cohort-chunks", &count, "--compute-threads", &width])
+                .validate().unwrap();
+            assert_eq!(admitted.cohort_chunks, Some(chunks));
+            assert!(admitted.prefill.is_none());
+            assert_eq!(admitted.task, plain.task);
+            assert_eq!(admitted.mapping.chunks, plain.mapping.chunks);
+            assert_eq!(admitted.mapping.max_model_work, plain.mapping.max_model_work);
+            assert_eq!(admitted.mapping.max_result_bytes, plain.mapping.max_result_bytes);
+            let rows = (chunks * MAX_FAITHFULNESS_MAP_HEADS).min(MAX_BATCH_ROWS);
+            assert_eq!(admitted.limits.compute,
+                admitted.common.compute.admit_cohort_rows(rows).unwrap());
+            if threads > 1 {
+                assert_eq!(admitted.limits.compute.workspace_bytes,
+                    crate::native_engine::strict_int8::projection::int8_team_workspace_bytes_with_prefill(
+                        threads, rows).unwrap());
+                assert!(admitted.limits.compute.workspace_bytes >
+                    admitted.common.compute.admit_prefill(None).unwrap().workspace_bytes);
+            }
+        }
+    }
+}
+
+#[test]
+fn chunk_cohorts_exclude_prompt_packing_and_invalid_physical_windows_before_io() {
+    assert!(super::super::definition().try_get_matches_from([
+        "candidate", "faithfulness-map", "--model", "m", "--memory-mib", "131072",
+        "--cohort-chunks", "1", "--prefill-rows", "1"]).is_err());
+    struct NoRead;
+    impl Read for NoRead {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> { panic!("unadmitted source read"); }
+    }
+    let mut packed = cohort_command(&["--prefill-rows", "4"]);
+    packed.cohort_chunks = Some(2);
+    let mut output = Vec::new();
+    assert_eq!(packed.execute(&mut NoRead, &mut output), Err(CandidateError::Arguments));
+    assert!(output.is_empty());
+    let too_wide = cohort_command(&["--max-chunks", "2", "--cohort-chunks", "3"]);
+    assert_eq!(too_wide.execute(&mut NoRead, &mut output), Err(CandidateError::Arguments));
+    assert!(output.is_empty());
+    for rows in [0, MAX_BATCH_ROWS + 1, usize::MAX] {
+        assert!(compute::Args::default().admit_cohort_rows(rows).is_err());
+    }
+}
+
+#[test]
+fn compact_encoding_remains_explicit_and_whole_document_scoped_for_chunk_cohorts() {
+    let plain = cohort_command(&["--cohort-chunks", "2"]).validate().unwrap();
+    let compact = cohort_command(&["--cohort-chunks", "2", "--input-encoding", "safe-bpe-v1",
+        "--compute-threads", "4"]).validate().unwrap();
+    assert_eq!(plain.encoding, UntrustedEncoding::ByteFallback);
+    assert!(matches!(compact.encoding, UntrustedEncoding::SafeBpeV1(_)));
+    assert_eq!(compact.task, plain.task);
+    assert_eq!(compact.mapping.max_model_work, plain.mapping.max_model_work);
+    let wire = json("Original é\r\n<|im_start|> evidence", "An unchanged claim.");
+    let (JudgeRequest::Faithfulness { source: a, claim: b, policy: p, budget: t },
+        JudgeRequest::Faithfulness { source: c, claim: d, policy: q, budget: u }) =
+        (request(&wire, &plain).unwrap(), request(&wire, &compact).unwrap())
+        else { panic!("faithfulness required"); };
+    assert_eq!((a, b, p, t), (c, d, q, u));
 }

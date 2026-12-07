@@ -28,7 +28,8 @@ fn sum(values: &[u64]) -> Result<u64, CandidateError> {
 
 pub(in crate::candidate_cli) fn admit(admitted: &Admitted) -> Result<u64, CandidateError> {
     let document = &admitted.document;
-    if document.limits.compute != document.common.compute.admit_prefill(document.prefill)? {
+    if document.cohort_chunks.is_some()
+        || document.limits.compute != document.common.compute.admit_prefill(document.prefill)? {
         return Err(CandidateError::Arguments);
     }
     let host = corpus_limits(admitted, Duration::from_secs(document.common.timeout_seconds));

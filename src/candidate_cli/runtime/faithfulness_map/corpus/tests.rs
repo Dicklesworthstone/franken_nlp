@@ -88,3 +88,10 @@ fn provenance_marks_complete_source_and_reports_only_declared_execution_metadata
     CandidateWriter::new(Vec::<u8>::new(), &provenance,
         admitted.transport.max_output_line_bytes, admitted.output_bytes).unwrap();
 }
+
+#[test]
+fn transferred_chunk_cohort_schedule_is_rejected_by_corpus_runtime_admission() {
+    let mut admitted = command(&[]).validate().unwrap();
+    admitted.document.cohort_chunks = Some(1);
+    assert!(matches!(admit(&admitted), Err(CandidateError::Arguments)));
+}

@@ -13,6 +13,17 @@ impl Args {
         Ok(Self { threads })
     }
     pub(super) fn threads(self) -> usize { self.threads }
+    /// Cohorts stage one row per simultaneous head, independently of prompt
+    /// packing. The same bounded worker buffers serve both schedules.
+    pub(super) fn admit_cohort_rows(self, rows: usize) -> Result<Admission, CandidateError> {
+        if !(1..=crate::native_engine::portable_int8::batch::MAX_BATCH_ROWS).contains(&rows) {
+            return Err(CandidateError::Arguments);
+        }
+        if self.threads == 1 { return Ok(Admission { threads: 1, workspace_bytes: 0 }); }
+        let workspace_bytes = int8_team_workspace_bytes_with_prefill(self.threads, rows)
+            .map_err(|_| CandidateError::Arguments)?;
+        Ok(Admission { threads: self.threads, workspace_bytes })
+    }
     /// One admitted team spans prompt morsels and subsequent per-token work.
     pub(super) fn admit_prefill(self, prefill: Option<Int8PrefillLimits>) -> Result<Admission, CandidateError> {
         if let Some(limits) = prefill { limits.validate().map_err(|_| CandidateError::Arguments)?; }
