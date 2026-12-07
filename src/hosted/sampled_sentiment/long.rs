@@ -2,6 +2,7 @@
 //! Every source chunk, independent axis and sample shares the same deadline,
 //! cold-work allowance, process ledger, native allocation and optional team.
 mod corpus;
+mod reuse;
 pub use corpus::Int8SampledSentimentDocumentBatchHostConfig;
 #[cfg(all(feature = "metadata-store", target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod job;
@@ -100,9 +101,9 @@ struct MapAdmission {
     _lease: EngineLease,
 }
 impl MapAdmission {
-    fn prepare(&mut self, model: &ArtifactIdentity,
-        required: Int8SampledSentimentMapMemoryRequirement, control: &mut RunControl)
-        -> Result<(), HostedError> {
+    fn prepare_scheduled(&mut self, model: &ArtifactIdentity,
+        required: Int8SampledSentimentMapMemoryRequirement, reuse_prefill: bool,
+        control: &mut RunControl) -> Result<(), HostedError> {
         checkpoint(control)?;
         let input = &self.input.value;
         let config = &input.config;
@@ -117,7 +118,8 @@ impl MapAdmission {
             .map_err(Int8SampledSentimentError::from).map_err(HostedError::SampledSentiment)?;
         let plan = planner.plan_document_with_control(&input.request, config.mapping, control)
             .map_err(HostedError::SampledSentimentMap)?;
-        validate_prepared(&plan, input, required, model)?;
+        let plan = if reuse_prefill { plan.with_reused_prefill() } else { plan };
+        reuse::validate_prepared_schedule(&plan, input, required, model, reuse_prefill)?;
         let budget = document_budget(&plan, config, required.native.kv_bytes);
         let mask = plan.complete_mask_charge(&vocabulary, budget, config.max_sampler_bytes)
             .map_err(HostedError::SampledSentimentMap)?;
@@ -179,15 +181,24 @@ impl NlpEngine {
         request: SentimentRequest, config: Int8SampledSentimentMapHostConfig,
         encoding: UntrustedEncoding, cancellation: CancellationToken)
         -> Result<HostedOutput<Int8SampledSentimentMapRun>, HostedError> {
+        self.map_int8_sampled_sentiment_scheduled(model, request, config, encoding, false, cancellation)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn map_int8_sampled_sentiment_scheduled(&self, model: &ResidentInt8,
+        request: SentimentRequest, config: Int8SampledSentimentMapHostConfig,
+        encoding: UntrustedEncoding, reuse_prefill: bool, cancellation: CancellationToken)
+        -> Result<HostedOutput<Int8SampledSentimentMapRun>, HostedError> {
         dispatch::preflight(self, config.native.run)?;
         self.check_resident_domain(model)?;
         validate_request(&request, &config)?;
-        let required = config.requirements_with_encoding(request.budget, request.axes.len(), &encoding)?;
+        let required = reuse::requirements_for_schedule(&config, request.budget,
+            request.axes.len(), &encoding, reuse_prefill)?;
         let native = config.native;
         let mut admission = admit(self, request, config, encoding, required)?;
         let model = model.clone();
         dispatch::run(self, native.run, cancellation, move |control| {
-            admission.prepare(model.artifact_identity(), required, control)?;
+            admission.prepare_scheduled(model.artifact_identity(), required, reuse_prefill, control)?;
             let mut engine = model.inner.loaded.value.engine(native.context_tokens, memory_budget(required.native))
                 .map_err(HostedError::Model)?;
             admission.commit_native()?;
@@ -216,10 +227,21 @@ impl NlpEngine {
         request: SentimentRequest, config: Int8SampledSentimentMapHostConfig,
         encoding: UntrustedEncoding, kernel: Int8Kernel, compute_threads: usize,
         cancellation: CancellationToken) -> Result<HostedInt8TeamResult<Int8SampledSentimentMapRun>, HostedError> {
+        self.map_int8_sampled_sentiment_scheduled_with_threads(model, request, config,
+            encoding, kernel, compute_threads, false, cancellation)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn map_int8_sampled_sentiment_scheduled_with_threads(&self, model: &ResidentInt8,
+        request: SentimentRequest, config: Int8SampledSentimentMapHostConfig,
+        encoding: UntrustedEncoding, kernel: Int8Kernel, compute_threads: usize,
+        reuse_prefill: bool, cancellation: CancellationToken)
+        -> Result<HostedInt8TeamResult<Int8SampledSentimentMapRun>, HostedError> {
         dispatch::preflight_int8_team(self, config.native.run, compute_threads)?;
         self.check_resident_domain(model)?;
         validate_request(&request, &config)?;
-        let required = config.requirements_with_encoding(request.budget, request.axes.len(), &encoding)?;
+        let required = reuse::requirements_for_schedule(&config, request.budget,
+            request.axes.len(), &encoding, reuse_prefill)?;
         let max_batch_rows = config.prefill.map_or(1, |limits| limits.max_batch_rows);
         let worker_bytes = dispatch::int8_prefill_team_workspace_bytes(compute_threads, max_batch_rows)?;
         sum(&[required.input_bytes, required.native.kv_bytes, required.workspace_bytes,
@@ -228,7 +250,7 @@ impl NlpEngine {
         let admission = admit(self, request, config, encoding, required)?;
         dispatch::run_int8_prefill_team(self, native.run, cancellation, model.clone(),
             compute_threads, kernel, max_batch_rows, admission, move |model, admission, control, team| {
-                admission.prepare(model.artifact_identity(), required, control)?;
+                admission.prepare_scheduled(model.artifact_identity(), required, reuse_prefill, control)?;
                 let mut engine = model.engine(native.context_tokens, memory_budget(required.native))
                     .map_err(HostedError::Model)?.with_kernel(kernel)
                     .with_projection_executor(team).map_err(HostedError::Native)?;

@@ -4,6 +4,7 @@ use super::*;
 impl PreparedInt8SampledSentimentMap {
     pub fn complete_mask_charge(&self, vocabulary: &SampledSentimentVocabulary,
         budget: Int8JsonBudget, max_sampler_bytes: u64) -> Result<u64, Int8SampledSentimentMapError> {
+        self.check_sampler_budget(max_sampler_bytes)?;
         check_work_budget(self.planned_work(), budget)?;
         let mut masks = 0_u64;
         for chunk in &self.chunks {
@@ -38,11 +39,16 @@ impl PreparedInt8SampledSentimentMap {
         }
         let per_token = vocabulary.oracle.trie().node_count().min(budget.json.mask_limits.max_trie_node_visits) as u64;
         self.execute_chunks(per_token, budget, max_sampler_bytes, control, |plan, child, control| {
-            let run = match prefill {
-                Some(limits) => plan.execute_layer_major_with_control(engine, plan.execution_identity(),
-                    vocabulary, child, max_sampler_bytes, limits, control),
-                None => plan.execute_with_control(engine, plan.execution_identity(),
-                    vocabulary, child, max_sampler_bytes, control),
+            let run = if self.reuses_prefill() {
+                plan.execute_reusing_prefill_with_control(engine, plan.execution_identity(),
+                    vocabulary, child, max_sampler_bytes, prefill, control)
+            } else {
+                match prefill {
+                    Some(limits) => plan.execute_layer_major_with_control(engine, plan.execution_identity(),
+                        vocabulary, child, max_sampler_bytes, limits, control),
+                    None => plan.execute_with_control(engine, plan.execution_identity(),
+                        vocabulary, child, max_sampler_bytes, control),
+                }
             }?;
             if engine.is_poisoned() || !engine.kv_cache().all_slots_have_len(0) {
                 return Err(Int8SampledSentimentMapError::Admission);
@@ -59,6 +65,7 @@ impl PreparedInt8SampledSentimentMap {
     where F: FnMut(&PreparedInt8SampledSentiment, Int8JsonBudget, &mut C)
         -> Result<Int8SampledSentimentRun, Int8SampledSentimentMapError> {
         checkpoint(control)?;
+        self.check_sampler_budget(max_sampler_bytes)?;
         check_work_budget(self.planned_work(), budget)?;
         let mut charges = map_reserved(self.chunk_count())?;
         let mut planned_masks = 0_u64;
@@ -87,7 +94,8 @@ impl PreparedInt8SampledSentimentMap {
                 Err(error) if error.cancellation().is_some() => return Err(error),
                 other => { checkpoint(control)?; other? },
             };
-            chunk.plan.verify_completed_with_control(&run, per_token, mask_charge, control)?;
+            chunk.plan.verify_completed_scheduled_with_control(
+                &run, per_token, mask_charge, self.reuses_prefill(), control)?;
             model_work = model_work.checked_add(run.model_work)?;
             masks = masks.checked_add(run.mask_node_visit_charge).filter(|&n| n <= planned_masks)
                 .ok_or(Int8SampledSentimentMapError::Work)?;
@@ -118,6 +126,13 @@ impl PreparedInt8SampledSentimentMap {
         checkpoint(control)?;
         Ok(run)
     }
+
+    fn check_sampler_budget(&self, max_sampler_bytes: u64) -> Result<(), Int8SampledSentimentMapError> {
+        if self.reuses_prefill() && max_sampler_bytes < self.sampler_requirement_bytes()? {
+            return Err(Int8SampledSentimentMapError::Work);
+        }
+        Ok(())
+    }
 }
 
 impl Int8SampledSentimentMapPreflight {
@@ -147,7 +162,7 @@ impl Int8SampledSentimentMapPreflight {
             checkpoint(control)?;
             if chunk.source_tokens == 0
                 || (self.encoding.is_none() && chunk.source_tokens != chunk.source_span.byte_end - chunk.source_span.byte_start)
-                || chunk.run.execution != projection::execution(self.selected_rows, false)
+                || chunk.run.execution != projection::execution(self.selected_rows, self.reuse_prefill)
                 || chunk.run.samples_per_axis != self.samples || chunk.run.dimensions.len() != self.axes {
                 return Err(Int8SampledSentimentMapError::Admission);
             }
@@ -192,9 +207,12 @@ impl reduction::SampledMapChunk for Int8SampledSentimentMapChunk {
     fn validate(&self, samples: usize, control: &mut impl DecodeStepControl)
         -> Result<(), SampledSentimentMapError> {
         let run = &self.run;
-        let selected = run.execution == INT8_SAMPLED_SENTIMENT_SPARSE_EXECUTION;
+        let selected = match run.execution.as_str() {
+            INT8_SAMPLED_SENTIMENT_EXECUTION | INT8_SAMPLED_SENTIMENT_REUSED_PREFILL_EXECUTION => false,
+            INT8_SAMPLED_SENTIMENT_SPARSE_EXECUTION | INT8_SAMPLED_SENTIMENT_SPARSE_REUSED_PREFILL_EXECUTION => true,
+            _ => return Err(SampledSentimentMapError::Aggregation),
+        };
         if run.schema_version != 1 || run.task_spec != "sentiment-v1"
-            || (!selected && run.execution != INT8_SAMPLED_SENTIMENT_EXECUTION)
             || run.numerics_profile != STRICT_INT8_PROFILE
             || run.aggregation != SAMPLED_SENTIMENT_AGGREGATION_VERSION
             || run.interpretation != "generated_score_variation_not_calibrated_confidence"

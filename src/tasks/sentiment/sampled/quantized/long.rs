@@ -20,6 +20,11 @@ pub mod memory;
 pub const INT8_SAMPLED_SENTIMENT_MAP_EXECUTION: &str = "portable-int8-complete-sampled-sentiment-map-v1";
 pub const INT8_SAMPLED_SENTIMENT_MAP_SPARSE_EXECUTION: &str =
     "portable-int8-complete-sampled-sentiment-map-selected-rows-v1";
+/// Physical schedule marker; semantic sample addresses remain unchanged.
+pub const INT8_SAMPLED_SENTIMENT_MAP_REUSED_PREFILL_EXECUTION: &str =
+    "portable-int8-complete-sampled-sentiment-map-reused-prefill-v1";
+pub const INT8_SAMPLED_SENTIMENT_MAP_SPARSE_REUSED_PREFILL_EXECUTION: &str =
+    "portable-int8-complete-sampled-sentiment-map-selected-rows-reused-prefill-v1";
 pub const MAX_INT8_SAMPLED_SENTIMENT_MAP_CHUNKS: usize = 256;
 const SEMANTICS: &str = "independent-chunks-ordinal-paired-scalar-weighted-document-replicates-v1";
 const MAX_BYTES: u64 = 64 * MIB;
@@ -155,6 +160,7 @@ pub struct Int8SampledSentimentMapPreflight {
     encoding_work: SafeBpeWork,
     request_binding: [u8; 32],
     selected_rows: Option<Int8JsonSparseLimits>,
+    reuse_prefill: bool,
 }
 impl Int8SampledSentimentMapPreflight {
     pub fn source_span(&self) -> VerifiedSourceSpan { self.source_span }
@@ -162,9 +168,14 @@ impl Int8SampledSentimentMapPreflight {
     pub fn planned_work(&self) -> Int8Work { self.work }
     pub fn max_result_bytes(&self) -> u64 { self.max_result_bytes }
     pub fn selected_rows(&self) -> Option<Int8JsonSparseLimits> { self.selected_rows }
+    pub fn reuses_prefill(&self) -> bool { self.reuse_prefill }
     pub fn execution_version(&self) -> &'static str {
-        if self.selected_rows.is_some() { INT8_SAMPLED_SENTIMENT_MAP_SPARSE_EXECUTION }
-        else { INT8_SAMPLED_SENTIMENT_MAP_EXECUTION }
+        match (self.selected_rows.is_some(), self.reuse_prefill) {
+            (false, false) => INT8_SAMPLED_SENTIMENT_MAP_EXECUTION,
+            (true, false) => INT8_SAMPLED_SENTIMENT_MAP_SPARSE_EXECUTION,
+            (false, true) => INT8_SAMPLED_SENTIMENT_MAP_REUSED_PREFILL_EXECUTION,
+            (true, true) => INT8_SAMPLED_SENTIMENT_MAP_SPARSE_REUSED_PREFILL_EXECUTION,
+        }
     }
     fn encoding_record(&self) -> Option<SampledSentimentMapEncoding> {
         self.encoding.map(|limits| SampledSentimentMapEncoding {
@@ -289,7 +300,7 @@ impl Int8SampledSentimentPlanner {
             chunk_limits, tokenizer_checks: chunks.tokenizer_calls(), geometry,
             encoding: match self.input_encoding() { UntrustedEncoding::ByteFallback => None,
                 UntrustedEncoding::SafeBpeV1(limits) => Some(*limits) }, encoding_work, request_binding,
-            selected_rows: self.selected_rows() };
+            selected_rows: self.selected_rows(), reuse_prefill: false };
         let preparation_bytes = super::super::long::memory::prepared_bytes_bound(self.limits,
             limits.chunks, limits.max_retained_result_bytes, plans.len(), retained_prompt_tokens,
             self.encoding_workspace_bytes()?)?;
@@ -298,6 +309,22 @@ impl Int8SampledSentimentPlanner {
     }
 }
 impl PreparedInt8SampledSentimentMap {
+    /// Reuse only the private prompt prefix within each chunk and axis.
+    /// Cold work admission and independently addressed samples are unchanged.
+    /// The extra sampler/address workspace must still be admitted before any
+    /// native execution; the selected mode is retained in completion metadata.
+    pub fn with_reused_prefill(mut self) -> Self {
+        self.expected.reuse_prefill = true;
+        self
+    }
+    pub fn reuses_prefill(&self) -> bool { self.expected.reuses_prefill() }
+    pub fn sampler_requirement_bytes(&self) -> Result<u64, Int8SampledSentimentMapError> {
+        if self.reuses_prefill() {
+            Ok(self.chunks[0].plan.reuse_sampler_requirement_bytes()?)
+        } else {
+            Ok(json_sampling_workspace_bytes().map_err(Int8SampledSentimentError::from)?)
+        }
+    }
     pub fn execution_identity(&self) -> &ExecutionIdentity { self.chunks[0].plan.execution_identity() }
     pub fn task_budget(&self) -> TaskBudget { self.task }
     pub fn required_context(&self) -> usize { self.chunks.iter().map(|c| c.plan.required_context()).max().unwrap_or(0) }
@@ -341,3 +368,4 @@ fn checkpoint<C: DecodeStepControl>(control: &mut C) -> Result<(), Int8SampledSe
 }
 
 #[cfg(test)] mod tests;
+#[cfg(test)] mod reuse_tests;
