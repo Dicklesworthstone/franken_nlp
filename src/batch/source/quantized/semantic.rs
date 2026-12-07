@@ -3,6 +3,9 @@
 //! Population admission preserves all native, mask and actual tokenizer debt
 //! across records, failed preparation and flushes; partial reviews never succeed.
 
+/// Complete-document summary/answer populations with original-source review.
+pub mod document;
+
 use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use crate::{

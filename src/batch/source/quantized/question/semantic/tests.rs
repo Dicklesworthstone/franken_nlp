@@ -400,3 +400,23 @@ fn exact_output_bound_and_private_completion_fields_are_preserved() {
     let debug = format!("{:?}", prepared.preflight_metadata());
     assert!(!debug.contains(SOURCE) && !debug.contains(QUESTION) && !debug.contains("request_binding"));
 }
+
+/// Shared resident adapter fixture using the original private question/source
+/// owner and genuine synthesis/review completion seals.
+pub(crate) fn population_factory(hierarchical: bool, compact: bool)
+    -> crate::batch::source::quantized::semantic::document::Int8SemanticSourceDocumentBatchPlanner {
+    use crate::batch::source::quantized::semantic::document::{
+        Int8SemanticSourceDocumentBatchPlanner, Int8SemanticSourceDocumentBatchLimits};
+    let prepared = fixture(hierarchical, compact);
+    let encoding = prepared.encoding_work_limits().map(|v| SafeBpeWorkLimits {
+        max_input_bytes: v.max_input_bytes * 2, max_output_tokens: v.max_output_tokens * 2,
+        max_pair_checks: v.max_pair_checks * 2, max_pair_bytes: v.max_pair_bytes * 2 });
+    Int8SemanticSourceDocumentBatchPlanner::question(Arc::clone(&prepared.factory),
+        Arc::clone(&prepared.judge), prepared.judge_identity.clone(), prepared.judge_limits,
+        prepared.options.clone(), prepared.review,
+        Int8SemanticSourceDocumentBatchLimits { max_model_work: maximum(), max_encoding_work: encoding }).unwrap()
+}
+pub(crate) fn population_completion(prepared: &PreparedInt8SemanticQuestionDocument)
+    -> Int8SemanticQuestionDocumentRun {
+    complete(prepared, false, false, Some("entailed"))
+}

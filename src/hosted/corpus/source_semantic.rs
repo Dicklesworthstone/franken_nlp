@@ -1,6 +1,9 @@
 //! Resident cited INT8 summaries and passage answers with complete-source review.
 //! Generation and the correlated reader share one invocation, work ledger and
 //! optional CPU team. A failed stage never publishes a successful combined item.
+/// Complete-document summary/answer populations with original-source review.
+pub mod document;
+
 use super::*;
 use crate::{
     batch::source::quantized::semantic::{Int8SemanticSourceAdmission,

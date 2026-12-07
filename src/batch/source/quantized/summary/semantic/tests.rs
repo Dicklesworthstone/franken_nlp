@@ -413,3 +413,23 @@ fn nested_summary_budget_errors_remain_resource_failures_with_original_cancellat
     assert_eq!(source_failure(cancelled, true).fault.cancellation, Some(DecodeCancellationKind::RaceLost));
 }
 
+
+/// Shared resident adapter fixture; all production constructors and exact
+/// original-document seals remain in use.
+pub(crate) fn population_factory(mode: usize, compact: bool)
+    -> crate::batch::source::quantized::semantic::document::Int8SemanticSourceDocumentBatchPlanner {
+    use crate::batch::source::quantized::semantic::document::{
+        Int8SemanticSourceDocumentBatchPlanner, Int8SemanticSourceDocumentBatchLimits};
+    let prepared = fixture(mode, compact);
+    let encoding = prepared.encoding_work_limits().map(|v| SafeBpeWorkLimits {
+        max_input_bytes: v.max_input_bytes * 2, max_output_tokens: v.max_output_tokens * 2,
+        max_pair_checks: v.max_pair_checks * 2, max_pair_bytes: v.max_pair_bytes * 2 });
+    Int8SemanticSourceDocumentBatchPlanner::summary(Arc::clone(&prepared.factory),
+        Arc::clone(&prepared.judge), prepared.judge_identity.clone(), prepared.judge_limits,
+        prepared.options.clone(), prepared.review,
+        Int8SemanticSourceDocumentBatchLimits { max_model_work: maximum(), max_encoding_work: encoding }).unwrap()
+}
+pub(crate) fn population_completion(prepared: &PreparedInt8SemanticSummaryDocument)
+    -> Int8SemanticSummaryDocumentRun {
+    complete(prepared, false, Some("entailed"))
+}

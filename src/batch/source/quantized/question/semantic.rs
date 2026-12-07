@@ -344,7 +344,7 @@ impl PreparedInt8SemanticQuestionDocument {
     }
 }
 
-fn check_configuration(factory: &Int8QuestionDocumentBatchPlanner, judge: &JudgePlanner,
+pub(crate) fn check_configuration(factory: &Int8QuestionDocumentBatchPlanner, judge: &JudgePlanner,
     judge_identity: &ExecutionIdentity, planning: JudgeLimits, options: &Int8SourceSemanticOptions,
     review: Int8FaithfulnessMapLimits) -> Result<(), Int8SemanticQuestionDocumentError> {
     factory.config.validate()?; options.validate()?; review.validate(options.judge_budget)?;

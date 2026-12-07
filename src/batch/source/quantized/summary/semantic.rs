@@ -350,7 +350,7 @@ impl PreparedInt8SemanticSummaryDocument {
     }
 }
 
-fn check_configuration(factory: &Int8SummaryDocumentBatchPlanner, judge: &JudgePlanner,
+pub(crate) fn check_configuration(factory: &Int8SummaryDocumentBatchPlanner, judge: &JudgePlanner,
     judge_identity: &ExecutionIdentity, planning: JudgeLimits, options: &Int8SourceSemanticOptions,
     review: Int8FaithfulnessMapLimits) -> Result<(), Int8SemanticSummaryDocumentError> {
     factory.config.validate()?; options.validate()?; review.validate(options.judge_budget)?;
