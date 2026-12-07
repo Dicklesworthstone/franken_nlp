@@ -59,7 +59,7 @@ pub(in crate::candidate_cli) struct Command {
 }
 
 pub(in crate::candidate_cli) fn definition() -> clap::Command {
-    StreamArgs::augment_args(DocumentWorkArgs::augment_args(super::definition()
+    StreamArgs::augment_args(DocumentWorkArgs::augment_args(super::definition_without_reuse()
         .name("sentiment-sampled-corpus")
         .about("Sample every source chunk of ordered documents on one resident INT8 model")
         .long_about("Read {id,text,task_args?} NDJSON records and exact {\"flush\":true} controls. Each text is a complete original UTF-8 document, losslessly partitioned to fit every requested axis prompt. Optional task_args.axes selects dimensions and task_args.budget may only tighten the task. All chunks, axes and independent score/explanation samples must complete before one document result is published. Results retain original source coordinates and complete chunk bundles, plus ordinal-paired document scores weighted by original Unicode scalar count. Stable record IDs address samples independently of stream order and flush epochs. The native and mask flags are nonrenewable whole-population ceilings; optional --max-document-* flags tighten each complete document. One cooperative deadline, checkpoint allowance and compact tokenizer ledger span this invocation. --compute-threads retains one numerical team across the population and composes with bounded --prefill-rows. Final success is withheld until every worker physically joins. A failed item makes the process exit nonzero. Explicit local candidate only; no automatic model discovery or download.")

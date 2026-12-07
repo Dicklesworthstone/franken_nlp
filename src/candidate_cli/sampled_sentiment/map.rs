@@ -36,6 +36,15 @@ pub(in crate::candidate_cli) struct MappingArgs {
 }
 
 pub(in crate::candidate_cli) fn definition() -> clap::Command {
+    definition_without_reuse()
+        .arg(clap::Arg::new("reuse_prefill").long("reuse-prefill")
+            .action(clap::ArgAction::SetTrue)
+            .help("Reuse each chunk/axis prompt across its independently addressed samples")
+            .long_help("Retain only the current chunk and axis's private prompt prefix across samples. Preserves semantic sample addresses and the complete cold-work allowance while reporting actual work. Composes with selected rows, compact input, numerical teams and bounded layer-major prefill. Extra sample-address storage is admitted before private IO. No cross-chunk or cross-request cache; cold execution remains the default."))
+}
+
+// Population and retained-job recipes do not yet implement document reuse.
+fn definition_without_reuse() -> clap::Command {
     let command = SampledSentimentCommand::augment_args(
         clap::Command::new("sentiment-sampled-map")
             .about("Sample every INT8 source chunk and aggregate complete-document score replicates")
@@ -75,6 +84,8 @@ impl SampledSentimentMapCommand {
         // independently encode or receive a fresh per-chunk allowance.
         let mut sampled = SampledSentimentCommand::from_arg_matches(matches)?;
         sampled.compute = compute::Args::from_matches(matches)?;
+        sampled.reuse_prefill = matches.try_get_one::<bool>("reuse_prefill")
+            .ok().flatten().copied().unwrap_or(false);
         Ok(Self { sampled, mapping: MappingArgs::from_arg_matches(matches)?,
             encoding: input_encoding::DocumentInputEncodingArgs::from_matches(matches)? })
     }
@@ -109,7 +120,7 @@ impl SampledSentimentMapCommand {
             preparation_reserve_bytes: shared.preparation_bytes,
             allocator_reserve_bytes: 64 * MIB,
             max_axes: SentimentAxis::ALL.len(),
-            max_sampler_bytes: json_sampling_workspace_bytes().map_err(|_| CandidateError::Arguments)?,
+            max_sampler_bytes: self.sampled.sampler_bytes()?,
         }.requirements(task, self.sampled.task_limits(), mapping, &self.sampled.options()?, &encoding)
             .map_err(|_| CandidateError::Arguments)?;
         let envelope_bytes = memory.max_output_bytes.checked_add(4096)

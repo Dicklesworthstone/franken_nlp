@@ -40,7 +40,7 @@ fn sampled_document_has_explicit_identity_and_does_not_select_distribution_or_co
             (index != missing && index != missing + 1).then_some(*arg)).collect::<Vec<_>>();
         assert!(crate::candidate_cli::definition().try_get_matches_from(args).is_err());
     }
-    for extra in [vec!["--ndjson"], vec!["--reuse-prefill"], vec!["--bins", "5"],
+    for extra in [vec!["--ndjson"], vec!["--bins", "5"],
         vec!["--logprobs"], vec!["--source", "model"]] {
         assert!(parsed(&extra).is_err());
     }
@@ -143,4 +143,64 @@ fn executable_route_keeps_private_diagnostics_and_emits_no_partial_document() {
     assert_eq!(status, ErrorCode::Usage.as_process_exit());
     assert_eq!(String::from_utf8(diagnostics).unwrap(),
         "fnlp candidate INT8 sampled sentiment: int8_sampled_sentiment_map_options\n");
+}
+
+#[test]
+fn explicit_document_reuse_preserves_semantics_and_prices_one_address_array() {
+    use crate::native_engine::constrained_int8::{
+        Int8JsonSamplingOptions, json_sampling_reuse_workspace_bytes,
+    };
+    for samples in [1_usize, 2, 32] {
+        let count = samples.to_string();
+        for schedule in [vec![], vec!["--compute-threads", "4"], vec!["--prefill-rows", "7"],
+            vec!["--compute-threads", "4", "--prefill-rows", "7"]] {
+            for selected in [false, true] {
+                for compact in [false, true] {
+                    let mut flags = vec!["--samples", count.as_str(), "--max-new-tokens", "2"];
+                    flags.extend_from_slice(&schedule);
+                    if selected { flags.extend_from_slice(&["--max-selected-rows", "4096"]); }
+                    if compact { flags.extend_from_slice(&["--input-encoding", "safe-bpe-v1"]); }
+                    let cold = command(&flags);
+                    flags.push("--reuse-prefill");
+                    let reused = command(&flags);
+                    assert!(!cold.sampled.reuse_prefill);
+                    assert!(reused.sampled.reuse_prefill);
+                    let cold_limits = cold.validate().unwrap();
+                    let reused_limits = reused.validate().unwrap();
+                    assert_eq!(cold.sampled.options().unwrap(), reused.sampled.options().unwrap());
+                    assert_eq!(cold.sampled.selected_rows().unwrap(), reused.sampled.selected_rows().unwrap());
+                    assert_eq!(cold_limits.task, reused_limits.task);
+                    assert_eq!(cold_limits.encoding, reused_limits.encoding);
+                    assert_eq!(cold_limits.mapping.chunks, reused_limits.mapping.chunks);
+                    assert_eq!(cold_limits.mapping.max_model_work, reused_limits.mapping.max_model_work);
+                    assert_eq!(cold_limits.mapping.max_result_bytes, reused_limits.mapping.max_result_bytes);
+                    assert_eq!(cold_limits.mapping.max_retained_result_bytes,
+                        reused_limits.mapping.max_retained_result_bytes);
+                    assert_eq!(cold_limits.shared.compute, reused_limits.shared.compute);
+                    assert_eq!(cold_limits.memory.native, reused_limits.memory.native);
+                    assert_eq!(cold_limits.memory.input_bytes, reused_limits.memory.input_bytes);
+                    assert_eq!(cold_limits.memory.output_reservation_bytes,
+                        reused_limits.memory.output_reservation_bytes);
+                    assert_eq!(cold_limits.memory.max_output_tokens, reused_limits.memory.max_output_tokens);
+                    assert_eq!(cold_limits.memory.max_output_bytes, reused_limits.memory.max_output_bytes);
+                    let extra = (samples * std::mem::size_of::<Int8JsonSamplingOptions>()) as u64;
+                    assert_eq!(reused.sampled.sampler_bytes().unwrap(),
+                        json_sampling_reuse_workspace_bytes(samples).unwrap());
+                    assert_eq!(reused_limits.memory.workspace_bytes - cold_limits.memory.workspace_bytes, extra);
+                    assert!(reused_limits.minimum_memory_bytes >= cold_limits.minimum_memory_bytes);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn invalid_reused_document_counts_fail_before_private_input_or_output() {
+    for samples in ["0", "33"] {
+        let requested = command(&["--samples", samples, "--reuse-prefill",
+            "--compute-threads", "4", "--prefill-rows", "7"]);
+        let failure = requested.execute(&mut NoIo, &mut NoIo).unwrap_err();
+        assert_eq!(failure.exit, ErrorCode::Usage);
+        assert_eq!(failure.code, "int8_sampled_sentiment_map_options");
+    }
 }

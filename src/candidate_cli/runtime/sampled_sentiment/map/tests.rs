@@ -2,12 +2,16 @@
 use super::*;
 use crate::tasks::sentiment::sampled::long::SampledSentimentMapError as SharedMapError;
 
-fn admitted() -> (SampledSentimentMapCommand, MapLimits) {
-    let matches = crate::candidate_cli::definition().try_get_matches_from([
+fn admitted() -> (SampledSentimentMapCommand, MapLimits) { admitted_with(&[]) }
+
+fn admitted_with(extra: &[&str]) -> (SampledSentimentMapCommand, MapLimits) {
+    let mut argv = vec![
         "candidate", "sentiment-sampled-map", "--model", "never-opened.fnlpq", "--memory-mib", "65536",
         "--seed", "4545454545454545454545454545454545454545454545454545454545454545",
         "--compute-threads", "4", "--prefill-rows", "7", "--input-encoding", "safe-bpe-v1",
-    ]).unwrap();
+    ];
+    argv.extend_from_slice(extra);
+    let matches = crate::candidate_cli::definition().try_get_matches_from(argv).unwrap();
     let CandidateCommand::SampledSentimentMap(command) = CandidateCommand::from_matches(&matches).unwrap()
         else { panic!("sampled document required"); };
     let limits = command.validate().unwrap();
@@ -18,10 +22,10 @@ fn admitted() -> (SampledSentimentMapCommand, MapLimits) {
 fn complete_document_quote_cannot_drop_encoder_prompt_or_output_ownership() {
     let (command, limits) = admitted();
     let host = config(&command, &limits).unwrap();
-    check_host_quote(&limits, &host).unwrap();
+    check_host_quote(&limits, &host, false).unwrap();
     let mut no_prefill = host.clone();
     no_prefill.prefill = None;
-    assert_eq!(check_host_quote(&limits, &no_prefill).unwrap_err().exit, ErrorCode::Usage);
+    assert_eq!(check_host_quote(&limits, &no_prefill, false).unwrap_err().exit, ErrorCode::Usage);
     for case in 0..5 {
         let (_, mut wrong) = admitted();
         match case {
@@ -31,7 +35,7 @@ fn complete_document_quote_cannot_drop_encoder_prompt_or_output_ownership() {
             3 => wrong.memory.max_output_tokens -= 1,
             _ => wrong.minimum_memory_bytes = wrong.shared.memory_bytes + 1,
         }
-        assert_eq!(check_host_quote(&wrong, &host).unwrap_err().exit, ErrorCode::Usage);
+        assert_eq!(check_host_quote(&wrong, &host, false).unwrap_err().exit, ErrorCode::Usage);
     }
 }
 
@@ -42,7 +46,7 @@ fn selected_document_configuration_preserves_the_full_pure_quote() {
     command.sampled.max_selected_rows = Some(4096);
     let selected = config(&command, &limits).unwrap();
     assert_eq!(selected.selected_rows, command.sampled.selected_rows().unwrap());
-    check_host_quote(&limits, &selected).unwrap();
+    check_host_quote(&limits, &selected, false).unwrap();
     assert_eq!(dense.requirements_with_encoding(limits.task, 4, &limits.encoding).unwrap(),
         selected.requirements_with_encoding(limits.task, 4, &limits.encoding).unwrap());
 }
@@ -103,4 +107,36 @@ fn trusted_scaffold_reservation_tightens_chunk_limits_without_refusing_valid_com
     }
     effective.reserved_tokens = effective.context_tokens;
     assert!(!partition_within_declared(effective, declared));
+}
+
+#[test]
+fn reused_document_quote_requires_admitted_addresses_and_the_selected_completion_profile() {
+    use crate::native_engine::constrained_int8::json_sampling_reuse_workspace_bytes;
+    for selected in [false, true] {
+        let mut flags = Vec::new();
+        if selected { flags.extend_from_slice(&["--max-selected-rows", "4096"]); }
+        let (cold, cold_limits) = admitted_with(&flags);
+        let cold_host = config(&cold, &cold_limits).unwrap();
+        flags.push("--reuse-prefill");
+        let (reused, reused_limits) = admitted_with(&flags);
+        let host = config(&reused, &reused_limits).unwrap();
+        assert!(reused.sampled.reuse_prefill);
+        assert_eq!(host.max_sampler_bytes, json_sampling_reuse_workspace_bytes(host.options.samples).unwrap());
+        check_host_quote(&reused_limits, &host, true).unwrap();
+        assert_eq!(map_execution(&host, true), if selected {
+            INT8_SAMPLED_SENTIMENT_MAP_SPARSE_REUSED_PREFILL_EXECUTION
+        } else { INT8_SAMPLED_SENTIMENT_MAP_REUSED_PREFILL_EXECUTION });
+        assert_eq!(map_execution(&cold_host, false), if selected {
+            INT8_SAMPLED_SENTIMENT_MAP_SPARSE_EXECUTION
+        } else { INT8_SAMPLED_SENTIMENT_MAP_EXECUTION });
+        assert_ne!(map_execution(&host, true), map_execution(&cold_host, false));
+        assert_eq!(check_host_quote(&cold_limits, &host, true).unwrap_err().exit, ErrorCode::Usage);
+        let mut underquoted = host.clone();
+        underquoted.max_sampler_bytes -= 1;
+        assert!(check_host_quote(&reused_limits, &underquoted, true).is_err());
+        assert!(check_host_quote(&reused_limits, &cold_host, true).is_err());
+        let mut wrong = reused_limits;
+        wrong.memory.workspace_bytes -= 1;
+        assert_eq!(check_host_quote(&wrong, &host, true).unwrap_err().exit, ErrorCode::Usage);
+    }
 }

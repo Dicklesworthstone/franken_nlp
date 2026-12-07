@@ -70,9 +70,9 @@ qualification.
 
 ## Reusing prompts across independent samples
 
-Add `--reuse-prefill` to `sentiment-sampled` or
-`sentiment-sampled-batch` to avoid repeating the complete prompt forward for
-every sample of an axis. The first sample prefills normally. Before each later
+Add `--reuse-prefill` to `sentiment-sampled`,
+`sentiment-sampled-batch` or `sentiment-sampled-map` to avoid repeating the
+complete prompt forward for every sample of an axis or document chunk. The first sample prefills normally. Before each later
 sample, the engine retains the same session's KV prefix through the penultimate
 prompt token, discards the previous continuation, invalidates the final hidden
 state, and recomputes the final prompt token. Every layer still performs that
@@ -90,8 +90,8 @@ fnlp candidate sentiment-sampled sentiment-request.json \
 The option composes with bounded layer-major prefill and the persistent
 numerical team. It preserves the original seed, semantic sample addresses,
 prompt identity, grammar, EOS and sampling policy. Reuse stays inside the
-current record and axis; completing or abandoning that session clears its
-logical KV. No prompt state is copied into a cross-request cache or persisted.
+current record or document chunk and axis; completing or abandoning that
+session clears its logical KV. No prompt state is copied into a cross-request cache or persisted.
 
 Admission still reserves the complete cold work ceiling and full native KV.
 A separately priced bounded array holds the independent sample addresses.
@@ -159,8 +159,9 @@ not a measured throughput claim. No full-vocabulary probability denominator,
 omitted-row diagnostics or calibrated confidence is implied.
 
 The option composes with compact input, bounded layer-major prefill and
-persistent teams. On the one-request and resident single-context routes it
-also composes with `--reuse-prefill`. Document and durable routes retain their
+persistent teams. On the one-request, resident single-context and standalone
+complete-document map routes it also composes with `--reuse-prefill`.
+Complete-document resident populations and durable routes retain their
 existing cold-per-sample schedule. Durable recipes authenticate the selected
 cap and nested native/task execution versions; resume with a changed policy
 fails before tail repair or another item executes. Omitting the option retains
@@ -461,6 +462,7 @@ execution, reduction and publication; blocking IO itself is not preempted.
 | `--max-result-bytes` | Complete sample bundle for one chunk |
 | `--max-retained-result-bytes` | Cumulative canonical bytes of all retained chunk bundles; defaults to 64 MiB |
 | `--max-map-result-bytes` | Complete map JSON, including chunks and aggregates; defaults to 16 MiB |
+| `--reuse-prefill` | Explicit private prompt reuse within each chunk and axis; cold execution remains the default |
 | Native work and mask options listed above | One nonrenewable allowance across every chunk, axis and sample |
 | `--timeout-seconds`, `--max-checkpoints` | Shared complete-document deadline and cooperative control |
 
@@ -474,6 +476,34 @@ Typed cancellation, work exhaustion, partition failure or invalid model output
 prevents complete-document success. A transport failure during final stdout
 publication can still leave partial bytes, so callers must check process status.
 
+### Reusing each chunk's prompt
+
+Add `--reuse-prefill` to the map invocation to prefill each exact chunk/axis
+prompt once and replay its final token for the later independent samples.
+The native session clears before the next axis or chunk. Reuse composes with
+`--max-selected-rows`, compact encoding, `--compute-threads` and
+`--prefill-rows`; it introduces no cache across documents or requests.
+
+Chunk boundaries, source spans, semantic sample addresses and the reduction
+recipe stay unchanged. The complete cold model-work allowance remains
+required. The output reports actual scheduled work separately, and shorter
+execution never renews native, mask or output limits. Every chunk still has to
+complete before one document result can be published.
+
+One bounded sample-address array is admitted before private IO and reused
+across the document. It is charged once within the declared sampler allowance,
+alongside full native KV, prompt and worker storage, prepared plans and
+guarded output. Its size depends on the number of independent samples, without
+multiplication by chunk or axis count.
+
+The physical schedule is bound into both document and child execution
+markers and their completion checks. A cold expectation refuses a reused
+result, and changing a marker cannot disguise cold work as reused work.
+These accounting and binding regressions are model-free definitions;
+model-present output parity and performance qualification remain pending.
+`sentiment-sampled-corpus` and retained document jobs continue to reject
+this flag because their current processor recipes do not implement reuse.
+
 ### Complete-document library APIs
 
 `tasks::sentiment::sampled::quantized::long` defines
@@ -485,8 +515,19 @@ callers that manage tokenizer work or document identities themselves.
 
 `PreparedInt8SampledSentimentMap::execute_scheduled_with_control` accepts the
 strict INT8 engine, pinned sample vocabulary, complete `Int8JsonBudget`, sampler
-allowance, optional `Int8PrefillLimits` and caller control. The result identifies
-the execution as `portable-int8-complete-sampled-sentiment-map-v1`.
+allowance, optional `Int8PrefillLimits` and caller control. Before taking
+preflight metadata, opt in with the consuming
+`PreparedInt8SampledSentimentMap::with_reused_prefill()` builder and admit
+`sampler_requirement_bytes()`. The prepared plan and its private preflight
+metadata expose `reuses_prefill()` and `execution_version()`.
+
+The full-projection execution markers are
+`portable-int8-complete-sampled-sentiment-map-v1` for cold execution and
+`portable-int8-complete-sampled-sentiment-map-reused-prefill-v1` for reuse.
+Selected projection uses
+`portable-int8-complete-sampled-sentiment-map-selected-rows-v1` and
+`portable-int8-complete-sampled-sentiment-map-selected-rows-reused-prefill-v1`,
+respectively.
 
 Hosted callers use `Int8SampledSentimentMapHostConfig` with:
 
@@ -496,8 +537,16 @@ Hosted callers use `Int8SampledSentimentMapHostConfig` with:
 - `NlpEngine::map_int8_sampled_sentiment_with_encoding_and_threads` to combine
   explicit encoding and a persistent team.
 
+For explicit reuse, call `NlpEngine::map_int8_sampled_sentiment_reusing_prefill`
+or its `_with_encoding`, `_with_threads` and
+`_with_encoding_and_threads` variants. The config's `prefill` field composes
+with either execution mode; existing public config literals remain valid.
+
 The config's `requirements` and `requirements_with_encoding` methods provide
-pure memory quotes before model or source IO. Preparation, vocabulary, plans,
+pure cold memory quotes before model or source IO. Reuse callers use
+`requirements_reusing_prefill` or
+`requirements_reusing_prefill_with_encoding`, with `max_sampler_bytes` large
+enough for `json_sampling_reuse_workspace_bytes(options.samples)`. Preparation, vocabulary, plans,
 KV, scratch and guarded output retain their charges through physical worker
 drain. Optional prefill workspace is charged once; the dispatcher separately
 charges the numerical workers.

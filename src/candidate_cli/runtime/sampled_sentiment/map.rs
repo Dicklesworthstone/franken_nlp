@@ -10,6 +10,8 @@ use crate::{
     tasks::{mapreduce::MapReduceError, sentiment::sampled::quantized::long::{
         Int8SampledSentimentMapError, Int8SampledSentimentMapRun,
         INT8_SAMPLED_SENTIMENT_MAP_EXECUTION, INT8_SAMPLED_SENTIMENT_MAP_SPARSE_EXECUTION,
+        INT8_SAMPLED_SENTIMENT_MAP_REUSED_PREFILL_EXECUTION,
+        INT8_SAMPLED_SENTIMENT_MAP_SPARSE_REUSED_PREFILL_EXECUTION,
     }},
     tokenizer::untrusted::UntrustedEncoding,
     validation::grounded_fields::VerifiedSourceSpan,
@@ -81,7 +83,7 @@ fn config(command: &SampledSentimentMapCommand, limits: &MapLimits)
         planning: command.sampled.task_limits(), mapping: limits.mapping,
         options: command.sampled.options()?,
         preparation_reserve_bytes: limits.shared.preparation_bytes,
-        max_sampler_bytes: json_sampling_workspace_bytes().map_err(|_| CandidateError::Arguments)?,
+        max_sampler_bytes: command.sampled.sampler_bytes()?,
         mask_limits: command.sampled.masks(),
         max_mask_node_visits: command.sampled.max_mask_node_visits,
         prefill: limits.prefill,
@@ -89,9 +91,22 @@ fn config(command: &SampledSentimentMapCommand, limits: &MapLimits)
     })
 }
 
-fn check_host_quote(limits: &MapLimits, host: &Int8SampledSentimentMapHostConfig) -> Result<(), Failure> {
-    let need = host.requirements_with_encoding(limits.task, SentimentAxis::ALL.len(), &limits.encoding)
-        .map_err(map_host_failure)?;
+fn map_execution(host: &Int8SampledSentimentMapHostConfig, reuse_prefill: bool) -> &'static str {
+    match (host.selected_rows.is_some(), reuse_prefill) {
+        (false, false) => INT8_SAMPLED_SENTIMENT_MAP_EXECUTION,
+        (true, false) => INT8_SAMPLED_SENTIMENT_MAP_SPARSE_EXECUTION,
+        (false, true) => INT8_SAMPLED_SENTIMENT_MAP_REUSED_PREFILL_EXECUTION,
+        (true, true) => INT8_SAMPLED_SENTIMENT_MAP_SPARSE_REUSED_PREFILL_EXECUTION,
+    }
+}
+
+fn check_host_quote(limits: &MapLimits, host: &Int8SampledSentimentMapHostConfig,
+    reuse_prefill: bool) -> Result<(), Failure> {
+    let need = if reuse_prefill {
+        host.requirements_reusing_prefill_with_encoding(limits.task, SentimentAxis::ALL.len(), &limits.encoding)
+    } else {
+        host.requirements_with_encoding(limits.task, SentimentAxis::ALL.len(), &limits.encoding)
+    }.map_err(map_host_failure)?;
     let extra = limits.prefill.map(|p| p.validate()).transpose()
         .map_err(|_| setup_failure(CandidateError::Arguments))?.unwrap_or(0);
     let workspace = limits.memory.workspace_bytes.checked_add(extra)
@@ -109,8 +124,9 @@ fn check_host_quote(limits: &MapLimits, host: &Int8SampledSentimentMapHostConfig
 
 pub(in crate::candidate_cli) fn execute(command: SampledSentimentMapCommand, limits: MapLimits,
     input: &mut impl Read, output: &mut impl Write) -> Result<(), Failure> {
+    let reuse_prefill = command.sampled.reuse_prefill;
     let mut host = config(&command, &limits).map_err(setup_failure)?;
-    check_host_quote(&limits, &host)?;
+    check_host_quote(&limits, &host, reuse_prefill)?;
     // Session is first so its preparation ownership outlives every request,
     // held artifact, guarded result and final serialization allocation.
     let session = Session::new_with_prefill(&limits.common, limits.shared, limits.prefill)
@@ -127,9 +143,7 @@ pub(in crate::candidate_cli) fn execute(command: SampledSentimentMapCommand, lim
     let mut axes = request.axes.clone();
     axes.sort_unstable();
     let samples = host.options.samples;
-    let expected_execution = if host.selected_rows.is_some() {
-        INT8_SAMPLED_SENTIMENT_MAP_SPARSE_EXECUTION
-    } else { INT8_SAMPLED_SENTIMENT_MAP_EXECUTION };
+    let expected_execution = map_execution(&host, reuse_prefill);
     drop(text);
     let facts = checked_stage(session.facts_with_error_detail(&limits.common), &check, session_failure)?;
     let cancellation = CancellationToken::default();
@@ -138,15 +152,21 @@ pub(in crate::candidate_cli) fn execute(command: SampledSentimentMapCommand, lim
     host.native.run.max_elapsed = checked_stage(session.remaining(), &check, setup_failure)?;
     // Planning, native work and deterministic reduction happen together under
     // the transferred request's deadline and nonrenewable work allowances.
-    let result = if limits.shared.compute.threads == 1 {
-        compute::Completion::Serial(checked_stage(
+    let result = match (limits.shared.compute.threads == 1, reuse_prefill) {
+        (true, false) => compute::Completion::Serial(checked_stage(
             session.engine.map_int8_sampled_sentiment_with_encoding(&model, request, host,
-                limits.encoding.clone(), cancellation), &check, map_host_failure)?)
-    } else {
-        compute::Completion::Team(checked_stage(
+                limits.encoding.clone(), cancellation), &check, map_host_failure)?),
+        (true, true) => compute::Completion::Serial(checked_stage(
+            session.engine.map_int8_sampled_sentiment_reusing_prefill_with_encoding(&model, request, host,
+                limits.encoding.clone(), cancellation), &check, map_host_failure)?),
+        (false, false) => compute::Completion::Team(checked_stage(
             session.engine.map_int8_sampled_sentiment_with_encoding_and_threads(&model, request, host,
                 limits.encoding.clone(), crate::native_engine::simd::config::process_kernel(),
-                limits.shared.compute.threads, cancellation), &check, map_host_failure)?)
+                limits.shared.compute.threads, cancellation), &check, map_host_failure)?),
+        (false, true) => compute::Completion::Team(checked_stage(
+            session.engine.map_int8_sampled_sentiment_reusing_prefill_with_encoding_and_threads(&model, request, host,
+                limits.encoding.clone(), crate::native_engine::simd::config::process_kernel(),
+                limits.shared.compute.threads, cancellation), &check, map_host_failure)?),
     };
     checked_stage(check_completion(result.result(), source_span, &axes, samples, expected_execution, &limits,
         command.sampled.max_mask_node_visits), &check, |failure| failure)?;
