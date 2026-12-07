@@ -37,6 +37,7 @@ mod source_document_corpus;
 mod sentiment_map;
 mod classify_map;
 mod scored_batch;
+mod scored_cohort;
 mod scored_documents;
 mod extract;
 mod semantic;
@@ -159,6 +160,7 @@ pub(crate) enum CandidateCommand {
     ResolveCorpus(resolve::corpus::ResolveCorpusCommand),
     Batch(batch::BatchCommand),
     ScoreBatch(scored_batch::ScoreBatchCommand),
+    ScoreCohort(scored_cohort::ScoreCohortCommand),
     DocumentCorpus(scored_documents::DocumentCorpusCommand),
     Job(jobs::JobCommand),
     ScoreJob(jobs::scored::ScoreJobCommand),
@@ -188,6 +190,7 @@ pub(crate) fn definition() -> clap::Command {
         .subcommand(classify_map::definition())
         .subcommand(batch::definition())
         .subcommand(scored_batch::definition())
+        .subcommand(scored_cohort::definition())
         .subcommands(scored_documents::definitions())
         .subcommand(extract::definition())
         .subcommand(semantic::one_off_definition())
@@ -308,6 +311,9 @@ impl CandidateCommand {
         if matches!(name, "ner-corpus" | "keyphrases-corpus") {
             return source_document_corpus::SourceDocumentCorpusCommand::from_matches(name, matches)
                 .map(Self::SourceDocumentCorpus);
+        }
+        if name == "score-cohort" {
+            return scored_cohort::ScoreCohortCommand::from_matches(matches).map(Self::ScoreCohort);
         }
         if name == "score-batch" {
             return scored_batch::ScoreBatchCommand::from_matches(matches).map(Self::ScoreBatch);
@@ -439,6 +445,7 @@ impl CandidateCommand {
             Self::TextBatch(command) => return command.execute(input, output),
             Self::Source(command) => return command.execute(input, output),
             Self::Scored(command) => return command.execute(input, output),
+            Self::ScoreCohort(command) => return command.execute(input, output),
             Self::SentimentMap(command) => return command.execute(input, output),
             Self::ClassifyMap(command) => return command.execute(input, output),
             Self::Extract(command) => return command.execute(input, output),

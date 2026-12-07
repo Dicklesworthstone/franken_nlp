@@ -1,5 +1,6 @@
 //! Candidate classification/sentiment reuse the same admitted model and host.
 pub(in crate::candidate_cli) mod batch;
+pub(in crate::candidate_cli) mod cohort;
 use super::*;
 use super::source_tasks::Session;
 use crate::{

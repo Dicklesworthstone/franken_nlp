@@ -1384,6 +1384,23 @@ Compilation, executable tests and model/performance gates remain pending.
 See the [INT8 scored-map cohort guide](docs/native-int8-scored-map-cohorts.md)
 for requests, resource quotes, library APIs and failure behavior.
 
+### Finite scoring-cohort CLI
+
+`fnlp candidate score-cohort --task classify|sentiment|judge` exposes the
+complete-document native cohort through bounded ordered NDJSON. Required
+`--max-documents` and `--max-heads` declare finite membership; every label,
+sentiment axis, pairwise order, rubric criterion and faithfulness evidence
+head counts toward the shared 64-head limit. Fixed defaults and per-record
+overrides use the existing scoring schemas.
+
+The command waits for EOF and returns one complete ordered JSON result.
+All five native work ceilings apply to the whole population. Simultaneous
+KV, retained plans, original per-document outputs, aggregate staging and
+optional persistent worker rows are admitted before private input/model IO.
+Byte fallback and bounded SafeBPE are supported. See the
+[finite INT8 scoring-cohort guide](docs/candidate-int8-score-cohort.md) for
+commands, defaults, complete-result semantics and resource controls.
+
 ## Implemented candidate INT8 complete-source faithfulness chunk cohorts
 
 `fnlp candidate faithfulness-map` can explicitly share native projections

@@ -9,6 +9,9 @@ use crate::{
         judge::quantized::{Int8JudgeError, Int8JudgeRun, PreparedInt8Judge}},
 };
 mod cohort;
+pub(crate) use cohort::{Int8ScoredDocumentCohortBounds, Int8ScoredDocumentCohortRequirements,
+    int8_classify_document_cohort_requirements, int8_sentiment_document_cohort_requirements,
+    int8_judge_document_cohort_requirements};
 mod document;
 mod faithfulness;
 mod parallel;

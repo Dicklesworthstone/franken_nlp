@@ -41,6 +41,100 @@ struct PopulationFacts {
     documents: usize, heads: usize, work: Int8Work,
     output_bytes: u64, retained_output_bytes: u64,
 }
+/// Pure planning data shared by the finite CLI and the actual hosted admission.
+/// A quote grants no execution authority: the moved plans are checked again.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Int8ScoredDocumentCohortRequirements {
+    pub native: Int8MemoryRequirement,
+    pub documents: usize,
+    pub heads: usize,
+    pub work: Int8Work,
+    pub input_bytes: u64,
+    pub native_workspace_bytes: u64,
+    pub team_workspace_bytes: u64,
+    pub output_bytes: u64,
+}
+impl Int8ScoredDocumentCohortRequirements {
+    pub fn total_bytes(self) -> Result<u64, HostedError> {
+        sum(&[self.native.kv_bytes, self.input_bytes, self.native_workspace_bytes,
+            self.team_workspace_bytes, self.output_bytes])
+    }
+}
+/// Conservative complete-population bounds, available before private input.
+/// Work is one caller-supplied allowance, never multiplied by membership.
+#[derive(Clone, Copy)]
+pub(crate) struct Int8ScoredDocumentCohortBounds {
+    pub max_documents: usize,
+    pub max_heads: usize,
+    pub context_tokens: usize,
+    pub preparation_reserve_bytes: u64,
+    pub max_model_work: Int8Work,
+    pub max_document_output_bytes: u64,
+    pub max_output_bytes: u64,
+    pub allocator_reserve_bytes: u64,
+}
+impl Int8ScoredDocumentCohortBounds {
+    pub fn requirements(self, threads: Option<usize>) -> Result<Int8ScoredDocumentCohortRequirements, HostedError> {
+        if self.max_documents == 0 || self.max_documents > self.max_heads || self.max_heads > MAX_BATCH_ROWS
+            || self.preparation_reserve_bytes == 0 || self.allocator_reserve_bytes == 0
+            || !(1..=64 * 1024 * 1024).contains(&self.max_document_output_bytes)
+            || !(1..=64 * 1024 * 1024).contains(&self.max_output_bytes)
+            || self.max_model_work.forward_positions == 0 || self.max_model_work.projected_logits == 0 {
+            return Err(HostedError::Limits("document cohort declared bounds"));
+        }
+        let contexts = [self.context_tokens; MAX_BATCH_ROWS];
+        let native = Int8MemoryRequirement::for_cohort(&contexts[..self.max_heads]).map_err(HostedError::Native)?;
+        let retained_output_bytes = self.max_document_output_bytes.checked_mul(self.max_documents as u64)
+            .ok_or(HostedError::Limits("document cohort declared result arithmetic"))?;
+        let facts = PopulationFacts { documents: self.max_documents, heads: self.max_heads,
+            work: self.max_model_work, output_bytes: self.max_output_bytes, retained_output_bytes };
+        let element_bytes = [std::mem::size_of::<PreparedInt8Classification>(),
+            std::mem::size_of::<PreparedInt8Sentiment>(), std::mem::size_of::<PreparedInt8Judge>()]
+            .into_iter().max().ok_or(HostedError::Limits("document cohort plan size"))?;
+        let input = input_bytes_for_size(self.preparation_reserve_bytes, self.max_documents, element_bytes, facts)?;
+        cohort_requirements(facts, native, input, self.allocator_reserve_bytes, threads)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn int8_classify_document_cohort_requirements(documents: &Vec<PreparedInt8Classification>,
+    native: NativeLimits, preparation: u64, max_work: Int8Work, output_bytes: u64, threads: Option<usize>)
+    -> Result<Int8ScoredDocumentCohortRequirements, HostedError> {
+    document_requirements(documents, native, preparation, max_work, output_bytes, threads)
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn int8_sentiment_document_cohort_requirements(documents: &Vec<PreparedInt8Sentiment>,
+    native: NativeLimits, preparation: u64, max_work: Int8Work, output_bytes: u64, threads: Option<usize>)
+    -> Result<Int8ScoredDocumentCohortRequirements, HostedError> {
+    document_requirements(documents, native, preparation, max_work, output_bytes, threads)
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn int8_judge_document_cohort_requirements(documents: &Vec<PreparedInt8Judge>,
+    native: NativeLimits, preparation: u64, max_work: Int8Work, output_bytes: u64, threads: Option<usize>)
+    -> Result<Int8ScoredDocumentCohortRequirements, HostedError> {
+    document_requirements(documents, native, preparation, max_work, output_bytes, threads)
+}
+fn document_requirements<P: Documents>(documents: &Vec<P>, native: NativeLimits,
+    preparation: u64, max_work: Int8Work, output_bytes: u64, threads: Option<usize>)
+    -> Result<Int8ScoredDocumentCohortRequirements, HostedError> {
+    let facts = population_facts(documents.iter().map(Plan::facts), native, preparation, max_work, output_bytes)?;
+    let contexts = population_contexts(documents, facts, native)?;
+    let required = Int8MemoryRequirement::for_cohort(&contexts).map_err(HostedError::Native)?;
+    cohort_requirements(facts, required, input_bytes::<P>(preparation, documents.capacity(), facts)?,
+        native.allocator_reserve_bytes, threads)
+}
+fn cohort_requirements(facts: PopulationFacts, native: Int8MemoryRequirement, input_bytes: u64,
+    allocator: u64, threads: Option<usize>) -> Result<Int8ScoredDocumentCohortRequirements, HostedError> {
+    let native_workspace_bytes = sum(&[native.rope_bytes, native.scratch_payload_bound, allocator])?;
+    let team_workspace_bytes = threads.map(|width| dispatch::int8_prefill_team_workspace_bytes(width, facts.heads))
+        .transpose()?.unwrap_or(0);
+    let output_bytes = facts.output_bytes.checked_mul(4).and_then(|n| n.checked_add(4096))
+        .ok_or(HostedError::Limits("document cohort output arithmetic"))?;
+    let quote = Int8ScoredDocumentCohortRequirements { native, documents: facts.documents,
+        heads: facts.heads, work: facts.work, input_bytes, native_workspace_bytes, team_workspace_bytes, output_bytes };
+    quote.total_bytes()?;
+    Ok(quote)
+}
 struct DocumentInput<P> { documents: Vec<P>, contexts: Vec<usize>, facts: PopulationFacts }
 
 // The input owns every actual plan and its outer Vec capacity. It remains
@@ -208,13 +302,9 @@ fn admit_documents<P: Documents>(host: &NlpEngine, model: &ArtifactIdentity, doc
         Ok(DocumentInput { documents, contexts, facts })
     })?;
     let required = Int8MemoryRequirement::for_cohort(&input.value.contexts).map_err(HostedError::Native)?;
-    let scratch_bytes = sum(&[required.rope_bytes, required.scratch_payload_bound, native.allocator_reserve_bytes])?;
-    let worker_bytes = width.map(|width| dispatch::int8_prefill_team_workspace_bytes(width, facts.heads))
-        .transpose()?.unwrap_or(0);
-    sum(&[bytes, required.kv_bytes, scratch_bytes, worker_bytes, output_bytes.checked_mul(4)
-        .and_then(|n| n.checked_add(4096)).ok_or(HostedError::Limits("document cohort output arithmetic"))?])?;
+    let quote = cohort_requirements(facts, required, bytes, native.allocator_reserve_bytes, width)?;
     let kv = Pending::reserve(&lease, MemoryClass::KvPages, required.kv_bytes)?;
-    let scratch = Pending::reserve(&lease, MemoryClass::ActivationScratch, scratch_bytes)?;
+    let scratch = Pending::reserve(&lease, MemoryClass::ActivationScratch, quote.native_workspace_bytes)?;
     let output = output_claim(&lease, output_bytes, 0)?;
     Ok(DocumentAdmission { input, required, kv: Some(kv), scratch: Some(scratch), output: Some(output),
         _kv: None, _scratch: None, _lease: lease })
@@ -249,8 +339,12 @@ fn population_facts(facts: impl IntoIterator<Item = Facts>, native: NativeLimits
 }
 
 fn input_bytes<P>(preparation: u64, capacity: usize, facts: PopulationFacts) -> Result<u64, HostedError> {
+    input_bytes_for_size(preparation, capacity, std::mem::size_of::<P>(), facts)
+}
+fn input_bytes_for_size(preparation: u64, capacity: usize, element_bytes: usize,
+    facts: PopulationFacts) -> Result<u64, HostedError> {
     if capacity < facts.documents { return Err(HostedError::Limits("document cohort vector capacity")); }
-    let vector = (capacity as u64).checked_mul(std::mem::size_of::<P>() as u64)
+    let vector = (capacity as u64).checked_mul(element_bytes as u64)
         .ok_or(HostedError::Limits("document cohort vector arithmetic"))?;
     let transient = required_task_workspace_bytes(facts.work, facts.heads, facts.output_bytes)
         .map_err(|_| HostedError::Limits("document cohort task workspace"))?;

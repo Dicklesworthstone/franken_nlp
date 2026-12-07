@@ -2,6 +2,9 @@
 //! All prompts/cursors/KV coexist; no serial-memory discount or renewed work.
 use super::*;
 mod document;
+pub(crate) use document::{Int8ScoredDocumentCohortBounds, Int8ScoredDocumentCohortRequirements,
+    int8_classify_document_cohort_requirements, int8_sentiment_document_cohort_requirements,
+    int8_judge_document_cohort_requirements};
 use serde::Serialize;
 use crate::{native_engine::{decode::DecodeStepControl, strict_int8::{Int8Work, cohort::Int8CohortEngine,
     scoring::cohort::{Int8ScoredCohort, Int8ScoringCohortBudget}}},

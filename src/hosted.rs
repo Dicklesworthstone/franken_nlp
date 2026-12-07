@@ -80,6 +80,9 @@ pub use grouped_int4::{Int4HostError, Int4LoadLimits, Int4LoadRequirements, Int4
 pub use grouped_int4::{HostedInt4ChatTeamResult, HostedInt4TeamResult, Int4ComputeReceipt,
     int4_chat_team_workspace_bytes, int4_chat_prefill_team_workspace_bytes, int4_task_team_workspace_bytes};
 mod scored;
+pub(crate) use scored::{Int8ScoredDocumentCohortBounds, Int8ScoredDocumentCohortRequirements,
+    int8_classify_document_cohort_requirements, int8_sentiment_document_cohort_requirements,
+    int8_judge_document_cohort_requirements};
 pub use scored::{Int8ClassificationMapHostConfig, Int8ClassificationMapMemoryRequirement,
     Int8ClassificationMapCohortMemoryRequirement,
     Int8FaithfulnessMapHostConfig, Int8FaithfulnessMapMemoryRequirement, Int8FaithfulnessMapCohortMemoryRequirement};
