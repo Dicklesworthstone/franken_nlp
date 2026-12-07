@@ -14,7 +14,7 @@ use crate::{
     MemoryClass, NlpEngine,
     artifact::pull::http::{
         NetworkPartsOptions, NetworkPartsReport, NetworkPartsRequest, NetworkPullError,
-        download_release_parts,
+        RELEASE_MANIFEST_WORKSPACE_RESERVE_BYTES, download_release_parts,
         direct::{NetworkArtifactReport, NetworkArtifactRequest, acquire_release_artifact},
     },
     artifact::pull::LOCAL_RELEASE_WORKSPACE_RESERVE_BYTES,
@@ -66,10 +66,11 @@ impl From<NetworkPullError> for HostedNetworkPullError {
 }
 
 impl NlpEngine {
-    /// Stream an explicit release directly into one candidate artifact.
+    /// Acquire an explicit release as one candidate artifact, directly or through parts.
     ///
-    /// Both local verification and transport bookkeeping are admitted before
-    /// any manifest, artifact or network IO, including a final cache hit. The
+    /// Local verification includes the bounded raw/canonical manifest and its
+    /// parsed metadata. It and transport bookkeeping are admitted before any
+    /// manifest, artifact or network IO, including a final cache hit. The
     /// reservations and structured runtime remain owned until all verification
     /// and publication work completes. The caller retains one control from
     /// before admission through any later reconstruction/publication phase;
@@ -110,8 +111,9 @@ impl NlpEngine {
     ///
     /// The returned report has no activation authority. The runtime context,
     /// staging-memory obligation and request inputs remain owned until the
-    /// network future has physically completed or returned an error. The same
-    /// caller control spans cached-part verification and every mirror/window.
+    /// network future has physically completed or returned an error. Bounded
+    /// raw/canonical manifest parsing has its own explicit workspace charge.
+    /// The same caller control spans manifest, cached-part and mirror/window work.
     pub fn download_release_parts_candidate(
         &self,
         request: NetworkPartsRequest,
@@ -125,6 +127,8 @@ impl NlpEngine {
         caller_checkpoint(control)?;
         let _sync_call = self.enter_sync_call().map_err(|_| HostedError::Reentrant)?;
         let lease = self.resources().acquire_lease();
+        let manifest = Pending::reserve(&lease, MemoryClass::Staging,
+            RELEASE_MANIFEST_WORKSPACE_RESERVE_BYTES)?.commit()?;
         let network = Pending::reserve(&lease, MemoryClass::Staging, host.network_reserve_bytes)?
             .commit()?;
         caller_checkpoint(control)?;
@@ -136,6 +140,7 @@ impl NlpEngine {
         });
         if result.is_ok() { caller_checkpoint(control)?; }
         drop(network);
+        drop(manifest);
         drop(lease);
         result
     }

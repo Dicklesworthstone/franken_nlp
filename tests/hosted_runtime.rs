@@ -56,8 +56,8 @@ fn caller_cancellation_before_launch_never_falls_through_to_file_loading() {
 #[test]
 fn pull_control_is_not_reset_at_admission_or_runtime_entry_and_every_guard_drains() {
     use franken_nlp::{
-        artifact::pull::http::{NetworkPartsOptions, NetworkPartsRequest, NetworkPullError,
-            direct::NetworkArtifactRequest},
+        artifact::pull::http::{ManifestSource, NetworkPartsOptions, NetworkPartsRequest, NetworkPullError,
+            direct::{NetworkArtifactMode, NetworkArtifactRequest}},
         hosted::{HostedNetworkPullError, NetworkPullHostOptions},
         native_engine::decode::DecodeStepControl,
     };
@@ -92,13 +92,14 @@ fn pull_control_is_not_reset_at_admission_or_runtime_entry_and_every_guard_drain
                 assert_eq!(control.checkpoint(0), None);
                 let result = if direct {
                     engine.acquire_release_artifact_candidate(NetworkArtifactRequest {
-                        manifest: PathBuf::new(), expected_release_manifest_sha256: String::new(),
+                        manifest: ManifestSource::Local(PathBuf::new()), mode: NetworkArtifactMode::Direct,
+                        expected_release_manifest_sha256: String::new(),
                         staging_output: PathBuf::new(), output: PathBuf::new(),
                     }, NetworkPartsOptions::default(), NetworkPullHostOptions::default(), &mut control)
                         .map(|_| ())
                 } else {
                     engine.download_release_parts_candidate(NetworkPartsRequest {
-                        manifest: PathBuf::new(), expected_release_manifest_sha256: String::new(),
+                        manifest: ManifestSource::Local(PathBuf::new()), expected_release_manifest_sha256: String::new(),
                         parts_dir: PathBuf::new(),
                     }, NetworkPartsOptions::default(), NetworkPullHostOptions::default(), &mut control)
                         .map(|_| ())
@@ -155,4 +156,53 @@ fn checkpoint_budget_stops_inside_candidate_loading_and_drains_every_guard() {
         other => panic!("loading ignored the caller's checkpoint budget: {other}"),
     }
     assert_drained(engine);
+}
+
+
+#[test]
+fn manifest_and_transport_workspace_are_reserved_before_contact_and_drain_on_refusal() {
+    use franken_nlp::{
+        artifact::pull::{LOCAL_RELEASE_WORKSPACE_RESERVE_BYTES,
+            http::{ManifestSource, NetworkPartsOptions, NetworkPartsRequest,
+                RELEASE_MANIFEST_WORKSPACE_RESERVE_BYTES,
+                direct::{NetworkArtifactMode, NetworkArtifactRequest}}},
+        hosted::{HostedNetworkPullError, NetworkPullHostOptions},
+        native_engine::decode::DecodeStepControl,
+        MemoryClass,
+    };
+    struct Continue;
+    impl DecodeStepControl for Continue {
+        fn checkpoint(&mut self, _: usize) -> Option<DecodeCancellationKind> { None }
+    }
+    let _serial = SERIAL.lock().unwrap(); let engine = engine();
+    for mode in 0..3 {
+        let host = NetworkPullHostOptions::default();
+        let metadata = if mode == 0 { RELEASE_MANIFEST_WORKSPACE_RESERVE_BYTES }
+            else { LOCAL_RELEASE_WORKSPACE_RESERVE_BYTES };
+        let occupied = engine.resources().config().memory_ceiling_bytes
+            - metadata - host.network_reserve_bytes + 1;
+        let lease = engine.resources().acquire_lease();
+        let memory = lease.reserve(MemoryClass::Staging, occupied).unwrap().commit().unwrap();
+        let source = ManifestSource::Https("https://must-not-contact.invalid/manifest".to_owned());
+        let transfer = NetworkPartsOptions { max_new_bytes: Some(0), ..Default::default() };
+        let result = if mode == 0 {
+            engine.download_release_parts_candidate(NetworkPartsRequest {
+                manifest: source, expected_release_manifest_sha256: "ab".repeat(32),
+                parts_dir: PathBuf::from("must-not-open-parts"),
+            }, transfer, host, &mut Continue).map(|_| ())
+        } else {
+            engine.acquire_release_artifact_candidate(NetworkArtifactRequest {
+                manifest: source, expected_release_manifest_sha256: "ab".repeat(32),
+                mode: if mode == 1 { NetworkArtifactMode::Direct } else {
+                    NetworkArtifactMode::Parts { parts_dir: PathBuf::from("must-not-open-parts"),
+                        max_new_copy_bytes: None }
+                },
+                staging_output: PathBuf::from("must-not-create-stage"),
+                output: PathBuf::from("must-not-inspect-artifact"),
+            }, transfer, host, &mut Continue).map(|_| ())
+        };
+        assert!(matches!(result, Err(HostedNetworkPullError::Hosted(HostedError::Reservation(_)))));
+        assert_eq!(engine.resources().memory_snapshot().committed_bytes, occupied);
+        drop(memory); drop(lease); assert_drained(engine);
+    }
 }

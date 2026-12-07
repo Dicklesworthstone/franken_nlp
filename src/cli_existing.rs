@@ -42,8 +42,8 @@ use crate::{
 };
 #[cfg(feature = "asupersync-runtime")]
 use crate::{
-    artifact::pull::http::{NetworkPartsOptions, NetworkPartsRequest, NetworkPullError},
-    artifact::pull::http::direct::NetworkArtifactRequest,
+    artifact::pull::http::{ManifestSource, NetworkPartsOptions, NetworkPartsRequest, NetworkPullError},
+    artifact::pull::http::direct::{NetworkArtifactMode, NetworkArtifactRequest},
     hosted::{HostedError, HostedNetworkPullError, NetworkPullHostOptions},
 };
 use clap::{CommandFactory, Parser, Subcommand};
@@ -174,11 +174,11 @@ struct ModelsVerifyCommand {
 
 #[derive(clap::Args)]
 struct ModelsDownloadPartsCommand {
-    /// Canonical release manifest acquired through the release channel.
-    #[arg(long)]
+    /// Canonical release manifest: explicit local file or absolute HTTPS URL.
+    #[arg(long, value_name = "PATH_OR_HTTPS_URL")]
     manifest: PathBuf,
-    /// Independently trusted standard SHA-256 of the exact manifest file bytes.
-    #[arg(long)]
+    /// Independently trusted standard SHA-256 of the exact manifest bytes.
+    #[arg(long, visible_alias = "expected-sha256", value_parser = parse_network_manifest_pin)]
     manifest_sha256: String,
     /// Existing caller-controlled directory for final .partNN and .partial files.
     #[arg(long)]
@@ -186,7 +186,7 @@ struct ModelsDownloadPartsCommand {
     /// Disable reuse of an existing .partial staging file.
     #[arg(long)]
     no_resume: bool,
-    /// Maximum newly received bytes across this invocation.
+    /// Maximum newly received manifest and artifact body bytes across this invocation.
     #[arg(long)]
     max_download_bytes: Option<u64>,
     /// Process memory-ledger ceiling in MiB.
@@ -209,11 +209,11 @@ struct ModelsDownloadPartsCommand {
 
 #[derive(clap::Args)]
 struct ModelsAcquireCommand {
-    /// Canonical release manifest acquired through the release channel.
-    #[arg(long)]
+    /// Canonical release manifest: explicit local file or absolute HTTPS URL.
+    #[arg(long, value_name = "PATH_OR_HTTPS_URL")]
     manifest: PathBuf,
-    /// Independently trusted standard SHA-256 of the exact manifest file bytes.
-    #[arg(long)]
+    /// Independently trusted standard SHA-256 of the exact manifest bytes.
+    #[arg(long, visible_alias = "expected-sha256", value_parser = parse_network_manifest_pin)]
     manifest_sha256: String,
     /// Stream directly into staging without storing a separate copy of every part.
     #[arg(long)]
@@ -230,7 +230,7 @@ struct ModelsAcquireCommand {
     /// Disable reuse of both HTTP partials and an existing reconstruction staging file.
     #[arg(long)]
     no_resume: bool,
-    /// Maximum newly received network bytes across this invocation.
+    /// Maximum newly received manifest and artifact body bytes across this invocation.
     #[arg(long)]
     max_download_bytes: Option<u64>,
     /// Maximum new bytes copied from verified parts; unavailable with --direct.
@@ -645,6 +645,23 @@ fn run_models_verify(command: ModelsVerifyCommand) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn parse_network_manifest_pin(value: &str) -> Result<String, &'static str> {
+    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) {
+        return Err("expected an independently trusted lowercase 64-digit SHA-256");
+    }
+    Ok(value.to_owned())
+}
+
+#[cfg(feature = "asupersync-runtime")]
+fn network_manifest_source(value: PathBuf) -> Result<ManifestSource, &'static str> {
+    match value.to_str() {
+        Some(url) if url.starts_with("https://") => Ok(ManifestSource::Https(url.to_owned())),
+        Some(url) if url.contains("://") =>
+            Err("manifest-source-must-be-local-or-absolute-https"),
+        _ => Ok(ManifestSource::Local(value)),
+    }
+}
+
 fn run_models_acquire(command: ModelsAcquireCommand) -> ExitCode {
     const MIB: u64 = 1024 * 1024;
     // Enforce the same mode contract for programmatic callers as clap does for
@@ -653,6 +670,10 @@ fn run_models_acquire(command: ModelsAcquireCommand) -> ExitCode {
         || (!command.direct && command.parts_dir.is_none())
     {
         eprintln!("MODELS_ACQUIRE RESULT=REFUSED reason=invalid-direct-or-parts-mode");
+        return ErrorCode::Usage.as_process_exit();
+    }
+    if parse_network_manifest_pin(&command.manifest_sha256).is_err() {
+        eprintln!("MODELS_ACQUIRE RESULT=REFUSED reason=invalid-manifest-sha256");
         return ErrorCode::Usage.as_process_exit();
     }
     let Some(memory_bytes) = command.memory_mib.checked_mul(MIB).filter(|&bytes| bytes != 0) else {
@@ -676,6 +697,13 @@ fn run_models_acquire(command: ModelsAcquireCommand) -> ExitCode {
     #[cfg(feature = "asupersync-runtime")]
     {
         use std::time::Duration;
+        let manifest = match network_manifest_source(command.manifest) {
+            Ok(source) => source,
+            Err(reason) => {
+                eprintln!("MODELS_ACQUIRE RESULT=REFUSED reason={reason}");
+                return ErrorCode::Usage.as_process_exit();
+            }
+        };
         let Some(mut control) = ModelsPullControl::new(command.timeout_seconds) else {
             eprintln!("MODELS_ACQUIRE RESULT=REFUSED reason=invalid-invocation-deadline");
             return ErrorCode::Usage.as_process_exit();
@@ -696,142 +724,62 @@ fn run_models_acquire(command: ModelsAcquireCommand) -> ExitCode {
                 return ErrorCode::AdmissionOrResourceLimit.as_process_exit();
             }
         };
-        if command.direct {
-            let result = engine.acquire_release_artifact_candidate(
-                NetworkArtifactRequest {
-                    manifest: command.manifest,
-                    expected_release_manifest_sha256: command.manifest_sha256,
-                    staging_output: command.staging_output,
-                    output: command.output,
-                },
-                NetworkPartsOptions {
-                    resume: !command.no_resume,
-                    max_new_bytes: command.max_download_bytes,
-                    request_timeout: Duration::from_secs(command.request_timeout_seconds),
-                    max_redirects: command.max_redirects,
-                },
-                NetworkPullHostOptions { network_reserve_bytes },
-                &mut control,
-            );
-            return match result {
-                Ok(report) => {
-                    if control.checkpoint(0).is_some() {
-                        eprintln!("MODELS_ACQUIRE RESULT=FAIL mode=direct reason=invocation-deadline");
-                        return ErrorCode::BudgetOrTimeout.as_process_exit();
-                    }
-                    eprintln!(
-                        "MODELS_ACQUIRE RESULT=PASS mode=direct output={} artifact_bytes={} artifact_sha256={} manifest_sha256={} parts={} cache_hit={} resumed_bytes={} network_downloaded_bytes={} retained_new_bytes={} local_workspace_bytes={LOCAL_RELEASE_WORKSPACE_RESERVE_BYTES} directory_durability=unconfirmed activation_authority=false",
-                        report.output.display(), report.artifact_bytes, report.artifact_sha256,
-                        report.release_manifest_sha256, report.part_count, report.cache_hit,
-                        report.resumed_bytes, report.downloaded_bytes, report.retained_new_bytes,
-                    );
-                    ExitCode::SUCCESS
-                }
-                Err(error) => {
-                    eprintln!("MODELS_ACQUIRE RESULT=FAIL mode=direct reason={error}");
-                    network_download_error_code(&error).as_process_exit()
-                }
-            };
-        }
-        let parts_dir = command.parts_dir.expect("parts mode checked before IO");
-        let lease = engine.resources().acquire_lease();
-        // Admit local metadata, canonical parsing and streaming scratch before
-        // any manifest/artifact IO. Keep the charge through receipt output and
-        // reconstruction; the transport reserves its separate network budget.
-        let _workspace = match lease.reserve(
-            crate::MemoryClass::Staging, LOCAL_RELEASE_WORKSPACE_RESERVE_BYTES,
-        ).and_then(|reservation| reservation.commit()) {
-            Ok(memory) => memory,
-            Err(error) => {
-                eprintln!("MODELS_ACQUIRE RESULT=REFUSED stage=local-memory required_bytes={LOCAL_RELEASE_WORKSPACE_RESERVE_BYTES} reason={error}");
-                return ErrorCode::AdmissionOrResourceLimit.as_process_exit();
+        let mode = if command.direct {
+            NetworkArtifactMode::Direct
+        } else {
+            NetworkArtifactMode::Parts {
+                parts_dir: command.parts_dir.expect("parts mode checked before IO"),
+                max_new_copy_bytes: command.max_copy_bytes,
             }
         };
-        // Runtime creation above installs the real process ledger; it does not
-        // contact any mirror. Authenticate the final artifact before inspecting
-        // parts/staging or starting transport. Bad existing files never
-        // silently authorize replacement.
-        match verify_local_release_cache(
-            &command.manifest, &command.manifest_sha256, &command.output, |_| control.checkpoint(0),
-        ) {
-            Ok(Some(report)) => {
-                if control.checkpoint(0).is_some() {
-                    eprintln!("MODELS_ACQUIRE RESULT=FAIL stage=cache-verify reason=invocation-deadline");
-                    return ErrorCode::BudgetOrTimeout.as_process_exit();
-                }
-                eprintln!(
-                    "MODELS_ACQUIRE RESULT=PASS output={} artifact_bytes={} artifact_sha256={} manifest_sha256={} parts={} cache_hit=true network_reused_bytes=0 network_downloaded_bytes=0 reconstruct_resumed_bytes=0 reconstruct_copied_bytes=0 local_workspace_bytes={LOCAL_RELEASE_WORKSPACE_RESERVE_BYTES} directory_durability=unconfirmed activation_authority=false",
-                    report.output.display(), report.artifact_bytes, report.artifact_sha256,
-                    report.release_manifest_sha256, report.part_count,
-                );
-                return ExitCode::SUCCESS;
-            }
-            Ok(None) => {}
-            Err(error) => {
-                eprintln!("MODELS_ACQUIRE RESULT=FAIL stage=cache-verify reason={error}");
-                return reconstruct_error_code(&error).as_process_exit();
-            }
-        }
-        let transfer = NetworkPartsOptions {
-            resume: !command.no_resume,
-            max_new_bytes: command.max_download_bytes,
-            request_timeout: Duration::from_secs(command.request_timeout_seconds),
-            max_redirects: command.max_redirects,
-        };
-        let network = match engine.download_release_parts_candidate(
-            NetworkPartsRequest {
-                manifest: command.manifest.clone(),
-                expected_release_manifest_sha256: command.manifest_sha256.clone(),
-                parts_dir: parts_dir.clone(),
-            },
-            transfer,
-            NetworkPullHostOptions { network_reserve_bytes },
-            &mut control,
-        ) {
-            Ok(report) => report,
-            Err(error) => {
-                eprintln!("MODELS_ACQUIRE RESULT=FAIL stage=download reason={error}");
-                return network_download_error_code(&error).as_process_exit();
-            }
-        };
-        let reconstruct_resume = !command.no_resume && command.staging_output.exists();
-        let reconstruction = reconstruct_local_release_with_options(
-            &LocalReconstructRequest {
-                manifest: command.manifest,
+        // One admitted owner authenticates the manifest once, then carries the
+        // same manifest, transfer allowance and invocation control through cache
+        // verification, download and reconstruction. A URL is never a pathname.
+        let result = engine.acquire_release_artifact_candidate(
+            NetworkArtifactRequest {
+                manifest,
                 expected_release_manifest_sha256: command.manifest_sha256,
-                parts_dir,
                 staging_output: command.staging_output,
                 output: command.output,
+                mode,
             },
-            &LocalReconstructOptions {
-                resume: reconstruct_resume,
-                max_new_bytes: command.max_copy_bytes,
+            NetworkPartsOptions {
+                resume: !command.no_resume,
+                max_new_bytes: command.max_download_bytes,
+                request_timeout: Duration::from_secs(command.request_timeout_seconds),
+                max_redirects: command.max_redirects,
             },
-            |_| control.checkpoint(0),
+            NetworkPullHostOptions { network_reserve_bytes },
+            &mut control,
         );
-        match reconstruction {
+        match result {
             Ok(report) => {
                 if control.checkpoint(0).is_some() {
-                    eprintln!("MODELS_ACQUIRE RESULT=FAIL stage=reconstruct reason=invocation-deadline");
+                    eprintln!("MODELS_ACQUIRE RESULT=FAIL reason=invocation-deadline");
                     return ErrorCode::BudgetOrTimeout.as_process_exit();
                 }
-                eprintln!(
-                    "MODELS_ACQUIRE RESULT=PASS output={} artifact_bytes={} artifact_sha256={} manifest_sha256={} parts={} cache_hit=false network_reused_bytes={} network_downloaded_bytes={} reconstruct_resumed_bytes={} reconstruct_copied_bytes={} local_workspace_bytes={LOCAL_RELEASE_WORKSPACE_RESERVE_BYTES} directory_durability=unconfirmed activation_authority=false",
-                    report.output.display(),
-                    report.artifact_bytes,
-                    report.artifact_sha256,
-                    report.release_manifest_sha256,
-                    report.part_count,
-                    network.reused_bytes,
-                    network.downloaded_bytes,
-                    report.resumed_bytes,
-                    report.copied_bytes,
-                );
+                if command.direct {
+                    eprintln!(
+                        "MODELS_ACQUIRE RESULT=PASS mode=direct output={} artifact_bytes={} artifact_sha256={} manifest_sha256={} parts={} cache_hit={} resumed_bytes={} network_downloaded_bytes={} manifest_downloaded_bytes={} retained_new_bytes={} local_workspace_bytes={LOCAL_RELEASE_WORKSPACE_RESERVE_BYTES} directory_durability=unconfirmed activation_authority=false",
+                        report.output.display(), report.artifact_bytes, report.artifact_sha256,
+                        report.release_manifest_sha256, report.part_count, report.cache_hit,
+                        report.resumed_bytes, report.downloaded_bytes, report.manifest_downloaded_bytes,
+                        report.retained_new_bytes,
+                    );
+                } else {
+                    eprintln!(
+                        "MODELS_ACQUIRE RESULT=PASS mode=parts output={} artifact_bytes={} artifact_sha256={} manifest_sha256={} parts={} cache_hit={} network_reused_bytes={} network_downloaded_bytes={} manifest_downloaded_bytes={} reconstruct_resumed_bytes={} reconstruct_copied_bytes={} local_workspace_bytes={LOCAL_RELEASE_WORKSPACE_RESERVE_BYTES} directory_durability=unconfirmed activation_authority=false",
+                        report.output.display(), report.artifact_bytes, report.artifact_sha256,
+                        report.release_manifest_sha256, report.part_count, report.cache_hit,
+                        report.reused_part_bytes, report.downloaded_bytes, report.manifest_downloaded_bytes,
+                        report.resumed_bytes, report.copied_bytes,
+                    );
+                }
                 ExitCode::SUCCESS
             }
             Err(error) => {
-                eprintln!("MODELS_ACQUIRE RESULT=FAIL stage=reconstruct reason={error}");
-                reconstruct_error_code(&error).as_process_exit()
+                eprintln!("MODELS_ACQUIRE RESULT=FAIL reason={error}");
+                network_download_error_code(&error).as_process_exit()
             }
         }
     }
@@ -848,6 +796,17 @@ fn run_models_download_parts(command: ModelsDownloadPartsCommand) -> ExitCode {
     {
         use std::time::Duration;
         const MIB: u64 = 1024 * 1024;
+        if parse_network_manifest_pin(&command.manifest_sha256).is_err() {
+            eprintln!("MODELS_DOWNLOAD_PARTS RESULT=REFUSED reason=invalid-manifest-sha256");
+            return ErrorCode::Usage.as_process_exit();
+        }
+        let manifest = match network_manifest_source(command.manifest) {
+            Ok(source) => source,
+            Err(reason) => {
+                eprintln!("MODELS_DOWNLOAD_PARTS RESULT=REFUSED reason={reason}");
+                return ErrorCode::Usage.as_process_exit();
+            }
+        };
         let Some(memory_bytes) = command.memory_mib.checked_mul(MIB).filter(|&bytes| bytes != 0) else {
             eprintln!("MODELS_DOWNLOAD_PARTS RESULT=REFUSED reason=invalid-memory-mib");
             return ErrorCode::Usage.as_process_exit();
@@ -888,7 +847,7 @@ fn run_models_download_parts(command: ModelsDownloadPartsCommand) -> ExitCode {
         };
         match engine.download_release_parts_candidate(
             NetworkPartsRequest {
-                manifest: command.manifest,
+                manifest,
                 expected_release_manifest_sha256: command.manifest_sha256,
                 parts_dir: command.parts_dir,
             },
@@ -902,11 +861,12 @@ fn run_models_download_parts(command: ModelsDownloadPartsCommand) -> ExitCode {
                     return ErrorCode::BudgetOrTimeout.as_process_exit();
                 }
                 eprintln!(
-                    "MODELS_DOWNLOAD_PARTS RESULT=PASS parts={} complete_bytes={} reused_bytes={} downloaded_bytes={} manifest_sha256={} activation_authority=false parts_dir={}",
+                    "MODELS_DOWNLOAD_PARTS RESULT=PASS parts={} complete_bytes={} reused_bytes={} downloaded_bytes={} manifest_downloaded_bytes={} manifest_sha256={} activation_authority=false parts_dir={}",
                     report.parts.len(),
                     report.complete_bytes,
                     report.reused_bytes,
                     report.downloaded_bytes,
+                    report.manifest_downloaded_bytes,
                     report.release_manifest_sha256,
                     report.parts_dir.display(),
                 );
@@ -928,7 +888,8 @@ fn network_download_error_code(error: &HostedNetworkPullError) -> ErrorCode {
             ErrorCode::AdmissionOrResourceLimit,
         HostedNetworkPullError::Hosted(_) => ErrorCode::Generic,
         HostedNetworkPullError::Transfer(NetworkPullError::DownloadBudgetExceeded { .. }
-            | NetworkPullError::RequestTimeout { .. }) =>
+            | NetworkPullError::RequestTimeout { .. } | NetworkPullError::ManifestRequestTimeout
+            | NetworkPullError::ManifestDownloadBudgetExceeded { .. }) =>
             ErrorCode::BudgetOrTimeout,
         HostedNetworkPullError::Transfer(NetworkPullError::Cancelled { cause, .. }) => match cause {
             Some(CancelKind::Timeout | CancelKind::Deadline | CancelKind::PollQuota
@@ -944,11 +905,17 @@ fn network_download_error_code(error: &HostedNetworkPullError) -> ErrorCode {
         HostedNetworkPullError::Transfer(NetworkPullError::PartsDirectory { .. }
             | NetworkPullError::PartPath { .. } | NetworkPullError::ExistingPart { .. }
             | NetworkPullError::Staging { .. }) => ErrorCode::AdmissionOrResourceLimit,
+        HostedNetworkPullError::Transfer(NetworkPullError::Manifest(error @ (PullError::CopyBudgetExceeded { .. }
+            | PullError::Cancelled { .. }))) => reconstruct_error_code(error),
+        HostedNetworkPullError::Transfer(NetworkPullError::Manifest(PullError::InvalidExpectedManifestDigest)) =>
+            ErrorCode::Usage,
         HostedNetworkPullError::Transfer(NetworkPullError::Manifest(_)
             | NetworkPullError::Redirect { .. } | NetworkPullError::Response { .. }
+            | NetworkPullError::ManifestRedirect { .. } | NetworkPullError::ManifestResponse { .. }
             | NetworkPullError::Digest { .. }) => ErrorCode::ArtifactIntegrityOrFormatOrVersion,
         HostedNetworkPullError::Transfer(NetworkPullError::NoMirrors { .. }
-            | NetworkPullError::MirrorExhausted { .. } | NetworkPullError::Body { .. }) =>
+            | NetworkPullError::MirrorExhausted { .. } | NetworkPullError::Body { .. }
+            | NetworkPullError::ManifestBody { .. }) =>
             ErrorCode::Generic,
     }
 }
@@ -3357,6 +3324,91 @@ mod tests {
             args.extend(conflict);
             assert!(Cli::try_parse_from(args).is_err(), "direct mode cannot silently ignore {conflict:?}");
         }
+    }
+
+    #[test]
+    fn network_manifest_urls_require_an_independent_canonical_pin_in_every_route() {
+        let url = "https://mirror.example/releases/model.json?signature=private-value";
+        let pin = "abababababababababababababababababababababababababababababababab";
+        for mode in ["parts", "direct", "download"] {
+            let mut args = vec!["fnlp", "models",
+                if mode == "download" { "download-parts" } else { "acquire" },
+                "--manifest", url, "--memory-mib", "256"];
+            if mode != "download" {
+                args.extend(["--staging-output", "/models/model.stage", "--output", "/models/model.fnlpq"]);
+            }
+            if mode == "direct" { args.push("--direct"); }
+            else { args.extend(["--parts-dir", "/release/parts"]); }
+            assert!(Cli::try_parse_from(&args).is_err(), "a URL never authorizes its own manifest");
+            for invalid in ["", "ab", "ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB",
+                "gbababababababababababababababababababababababababababababababab"] {
+                let mut bad = args.clone();
+                bad.extend(["--expected-sha256", invalid]);
+                assert!(Cli::try_parse_from(bad).is_err(), "invalid raw SHA pin must fail during argument parsing");
+            }
+            for flag in ["--manifest-sha256", "--expected-sha256"] {
+                let mut pinned = args.clone();
+                pinned.extend([flag, pin]);
+                let parsed = Cli::try_parse_from(pinned).expect("explicit independently pinned HTTPS manifest");
+                let (source, expected) = match parsed.command {
+                    Some(Command::Models { command: ModelsSubcommand::Acquire(command) }) =>
+                        (command.manifest, command.manifest_sha256),
+                    Some(Command::Models { command: ModelsSubcommand::DownloadParts(command) }) =>
+                        (command.manifest, command.manifest_sha256),
+                    _ => panic!("wrong network route"),
+                };
+                assert_eq!(source.as_os_str(), std::ffi::OsStr::new(url));
+                assert_eq!(expected, pin);
+            }
+        }
+    }
+
+    #[cfg(feature = "asupersync-runtime")]
+    #[test]
+    fn network_manifest_source_keeps_signed_bytes_and_rejects_other_url_schemes_privately() {
+        use crate::artifact::pull::http::ManifestSource;
+        let url = "https://mirror.example/a%2Fb.json?sig=a%2Fb&token=secret";
+        assert!(matches!(super::network_manifest_source(PathBuf::from(url)),
+            Ok(ManifestSource::Https(value)) if value == url));
+        let path = PathBuf::from("/release/model.manifest.json");
+        assert!(matches!(super::network_manifest_source(path.clone()),
+            Ok(ManifestSource::Local(value)) if value == path));
+        for url in ["http://mirror.example/secret", "file:///private/secret",
+            "ftp://mirror.example/secret", "HTTPS://mirror.example/secret"] {
+            let error = super::network_manifest_source(PathBuf::from(url)).unwrap_err();
+            assert_eq!(error, "manifest-source-must-be-local-or-absolute-https");
+            assert!(!error.contains("secret"));
+        }
+    }
+
+    #[cfg(all(feature = "asupersync-runtime", unix))]
+    #[test]
+    fn network_manifest_source_preserves_non_utf8_local_pathnames() {
+        use std::os::unix::ffi::OsStringExt;
+        use crate::artifact::pull::http::ManifestSource;
+        let path = PathBuf::from(OsString::from_vec(b"/release/manifest-\xff.json".to_vec()));
+        assert!(matches!(super::network_manifest_source(path.clone()),
+            Ok(ManifestSource::Local(value)) if value == path));
+    }
+
+    #[cfg(feature = "asupersync-runtime")]
+    #[test]
+    fn remote_manifest_failures_keep_timeout_integrity_and_transport_exit_categories() {
+        use crate::{artifact::pull::http::NetworkPullError, error::ErrorCode,
+            hosted::HostedNetworkPullError};
+        for error in [NetworkPullError::ManifestRequestTimeout,
+            NetworkPullError::ManifestDownloadBudgetExceeded { limit: 3, downloaded_bytes: 3 }] {
+            assert_eq!(super::network_download_error_code(&HostedNetworkPullError::Transfer(error)),
+                ErrorCode::BudgetOrTimeout);
+        }
+        for error in [NetworkPullError::ManifestRedirect { detail: "forbidden host" },
+            NetworkPullError::ManifestResponse { detail: "oversize" }] {
+            assert_eq!(super::network_download_error_code(&HostedNetworkPullError::Transfer(error)),
+                ErrorCode::ArtifactIntegrityOrFormatOrVersion);
+        }
+        assert_eq!(super::network_download_error_code(&HostedNetworkPullError::Transfer(
+            NetworkPullError::ManifestBody { detail: "transport failed".to_owned() })),
+            ErrorCode::Generic);
     }
 
     #[test]

@@ -153,7 +153,8 @@ fn direct_acquisition_observes_a_stop_after_failed_manifest_verification() {
     }
     let (path, file) = stage(b"{}");
     drop(file);
-    let request = NetworkArtifactRequest { manifest: path.clone(),
+    let request = NetworkArtifactRequest { manifest: ManifestSource::Local(path.clone()),
+        mode: NetworkArtifactMode::Direct,
         expected_release_manifest_sha256: "00".repeat(32),
         staging_output: path.with_extension("untouched-stage"),
         output: path.with_extension("unpublished") };
@@ -433,7 +434,8 @@ fn timeout_and_cancellation_drop_the_transfer_then_restore_the_artifact_boundary
 #[test]
 fn mode_path_conflicts_are_rejected_without_touching_staging() {
     let mut request = NetworkArtifactRequest {
-        manifest: PathBuf::from("/caller/release.manifest.json"),
+        manifest: ManifestSource::Local(PathBuf::from("/caller/release.manifest.json")),
+        mode: NetworkArtifactMode::Direct,
         expected_release_manifest_sha256: "a".repeat(64),
         staging_output: PathBuf::from("/caller/model.stage"),
         output: PathBuf::from("/caller/model.fnlpq"),
@@ -443,7 +445,7 @@ fn mode_path_conflicts_are_rejected_without_touching_staging() {
     assert!(validate_request(&request).is_err());
     request.output = PathBuf::from("/different/model.fnlpq");
     assert!(validate_request(&request).is_err());
-    request.output = request.manifest.clone();
+    request.output = request.manifest.local_path().unwrap().to_owned();
     assert!(validate_request(&request).is_err());
 }
 
@@ -667,4 +669,21 @@ fn cancelled_fresh_part_restart_does_not_truncate_completed_windows() {
         cause: Some(CancelKind::CostBudget), part: Some(2),
     })));
     assert_eq!(fs::read(path).unwrap(), b"abcDEFGh");
+}
+
+
+#[test]
+fn metadata_exhaustion_preserves_a_corrupt_complete_staging_prefix() {
+    let manifest = manifest();
+    let (path, mut file) = stage(b"abXDE");
+    let limit = 137;
+    let remaining = remaining_artifact_allowance(Some(limit), limit).unwrap();
+    assert_eq!(remaining, Some(0));
+    let error = authenticate_prefix(&mut file, (&path, &path.with_extension("final")),
+        &manifest, 5, remaining, &mut |_| Ok(())).err().unwrap();
+    assert!(matches!(error, NetworkPullError::Digest { part: 0, .. }));
+    assert_eq!(fs::read(&path).unwrap(), b"abXDE");
+    assert_eq!(file.metadata().unwrap().len(), 5);
+    assert!(matches!(remaining_artifact_allowance(Some(limit), limit + 1),
+        Err(NetworkPullError::ManifestDownloadBudgetExceeded { limit: 137, downloaded_bytes: 138 })));
 }

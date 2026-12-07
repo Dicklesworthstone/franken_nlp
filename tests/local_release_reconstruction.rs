@@ -1243,8 +1243,8 @@ mod direct_acquisition {
     use super::*;
     use franken_nlp::native_engine::decode::DecodeStepControl;
     use franken_nlp::artifact::pull::http::{
-        NetworkPartsOptions, NetworkPartsRequest, NetworkPullError, download_release_parts,
-        direct::{NetworkArtifactReport, NetworkArtifactRequest, acquire_release_artifact},
+        ManifestSource, NetworkPartsOptions, NetworkPartsRequest, NetworkPullError, download_release_parts,
+        direct::{NetworkArtifactMode, NetworkArtifactReport, NetworkArtifactRequest, acquire_release_artifact},
     };
 
     struct NeverStopped;
@@ -1255,7 +1255,7 @@ mod direct_acquisition {
     fn request(fixture: &Fixture, label: &str) -> NetworkArtifactRequest {
         let local = fixture.request(label);
         NetworkArtifactRequest {
-            manifest: local.manifest,
+            manifest: ManifestSource::Local(local.manifest), mode: NetworkArtifactMode::Direct,
             expected_release_manifest_sha256: local.expected_release_manifest_sha256,
             staging_output: local.staging_output, output: local.output,
         }
@@ -1280,7 +1280,7 @@ mod direct_acquisition {
         let raw_pin = digest(&manifest_bytes);
         let old_domain_pin = former_manifest_domain_digest(&manifest_bytes);
         let mut parts = NetworkPartsRequest {
-            manifest: fixture.manifest_path.clone(),
+            manifest: ManifestSource::Local(fixture.manifest_path.clone()),
             expected_release_manifest_sha256: raw_pin.clone(),
             parts_dir: fixture.parts_dir.clone(),
         };
@@ -1534,8 +1534,9 @@ mod direct_acquisition {
             let mut manifest = fixture.manifest.clone();
             if whole_digest { manifest.artifact.sha256 = "0".repeat(64); }
             else { manifest.digests.logical_model_sha256 = "0".repeat(64); }
-            request.manifest = fixture.root.join("different.manifest.json");
-            fs::write(&request.manifest, manifest.canonical_bytes().unwrap()).unwrap();
+            let manifest_path = fixture.root.join("different.manifest.json");
+            fs::write(&manifest_path, manifest.canonical_bytes().unwrap()).unwrap();
+            request.manifest = ManifestSource::Local(manifest_path);
             request.expected_release_manifest_sha256 = manifest.release_manifest_sha256().unwrap();
             let error = acquire(&request, true).unwrap_err();
             if whole_digest {
@@ -1570,7 +1571,7 @@ mod direct_acquisition {
             else { fs::write(&request.staging_output, &fixture.artifact).unwrap(); }
             let output = std::process::Command::new(env!("CARGO_BIN_EXE_fnlp"))
                 .args(["models", "acquire", "--direct", "--manifest"])
-                .arg(&request.manifest).arg("--manifest-sha256")
+                .arg(&fixture.manifest_path).arg("--manifest-sha256")
                 .arg(&request.expected_release_manifest_sha256)
                 .arg("--staging-output").arg(&request.staging_output)
                 .arg("--output").arg(&request.output)
@@ -1609,4 +1610,78 @@ mod direct_acquisition {
             assert!(!manifest.exists());
         }
     }
+    #[test]
+    fn unified_parts_acquisition_reports_actual_copy_work_and_reuses_the_final_cache() {
+        let fixture = Fixture::new("unified-parts");
+        let mut request = request(&fixture, "parts");
+        request.mode = NetworkArtifactMode::Parts {
+            parts_dir: fixture.parts_dir.clone(), max_new_copy_bytes: None,
+        };
+        let report = acquire(&request, false).unwrap();
+        assert!(!report.cache_hit);
+        assert_eq!(report.manifest_downloaded_bytes, 0);
+        assert_eq!(report.downloaded_bytes, 0);
+        assert_eq!(report.reused_part_bytes, fixture.artifact.len() as u64);
+        assert_eq!(report.copied_bytes, fixture.artifact.len() as u64);
+        assert_eq!(report.retained_new_bytes, report.copied_bytes);
+        assert_eq!(report.resumed_bytes, 0);
+        assert_eq!(fs::read(&request.output).unwrap(), fixture.artifact);
+        assert!(!report.activation_authority);
+        request.mode = NetworkArtifactMode::Parts {
+            parts_dir: fixture.root.join("must-not-open-parts-on-cache-hit"),
+            max_new_copy_bytes: Some(0),
+        };
+        let cached = acquire(&request, false).unwrap();
+        assert!(cached.cache_hit);
+        assert_eq!(cached.downloaded_bytes, 0);
+        assert_eq!(cached.manifest_downloaded_bytes, 0);
+        assert_eq!(cached.reused_part_bytes, 0);
+        assert_eq!(cached.copied_bytes, 0);
+        assert_eq!(cached.retained_new_bytes, 0);
+    }
+
+    #[test]
+    fn unified_parts_copy_budget_is_not_renewed_and_the_retained_prefix_resumes() {
+        let fixture = Fixture::new("unified-parts-copy-budget");
+        let mut request = request(&fixture, "parts");
+        request.mode = NetworkArtifactMode::Parts {
+            parts_dir: fixture.parts_dir.clone(), max_new_copy_bytes: Some(7),
+        };
+        let error = acquire(&request, true).unwrap_err();
+        assert!(matches!(error, NetworkPullError::Manifest(PullError::CopyBudgetExceeded {
+            limit: 7, copied_bytes: 7, retained_bytes: 7, ..
+        })));
+        assert_eq!(fs::read(&request.staging_output).unwrap(), fixture.artifact[..7]);
+        assert!(!request.output.exists());
+        request.mode = NetworkArtifactMode::Parts {
+            parts_dir: fixture.parts_dir.clone(),
+            max_new_copy_bytes: Some(fixture.artifact.len() as u64 - 7),
+        };
+        let report = acquire(&request, true).unwrap();
+        assert_eq!(report.resumed_bytes, 7);
+        assert_eq!(report.copied_bytes, fixture.artifact.len() as u64 - 7);
+        assert_eq!(report.downloaded_bytes, 0);
+        assert_eq!(report.reused_part_bytes, fixture.artifact.len() as u64);
+        assert_eq!(fs::read(&request.output).unwrap(), fixture.artifact);
+    }
+
+    #[test]
+    fn both_acquisition_modes_reject_wrong_manifest_authority_before_any_staging() {
+        for parts in [false, true] {
+            let fixture = Fixture::new("unified-manifest-refusal");
+            let mut request = request(&fixture, "untouched");
+            if parts {
+                request.mode = NetworkArtifactMode::Parts {
+                    parts_dir: fixture.root.join("must-not-inspect-parts"), max_new_copy_bytes: None,
+                };
+            }
+            request.expected_release_manifest_sha256 = "00".repeat(32);
+            let error = acquire(&request, false).unwrap_err();
+            assert!(matches!(error, NetworkPullError::Manifest(PullError::ManifestDigestMismatch { .. })));
+            assert!(!request.staging_output.exists()); assert!(!request.output.exists());
+            assert_eq!(fs::read(fixture.part()).unwrap(), fixture.artifact);
+        }
+    }
+
+
 }

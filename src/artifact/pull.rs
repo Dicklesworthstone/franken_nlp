@@ -320,8 +320,40 @@ fn verify_local_release_cache_inner(
         return Err(PullError::InvalidPath("manifest and artifact paths must be explicit files"));
     }
     let manifest = read_pinned_manifest(manifest_path, expected_release_manifest_sha256)?;
+    verify_authenticated_cache_inner(&manifest, expected_release_manifest_sha256,
+        artifact_path, progress, checkpoint)
+}
+
+/// Reuse one already authenticated manifest across a complete acquisition.
+/// This private seam does not reopen a manifest path or grant new authority.
+#[cfg(feature = "asupersync-runtime")]
+fn verify_authenticated_release_cache(
+    manifest: &ReleaseManifest,
+    expected_release_manifest_sha256: &str,
+    artifact_path: &Path,
+    mut checkpoint: impl FnMut(LocalReconstructProgress) -> Option<DecodeCancellationKind>,
+) -> Result<Option<LocalArtifactVerificationReport>, PullError> {
+    let mut progress = LocalReconstructProgress {
+        phase: LocalReconstructPhase::VerifyArtifact, part_index: None,
+        verified_prefix_bytes: 0, copied_bytes: 0, artifact_bytes: manifest.artifact.bytes,
+    };
+    let result = verify_authenticated_cache_inner(manifest, expected_release_manifest_sha256,
+        artifact_path, &mut progress, &mut checkpoint);
+    finish_local_operation(progress, &mut checkpoint, result)
+}
+
+fn verify_authenticated_cache_inner(
+    manifest: &ReleaseManifest,
+    expected_release_manifest_sha256: &str,
+    artifact_path: &Path,
+    progress: &mut LocalReconstructProgress,
+    checkpoint: &mut impl FnMut(LocalReconstructProgress) -> Option<DecodeCancellationKind>,
+) -> Result<Option<LocalArtifactVerificationReport>, PullError> {
     progress.artifact_bytes = manifest.artifact.bytes;
     reconstruction_checkpoint(*progress, checkpoint)?;
+    if artifact_path.as_os_str().is_empty() || artifact_path.file_name().is_none() {
+        return Err(PullError::InvalidPath("artifact path must be an explicit file"));
+    }
     let named = match fs::symlink_metadata(artifact_path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -352,7 +384,7 @@ fn verify_local_release_cache_inner(
         });
     }
     let mut buffer = vec![0_u8; COPY_CHUNK_BYTES];
-    verify_staged_artifact(&mut file, &manifest, &mut buffer, *progress, checkpoint)?;
+    verify_staged_artifact(&mut file, manifest, &mut buffer, *progress, checkpoint)?;
     let pinned_file = file.try_clone().map_err(|error| PullError::ExistingArtifact {
         operation: "clone held descriptor", detail: error.to_string(),
     })?;
@@ -363,7 +395,7 @@ fn verify_local_release_cache_inner(
         Err(FnlpqReadError::Cancelled(cause)) => return Err(PullError::Cancelled { cause, progress: *progress }),
         Err(error) => return Err(PullError::Container(error)),
     };
-    verify_container_identity(&reader, &manifest, *progress, checkpoint)?;
+    verify_container_identity(&reader, manifest, *progress, checkpoint)?;
     reconstruction_checkpoint(*progress, checkpoint)?;
     check_staging_path(&file, artifact_path, manifest.artifact.bytes)?;
     Ok(Some(LocalArtifactVerificationReport {
@@ -477,9 +509,58 @@ fn reconstruct_local_release_inner(
     reconstruction_checkpoint(*progress, checkpoint)?;
     validate_request_paths(request)?;
     let manifest = read_pinned_manifest(&request.manifest, &request.expected_release_manifest_sha256)?;
+    reconstruct_authenticated_inner(ReconstructionPaths::from_request(request),
+        &request.expected_release_manifest_sha256, &manifest, options, prefix_source, progress, checkpoint)
+}
+
+#[derive(Clone, Copy)]
+struct ReconstructionPaths<'a> {
+    parts_dir: &'a Path,
+    staging_output: &'a Path,
+    output: &'a Path,
+}
+
+impl<'a> ReconstructionPaths<'a> {
+    fn from_request(request: &'a LocalReconstructRequest) -> Self {
+        Self { parts_dir: &request.parts_dir, staging_output: &request.staging_output, output: &request.output }
+    }
+}
+
+/// Complete local reconstruction from the same pinned manifest that authorized
+/// network acquisition. No manifest file is created, reopened or re-fetched.
+#[cfg(feature = "asupersync-runtime")]
+fn reconstruct_authenticated_release(
+    paths: ReconstructionPaths<'_>,
+    expected_release_manifest_sha256: &str,
+    manifest: &ReleaseManifest,
+    options: &LocalReconstructOptions,
+    mut checkpoint: impl FnMut(LocalReconstructProgress) -> Option<DecodeCancellationKind>,
+) -> Result<LocalReconstructReport, PullError> {
+    let mut progress = LocalReconstructProgress {
+        phase: if options.resume { LocalReconstructPhase::VerifyPrefix } else { LocalReconstructPhase::Copy },
+        part_index: None, verified_prefix_bytes: 0, copied_bytes: 0,
+        artifact_bytes: manifest.artifact.bytes,
+    };
+    let result = reconstruct_authenticated_inner(paths, expected_release_manifest_sha256, manifest,
+        options, PrefixSource::ReleaseParts(paths.parts_dir), &mut progress, &mut checkpoint);
+    finish_local_operation(progress, &mut checkpoint, result)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_authenticated_inner(
+    paths: ReconstructionPaths<'_>,
+    expected_release_manifest_sha256: &str,
+    manifest: &ReleaseManifest,
+    options: &LocalReconstructOptions,
+    prefix_source: PrefixSource<'_>,
+    progress: &mut LocalReconstructProgress,
+    checkpoint: &mut impl FnMut(LocalReconstructProgress) -> Option<DecodeCancellationKind>,
+) -> Result<LocalReconstructReport, PullError> {
+    reconstruction_checkpoint(*progress, checkpoint)?;
+    validate_reconstruction_paths(paths)?;
     progress.artifact_bytes = manifest.artifact.bytes;
     reconstruction_checkpoint(*progress, checkpoint)?;
-    let mut staging = open_staging(&request.staging_output, options.resume)?;
+    let mut staging = open_staging(paths.staging_output, options.resume)?;
     let resumed_bytes = staging.metadata().map_err(|error| PullError::Publish {
         operation: "inspect opened staging length",
         detail: error.to_string(),
@@ -495,32 +576,32 @@ fn reconstruct_local_release_inner(
         VerifiedPrefix { bytes: 0, partial: None }
     } else {
         verify_retained_prefix(
-            &mut staging, &manifest, prefix_source, resumed_bytes, &mut buffer, progress, checkpoint,
+            &mut staging, manifest, prefix_source, resumed_bytes, &mut buffer, progress, checkpoint,
         )?
     };
-    check_staging_path(&staging, &request.staging_output, resumed_bytes)?;
+    check_staging_path(&staging, paths.staging_output, resumed_bytes)?;
     progress.phase = LocalReconstructPhase::Copy;
     progress.part_index = None;
     copy_remaining_parts(
-        &mut staging, &manifest, &request.parts_dir, prefix, options,
+        &mut staging, manifest, paths.parts_dir, prefix, options,
         progress, checkpoint,
     )?;
 
     verify_and_publish_staged_artifact(
-        &mut staging, &manifest, &request.staging_output, &request.output,
+        &mut staging, manifest, paths.staging_output, paths.output,
         &mut buffer, progress, checkpoint,
     )?;
 
     Ok(LocalReconstructReport {
-        release_manifest_sha256: request.expected_release_manifest_sha256.clone(),
+        release_manifest_sha256: expected_release_manifest_sha256.to_owned(),
         artifact_sha256: manifest.artifact.sha256.clone(),
         artifact_bytes: manifest.artifact.bytes,
         part_count: manifest.parts.len(),
         resumed_bytes,
         copied_bytes: progress.copied_bytes,
         logical_model_sha256: manifest.digests.logical_model_sha256.clone(),
-        output: request.output.clone(),
-        staging_output: request.staging_output.clone(),
+        output: paths.output.to_owned(),
+        staging_output: paths.staging_output.to_owned(),
         directory_durability_confirmed: false,
     })
 }
@@ -1093,13 +1174,18 @@ fn verify_staged_artifact(
 fn read_pinned_manifest(path: &Path, expected: &str) -> Result<ReleaseManifest, PullError> {
     validate_sha256_text(expected).ok_or(PullError::InvalidExpectedManifestDigest)?;
     let bytes = read_manifest(path)?;
-    let observed = release_manifest_sha256(&bytes);
+    parse_pinned_manifest(&bytes, expected)
+}
+
+fn parse_pinned_manifest(bytes: &[u8], expected: &str) -> Result<ReleaseManifest, PullError> {
+    validate_sha256_text(expected).ok_or(PullError::InvalidExpectedManifestDigest)?;
+    let observed = release_manifest_sha256(bytes);
     if observed != expected {
         return Err(PullError::ManifestDigestMismatch {
             expected: expected.to_owned(), observed,
         });
     }
-    let manifest = ReleaseManifest::parse(&bytes)?;
+    let manifest = ReleaseManifest::parse(bytes)?;
     manifest.validate_for(NANBEIGE42_INT8_V1_COMPATIBILITY)?;
     if manifest.lifecycle.state != "active" {
         return Err(PullError::InactiveManifest { state: manifest.lifecycle.state.clone() });
@@ -1150,29 +1236,31 @@ fn read_manifest(path: &Path) -> Result<Vec<u8>, PullError> {
 }
 
 fn validate_request_paths(request: &LocalReconstructRequest) -> Result<(), PullError> {
-    if request.manifest.as_os_str().is_empty()
-        || request.parts_dir.as_os_str().is_empty()
-        || request.staging_output.as_os_str().is_empty()
-        || request.output.as_os_str().is_empty()
+    if request.manifest.as_os_str().is_empty() {
+        return Err(PullError::InvalidPath("all paths must be explicit and non-empty"));
+    }
+    validate_reconstruction_paths(ReconstructionPaths::from_request(request))
+}
+
+fn validate_reconstruction_paths(paths: ReconstructionPaths<'_>) -> Result<(), PullError> {
+    if paths.parts_dir.as_os_str().is_empty() || paths.staging_output.as_os_str().is_empty()
+        || paths.output.as_os_str().is_empty()
     {
         return Err(PullError::InvalidPath("all paths must be explicit and non-empty"));
     }
-    if request.staging_output == request.output {
+    if paths.staging_output == paths.output {
         return Err(PullError::InvalidPath(
             "staging output and final output must be different paths",
         ));
     }
-    let staging_parent = request
-        .staging_output
-        .parent()
-        .unwrap_or_else(|| Path::new("."));
-    let output_parent = request.output.parent().unwrap_or_else(|| Path::new("."));
+    let staging_parent = paths.staging_output.parent().unwrap_or_else(|| Path::new("."));
+    let output_parent = paths.output.parent().unwrap_or_else(|| Path::new("."));
     if staging_parent != output_parent {
         return Err(PullError::InvalidPath(
             "staging output and final output must have the same parent directory",
         ));
     }
-    if request.staging_output.file_name().is_none() || request.output.file_name().is_none() {
+    if paths.staging_output.file_name().is_none() || paths.output.file_name().is_none() {
         return Err(PullError::InvalidPath("output paths must name files"));
     }
     Ok(())

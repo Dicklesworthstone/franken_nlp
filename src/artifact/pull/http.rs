@@ -2,7 +2,7 @@
 //!
 //! This is the real pinned asupersync transport, but deliberately not an
 //! activation capability. The caller supplies an explicit structured Cx; the
-//! manifest is authenticated and compatibility-checked before a network
+//! manifest is authenticated and compatibility-checked before an artifact
 //! request. Requests prefer bounded byte ranges with identity encoding. A
 //! mirror that ignores Range may stream one exact complete part from byte
 //! zero when the remaining transfer allowance admits it. A retained prefix is
@@ -20,6 +20,8 @@
 //! weakening those gates.
 
 pub mod direct;
+mod manifest;
+pub use manifest::{ManifestSource, RELEASE_MANIFEST_WORKSPACE_RESERVE_BYTES};
 
 use std::{
     cell::{Cell, RefCell},
@@ -42,13 +44,8 @@ use asupersync::{
 };
 use sha2::{Digest, Sha256};
 
-use super::{PullError, read_manifest, validate_sha256_text};
-use crate::artifact::{
-    manifest::{
-        NANBEIGE42_INT8_V1_COMPATIBILITY, ReleaseManifest, ReleasePart,
-        release_manifest_sha256,
-    },
-};
+use super::PullError;
+use crate::artifact::manifest::{ReleaseManifest, ReleasePart};
 use crate::native_engine::decode::{DecodeCancellationKind, DecodeStepControl};
 
 const USER_AGENT: &str = "franken_nlp-agent (+https://github.com/Dicklesworthstone/franken_nlp)";
@@ -70,7 +67,7 @@ const GITHUB_RELEASE_REDIRECT_HOSTS: [&str; 3] = [
 
 #[derive(Clone, Debug)]
 pub struct NetworkPartsRequest {
-    pub manifest: PathBuf,
+    pub manifest: ManifestSource,
     pub expected_release_manifest_sha256: String,
     /// Caller-controlled cache/workspace. This is not the hostile model root.
     pub parts_dir: PathBuf,
@@ -83,7 +80,7 @@ pub struct NetworkPartsOptions {
     /// Final verified parts are always reused after a complete digest check,
     /// regardless of this flag.
     pub resume: bool,
-    /// Allowance for requested part-body bytes across ALL mirror attempts.
+    /// Allowance for manifest and requested part-body bytes across ALL attempts.
     /// Received bytes remain charged when an attempt fails or rolls back. A
     /// range that exhausts the allowance before completion is retained and
     /// returns DownloadBudgetExceeded; ordinary bounded windows continue.
@@ -140,7 +137,9 @@ pub struct NetworkPartsReport {
     pub release_manifest_sha256: String,
     pub parts: Vec<NetworkPartReport>,
     pub reused_bytes: u64,
-    /// Body bytes received across all parts and attempts, including failures.
+    /// Body bytes received for the HTTPS manifest, or zero for a local source.
+    pub manifest_downloaded_bytes: u64,
+    /// Total manifest and part body bytes across all attempts, including failures.
     pub downloaded_bytes: u64,
     pub complete_bytes: u64,
     pub parts_dir: PathBuf,
@@ -151,6 +150,11 @@ pub struct NetworkPartsReport {
 #[derive(Debug)]
 pub enum NetworkPullError {
     Manifest(PullError),
+    ManifestRequestTimeout,
+    ManifestDownloadBudgetExceeded { limit: u64, downloaded_bytes: u64 },
+    ManifestRedirect { detail: &'static str },
+    ManifestResponse { detail: &'static str },
+    ManifestBody { detail: String },
     InvalidOptions(&'static str),
     PartsDirectory { operation: &'static str, detail: String },
     PartPath { part: usize, detail: &'static str },
@@ -177,6 +181,12 @@ impl fmt::Display for NetworkPullError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Manifest(error) => write!(f, "network pull manifest refused: {error}"),
+            Self::ManifestRequestTimeout => f.write_str("network pull manifest complete-response timeout"),
+            Self::ManifestDownloadBudgetExceeded { limit, downloaded_bytes } =>
+                write!(f, "network pull manifest byte budget exhausted limit={limit} downloaded={downloaded_bytes}"),
+            Self::ManifestRedirect { detail } => write!(f, "network pull manifest redirect refused: {detail}"),
+            Self::ManifestResponse { detail } => write!(f, "network pull manifest response refused: {detail}"),
+            Self::ManifestBody { detail } => write!(f, "network pull manifest transfer failed: {detail}"),
             Self::InvalidOptions(detail) => write!(f, "network pull options refused: {detail}"),
             Self::PartsDirectory { operation, detail } => write!(f, "network pull parts directory {operation}: {detail}"),
             Self::PartPath { part, detail } => write!(f, "network pull part {part} path refused: {detail}"),
@@ -269,31 +279,28 @@ async fn download_release_parts_inner(
 ) -> Result<NetworkPartsReport, NetworkPullError> {
     validate_options(options)?;
     checkpoint(cx, None)?;
-    if !validate_sha256_text(&request.expected_release_manifest_sha256).is_some() {
-        return Err(NetworkPullError::Manifest(PullError::InvalidExpectedManifestDigest));
+    if request.parts_dir.as_os_str().is_empty() {
+        return Err(NetworkPullError::InvalidOptions("parts_dir must be explicit"));
     }
-    if request.manifest.as_os_str().is_empty() || request.parts_dir.as_os_str().is_empty() {
-        return Err(NetworkPullError::InvalidOptions("manifest and parts_dir must be explicit"));
-    }
-    let manifest_bytes = read_manifest(&request.manifest)?;
-    let observed = release_manifest_sha256(&manifest_bytes);
-    if observed != request.expected_release_manifest_sha256 {
-        return Err(NetworkPullError::Manifest(PullError::ManifestDigestMismatch {
-            expected: request.expected_release_manifest_sha256.clone(), observed,
-        }));
-    }
-    let manifest = ReleaseManifest::parse(&manifest_bytes)
-        .map_err(PullError::Manifest)
-        .map_err(NetworkPullError::Manifest)?;
-    manifest.validate_for(NANBEIGE42_INT8_V1_COMPATIBILITY)
-        .map_err(PullError::Manifest)
-        .map_err(NetworkPullError::Manifest)?;
-    if manifest.lifecycle.state != "active" {
-        return Err(NetworkPullError::Manifest(PullError::InactiveManifest {
-            state: manifest.lifecycle.state.clone(),
-        }));
-    }
-    validate_parts_dir(&request.parts_dir)?;
+    let mut manifest_downloaded_bytes = 0;
+    let manifest = manifest::load_manifest(cx, &request.manifest,
+        &request.expected_release_manifest_sha256, options, &mut manifest_downloaded_bytes).await?;
+    download_verified_parts(cx, &manifest, &request.expected_release_manifest_sha256,
+        &request.parts_dir, options, manifest_downloaded_bytes).await
+}
+
+/// All phases share this immutable manifest and the already spent download
+/// allowance. No source path or URL is reopened by part acquisition.
+async fn download_verified_parts(
+    cx: &PullCheckpoints<'_>,
+    manifest: &ReleaseManifest,
+    expected_release_manifest_sha256: &str,
+    parts_dir: &Path,
+    options: NetworkPartsOptions,
+    manifest_downloaded_bytes: u64,
+) -> Result<NetworkPartsReport, NetworkPullError> {
+    checkpoint(cx, None)?;
+    validate_parts_dir(parts_dir)?;
     checkpoint(cx, None)?;
 
     let max_part = manifest.parts.iter().map(|part| part.bytes).max().unwrap_or(1);
@@ -315,12 +322,12 @@ async fn download_release_parts_inner(
     let mut reports = Vec::new();
     reports.try_reserve_exact(manifest.parts.len())
         .map_err(|_| NetworkPullError::InvalidOptions("part report allocation refused"))?;
-    let mut downloaded_total = 0_u64;
+    let mut downloaded_total = manifest_downloaded_bytes;
     let mut reused_total = 0_u64;
 
     for (index, part) in manifest.parts.iter().enumerate() {
         checkpoint(cx, Some(index))?;
-        let final_path = request.parts_dir.join(&part.name);
+        let final_path = parts_dir.join(&part.name);
         if final_path.file_name().and_then(|name| name.to_str()) != Some(part.name.as_str()) {
             return Err(NetworkPullError::PartPath { part: index, detail: "manifest part must remain a portable basename" });
         }
@@ -340,7 +347,7 @@ async fn download_release_parts_inner(
             });
             continue;
         }
-        let staging_path = request.parts_dir.join(format!("{}{}", part.name, STAGING_SUFFIX));
+        let staging_path = parts_dir.join(format!("{}{}", part.name, STAGING_SUFFIX));
         let mut staging = open_partial(index, &staging_path, options.resume)?;
         let mut start = staging.metadata().map_err(|error| staging_error(index, "inspect", error))?.len();
         if start > part.bytes {
@@ -475,9 +482,10 @@ async fn download_release_parts_inner(
     }
     checkpoint(cx, None)?;
     Ok(NetworkPartsReport {
-        release_manifest_sha256: request.expected_release_manifest_sha256.clone(),
-        parts: reports, reused_bytes: reused_total, downloaded_bytes: downloaded_total,
-        complete_bytes: manifest.artifact.bytes, parts_dir: request.parts_dir.clone(),
+        release_manifest_sha256: expected_release_manifest_sha256.to_owned(),
+        parts: reports, reused_bytes: reused_total, manifest_downloaded_bytes,
+        downloaded_bytes: downloaded_total,
+        complete_bytes: manifest.artifact.bytes, parts_dir: parts_dir.to_owned(),
         activation_authority: false,
     })
 }
@@ -500,15 +508,28 @@ async fn drive_attempt<T>(
     timeout: Duration,
     future: impl Future<Output = Result<T, NetworkPullError>>,
 ) -> Result<T, NetworkPullError> {
-    checkpoint(cx, Some(part))?;
+    drive_response_attempt(cx, Some(part), timeout,
+        || NetworkPullError::RequestTimeout { part, mirror }, future).await
+}
+
+/// Share the exact whole-response deadline and cancellation owner with small
+/// manifest requests, which have no artifact part or mirror index.
+async fn drive_response_attempt<T>(
+    cx: &PullCheckpoints<'_>,
+    part: Option<usize>,
+    timeout: Duration,
+    timeout_error: impl Fn() -> NetworkPullError,
+    future: impl Future<Output = Result<T, NetworkPullError>>,
+) -> Result<T, NetworkPullError> {
+    checkpoint(cx, part)?;
     let parent_deadline = cx.runtime.budget().deadline;
     let deadline = cx.runtime.budget_for_timeout(timeout).deadline
         .ok_or(NetworkPullError::InvalidOptions("mirror attempt requires a deadline"))?;
     let parent_limited = parent_deadline.is_some_and(|parent| parent <= deadline);
     let expired = || if parent_limited {
-        NetworkPullError::Cancelled { cause: Some(CancelKind::Deadline), part: Some(part) }
+        NetworkPullError::Cancelled { cause: Some(CancelKind::Deadline), part }
     } else {
-        NetworkPullError::RequestTimeout { part, mirror }
+        timeout_error()
     };
     if deadline <= cx.runtime.now() { return Err(expired()); }
     let result = {
@@ -516,7 +537,7 @@ async fn drive_attempt<T>(
         let mut cancellation = std::pin::pin!(async {
             loop {
                 asupersync::time::sleep(cx.runtime.now(), CANCELLATION_CHECK_INTERVAL).await;
-                if let Err(error) = checkpoint(cx, Some(part)) { break error; }
+                if let Err(error) = checkpoint(cx, part) { break error; }
             }
         });
         let observed = poll_fn(|task_cx| {
@@ -530,7 +551,7 @@ async fn drive_attempt<T>(
     };
     // Preserve any real parent cancellation, including its precise kind.
     // Synchronous file work is cooperative; detect a late ready result too.
-    checkpoint(cx, Some(part))?;
+    checkpoint(cx, part)?;
     match result {
         Ok(result) if cx.runtime.now() <= deadline => result,
         _ => Err(expired()),
@@ -970,22 +991,26 @@ where
         // Even an always-ready stream must return control between bounded
         // frames so the outer attempt can poll its original deadline and
         // cancellation observer. Debit and write this frame before yielding.
-        let mut yielded = false;
-        poll_fn(|task_cx| {
-            if yielded {
-                Poll::Ready(())
-            } else {
-                yielded = true;
-                task_cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-        }).await;
+        yield_after_frame().await;
     }
     checkpoint(cx, Some(part))?;
     if received != expected_bytes {
         return Err(NetworkPullError::Response { part, mirror, detail: "body length differs from admitted response length" });
     }
     Ok(())
+}
+
+async fn yield_after_frame() {
+    let mut yielded = false;
+    poll_fn(|task_cx| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            task_cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }).await;
 }
 
 /// Every hop remains bound to the independently pinned mirror's original host.

@@ -15,21 +15,28 @@ model root, or weaken the blocked platform transaction contract.
 
 The caller provides:
 
-- an explicit manifest pathname;
+- an explicit local manifest pathname or absolute HTTPS manifest URL;
 - the independently obtained standard SHA-256 of the exact canonical manifest bytes;
 - an existing non-symlink parts directory;
 - an explicit asupersync `Cx`.
 
-Before network access, the implementation:
+Before artifact or cache access, the implementation:
 
-1. reads the bounded canonical manifest;
-2. checks the independent manifest digest;
-3. parses the closed release-manifest schema;
-4. applies the installed binary's exact Nanbeige4.2-3B/int8 compatibility row;
-5. refuses non-active lifecycle states.
+1. validates the independent digest and admits manifest and transport workspace;
+2. reads the bounded local manifest or fetches the explicit HTTPS manifest;
+3. checks SHA-256 against the exact received bytes;
+4. parses the closed release-manifest schema;
+5. applies the installed binary's exact Nanbeige4.2-3B/int8 compatibility row;
+6. refuses non-active lifecycle states.
+
+The authenticated manifest remains owned throughout cache verification,
+part acquisition and reconstruction. The invocation never fetches it again or
+substitutes a later local-file read between phases. An invalid pin, schema,
+recipe or lifecycle cannot authorize opening the artifact, parts or staging
+paths.
 
 The manifest pin and the report's `release_manifest_sha256` use ordinary
-SHA-256 over the exact file bytes, as produced by `sha256sum` or
+SHA-256 over the exact manifest bytes, as produced by `sha256sum` or
 `shasum -a 256`. The hash does not prepend a domain or reserialize JSON.
 Earlier domain-prefixed pins are rejected rather than silently accepted as a
 second authority scheme. The supplied checksum must still come from an
@@ -39,19 +46,50 @@ authenticate its publisher.
 A mirror URL never becomes its own trust root. Final success for a part requires
 its full manifest-declared SHA-256.
 
-## Transfer contract
+## HTTPS manifest acquisition
 
-Every request is an explicit byte range and sends:
+Both acquisition modes and `models download-parts` accept an HTTPS URL in
+`--manifest`. They require `--manifest-sha256` (also spelled
+`--expected-sha256`) from an independently trusted channel. The CLI refuses
+missing, malformed or uppercase digest text during argument parsing. It never
+consults an environment variable or discovers a manifest URL implicitly.
+
+Manifest requests use identity encoding, bounded response frames and an exact
+`Content-Length`. A successful body must be nonempty and no larger than
+256 KiB. Encoded bodies, transfer encoding, duplicate authority headers,
+unexpected status, trailers, short bodies and oversized bodies are refused.
+The ordinary raw-byte SHA-256 check precedes canonical parsing.
+
+The same explicit redirect policy described below applies to the original
+manifest URL. Each destination is authorized before contact; a redirect does
+not widen the original host authority. Signed path/query bytes are preserved,
+and refusal diagnostics do not reproduce the URL or response body.
+One attempt deadline covers the headers, redirects and complete manifest body,
+within the original invocation deadline and cancellation control.
+
+The transfer allowance covers manifest **and** artifact body bytes.
+`downloaded_bytes` / `network_downloaded_bytes` report that total;
+`manifest_downloaded_bytes` identifies its manifest subset. A failed transfer
+does not refund received bytes. A remote manifest therefore needs a positive
+download allowance even when the final artifact is already cached. A local
+manifest contributes zero network bytes and still supports fully verified
+zero-download cache hits.
+
+## Artifact transfer contract
+
+Every artifact request is an explicit byte range and sends:
 
 - `Range: bytes=<start>-<end>`;
 - `Accept-Encoding: identity`;
 - `User-Agent: franken_nlp-agent (+https://github.com/Dicklesworthstone/franken_nlp)`.
 
 The pinned asupersync client is configured with no automatic redirects, no
-automatic retries, no cookies, a finite request timeout and a body cap no larger
-than **8 MiB** (or the largest declared part, when smaller). Each release part is
-downloaded in contiguous requests of at most 8 MiB. Bounded range windows do not change the immutable release-part
-size or its content-digest verification. Redirects are followed explicitly so
+automatic retries, no cookies and a finite request timeout. The aggregate
+response cap admits the largest manifest-declared part so that an authorized
+HTTP 200 complete-part fallback can stream without an artifact-sized allocation.
+The pinned transport independently bounds data frames and buffering. Normal
+range requests cover contiguous windows of at most **8 MiB**. Bounded range
+windows do not change the immutable release-part size or content-digest checks. Redirects are followed explicitly so
 that every hop is checked **before** the next request is constructed. Every
 target must be an absolute HTTPS URL with a plain ASCII hostname, no userinfo,
 no explicit port (including `:443`), and no whitespace, controls, backslashes or
@@ -173,6 +211,20 @@ fnlp models download-parts \
 
 The command installs one ordinary `EngineResources` host and runs the HTTP
 future on that owned runtime; it does not create a second nested runtime.
+For a private mirror, substitute its explicit HTTPS manifest URL:
+
+```sh
+fnlp models download-parts \
+  --manifest 'https://mirror.example/releases/model.manifest.json' \
+  --expected-sha256 "$INDEPENDENT_MANIFEST_SHA256" \
+  --parts-dir /release/parts \
+  --memory-mib 256
+```
+
+The URL is fetched and authenticated before the parts directory is inspected.
+Parts-only acquisition reserves 32 MiB for bounded manifest parsing and
+retained metadata, plus the configured network reserve, before either local
+or remote manifest IO.
 
 For the complete remote-to-local-artifact candidate path with a reusable parts
 workspace, use:
@@ -188,8 +240,8 @@ fnlp models acquire \
 ```
 
 `models acquire` first admits 128 MiB of modeled local verification and
-reconstruction workspace in the process memory ledger. It then authenticates
-the supplied manifest pin and checks the final `--output` path. An existing
+reconstruction workspace in the process memory ledger. It also admits the configured network reserve, then authenticates
+the supplied local or HTTPS manifest and checks the final `--output` path. An existing
 regular file is reused only after its complete length, SHA-256, checked
 container structure, and manifest-bound semantic identities all pass again.
 The held file descriptor is used throughout verification, and an observed
@@ -198,18 +250,21 @@ files, or identity mismatches are errors; they never silently authorize a
 replacement or download.
 
 A verified final artifact succeeds without opening the parts directory or
-staging path and without contacting any mirror. The receipt includes
-`cache_hit=true`, zero network/copy work, and `local_workspace_bytes=134217728`.
-This works with `--max-download-bytes 0 --max-copy-bytes 0`, including when the
-original parts have been removed. Cache hits still require the
+staging path and without contacting any artifact mirror. The receipt includes
+`cache_hit=true`, zero copy work, and `local_workspace_bytes=134217728`.
+With a local manifest this also means zero network work and supports
+`--max-download-bytes 0 --max-copy-bytes 0`, including when the original
+parts have been removed. With an HTTPS manifest, the authenticated manifest
+transfer is counted even on a cache hit. Cache hits still require the
 `asupersync-runtime` feature for the real process ledger.
 
-When the final path is absent, acquisition completes the same verified part
-download and then invokes local reconstruction against those final part files.
+When the final path is absent, the same owned acquisition operation downloads
+the verified parts and reconstructs against those final part files using the
+already authenticated manifest.
 The receipt includes `cache_hit=false`. Network failure never enters
 reconstruction; reconstruction keeps the forensic/resume semantics of
-`models reconstruct`. Both paths retain the local workspace charge through
-receipt publication. That charge models bounded metadata representations and
+`models reconstruct`. Both paths retain the local and transport workspace charges through
+artifact verification and publication. That charge models bounded metadata representations and
 streaming scratch; it is neither a 128 MiB allocation nor an exhaustive RSS cap.
 
 `--no-resume` disables reuse of both network partials and a pre-existing
@@ -217,16 +272,16 @@ reconstruction staging file. Otherwise, reconstruction resumes only when the
 named staging file already exists; a fresh invocation uses create-new semantics.
 This option does not disable reuse of a completely verified final artifact.
 The network and reconstruction byte ceilings remain independent:
-`--max-download-bytes` bounds newly received bytes and `--max-copy-bytes`
-bounds newly appended reconstruction bytes.
+`--max-download-bytes` bounds newly received manifest and artifact body
+bytes, while `--max-copy-bytes` bounds newly appended reconstruction bytes.
 
 `--network-reserve-mib` (default 16) creates an explicit process-ledger
 reservation for HTTP/TLS/DNS/body bookkeeping. `--max-download-bytes` bounds
 new network bytes for resumable invocations. `--no-resume` refuses an
 existing partial file instead of extending it. `--request-timeout-seconds`
 and `--max-redirects` are finite per-mirror controls. For `models acquire`, the
-network reservation is additional to the 128 MiB local workspace; a cache hit
-needs only the local reservation. An insufficient local memory ceiling is
+network reservation is additional to the 128 MiB local workspace, including
+cache hits in either acquisition mode. An insufficient local memory ceiling is
 refused before opening the manifest or artifact, with exit category 9.
 
 Both commands accept `--timeout-seconds` (default 3600, minimum 1) for the
@@ -273,7 +328,7 @@ promise free disk space.
 `--direct` rejects `--parts-dir` and `--max-copy-bytes` before IO. Without
 `--direct`, the existing parts directory requirement and independent
 download/copy limits remain. The direct mode uses `--max-download-bytes` for
-newly received body bytes across every part and mirror attempt. Discarded
+newly received manifest and artifact body bytes across every part and mirror attempt. Discarded
 failed-mirror bytes still spend that allowance. A successful partial range
 retains its bytes when the enclosing allowance is exhausted, returns exit
 category **5**, and can be resumed by repeating the command. Ordinary complete
@@ -299,19 +354,22 @@ it is likewise preserved before the part restarts. `--no-resume` refuses any
 existing staging file. Oversized staging, symlinks, and observed pathname
 replacement are refused.
 
-A complete staging artifact can finish with `--max-download-bytes 0` and
-without the original release parts. Before creating the final name, the
+With a local manifest, a complete staging artifact can finish with
+`--max-download-bytes 0` and without the original release parts. An HTTPS
+manifest still consumes its separately reported bytes from the same allowance. Before creating the final name, the
 shared publication boundary syncs staging, rehashes its entire length,
 checks the manifest's whole-artifact SHA-256, and validates the checked
 container and all manifest-bound semantic identities. An already existing
 final artifact is independently verified first and succeeds as a cache hit
-without touching staging or contacting mirrors. An invalid existing final
-file is never replaced.
+without touching staging or contacting artifact mirrors. An invalid existing
+final file is never replaced.
 
 The direct receipt includes `mode=direct`, `cache_hit`, `resumed_bytes`,
-`network_downloaded_bytes`, and `retained_new_bytes`. The last two differ when
-failed mirrors consumed bytes that were rolled back. A cache hit reports zero
-for all three byte counters. Direct mode admits both the 128 MiB local
+`network_downloaded_bytes`, `manifest_downloaded_bytes`, and
+`retained_new_bytes`. Network bytes include manifest transfer and failed
+artifact attempts; retained bytes count the newly retained artifact bytes.
+A cache hit reports zero resumed and retained artifact bytes, with only the
+manifest transfer contributing network bytes when the manifest is remote. Direct mode admits both the 128 MiB local
 verification workspace and the configured network reserve before any IO,
 including a cache hit; the default reserve therefore needs at least 144 MiB
 of modeled memory allowance. The reservations model bounded metadata and
@@ -320,9 +378,13 @@ cap.
 
 Library users can call
 `artifact::pull::http::direct::acquire_release_artifact` with an explicit
-`Cx`, `NetworkArtifactRequest`, and `NetworkPartsOptions`. The synchronous
-`NlpEngine::acquire_release_artifact_candidate` adapter owns those local and
-network reservations on the existing process runtime. Both return a
+`Cx`, `NetworkArtifactRequest`, and `NetworkPartsOptions`.
+`NetworkArtifactRequest.manifest` is a `ManifestSource::Local(PathBuf)` or
+`ManifestSource::Https(String)`. Its `NetworkArtifactMode` selects
+`Direct` or `Parts { parts_dir, max_new_copy_bytes }`; both modes retain
+the same authenticated manifest through the complete operation.
+The synchronous `NlpEngine::acquire_release_artifact_candidate` adapter owns
+the local and network reservations on the existing process runtime. Both return a
 `NetworkArtifactReport` with `activation_authority=false` and
 `directory_durability_confirmed=false`.
 
@@ -356,14 +418,16 @@ In particular:
 - directory durability is not claimed;
 - no model is selected or made active.
 
-The expected high-level sequence today is therefore:
+The complete candidate workflow is:
 
-1. acquire and independently pin the release manifest;
-2. call the candidate HTTPS acquisition API to populate the local parts
-   workspace;
-3. run `fnlp models reconstruct` using those exact parts;
-4. use candidate inference directly against an independently pinned artifact
-   where supported.
+1. obtain the expected manifest SHA-256 through an independently trusted channel;
+2. run `fnlp models acquire` with the explicit local or HTTPS manifest and
+   either a parts workspace or `--direct`;
+3. use candidate inference against the verified artifact where supported.
+
+`models download-parts` followed by `models reconstruct` remains an
+optional manual split when a caller deliberately retains the parts and a local
+copy of the pinned manifest.
 
 The future authoritative `fnlp pull` may compose these stages only after the
 remaining G0 network and model-root authority gates close.

@@ -1,4 +1,4 @@
-//! Acquire an explicit candidate artifact without retaining release-part files.
+//! Acquire an explicit candidate artifact directly or through verified parts.
 //!
 //! Each response range appends directly to one caller-controlled staging file.
 //! Complete retained parts are authenticated before the first request. A
@@ -30,17 +30,17 @@ use asupersync::{CancelKind, cx::Cx, http::HttpClient};
 use sha2::{Digest, Sha256};
 
 use super::{
-    COPY_BUFFER_BYTES, NetworkPartsOptions, NetworkPullError, PullCheckpoints,
-    ResumeMirrorPasses, TransferRange, USER_AGENT,
+    COPY_BUFFER_BYTES, ManifestSource, NetworkPartsOptions, NetworkPullError, PullCheckpoints,
+    ResumeMirrorPasses, TransferRange, USER_AGENT, download_verified_parts, manifest::load_manifest,
     checkpoint, check_mutable_part, drive_attempt, exhausted_mirrors, fetch_range,
     finish_network_operation, hex_lower,
     next_range_end, quarantine_resumed_prefix, restart_part_from_boundary,
     restore_window_prefix, staging_error, validate_options,
 };
 use super::super::{
-    LocalReconstructPhase, LocalReconstructProgress, PullError,
-    check_staging_path, open_staging, read_pinned_manifest,
-    verify_and_publish_staged_artifact, verify_local_release_cache,
+    LocalReconstructOptions, LocalReconstructPhase, LocalReconstructProgress, PullError, ReconstructionPaths,
+    check_staging_path, open_staging, reconstruct_authenticated_release,
+    verify_and_publish_staged_artifact, verify_authenticated_release_cache,
 };
 use crate::{
     artifact::manifest::{ReleaseManifest, ReleasePart},
@@ -48,8 +48,15 @@ use crate::{
 };
 
 #[derive(Clone, Debug)]
+pub enum NetworkArtifactMode {
+    Direct,
+    Parts { parts_dir: PathBuf, max_new_copy_bytes: Option<u64> },
+}
+
+#[derive(Clone, Debug)]
 pub struct NetworkArtifactRequest {
-    pub manifest: PathBuf,
+    pub manifest: ManifestSource,
+    pub mode: NetworkArtifactMode,
     pub expected_release_manifest_sha256: String,
     /// Explicit caller-controlled staging file; retained after every outcome.
     pub staging_output: PathBuf,
@@ -69,8 +76,14 @@ pub struct NetworkArtifactReport {
     /// Original staging bytes retained in the valid artifact, excluding any
     /// rejected prefix preserved in quarantine (zero on a cache hit).
     pub resumed_bytes: u64,
-    /// All newly received body bytes, including discarded mirror attempts.
+    /// Body bytes received for the HTTPS manifest, or zero for a local source.
+    pub manifest_downloaded_bytes: u64,
+    /// All manifest and artifact body bytes, including discarded attempts.
     pub downloaded_bytes: u64,
+    /// Fully verified part bytes reused from the parts workspace; zero in direct mode.
+    pub reused_part_bytes: u64,
+    /// Bytes copied from parts into staging; zero in direct mode or on a cache hit.
+    pub copied_bytes: u64,
     /// Newly appended artifact bytes, excluding discarded mirror attempts.
     pub retained_new_bytes: u64,
     pub output: PathBuf,
@@ -79,13 +92,14 @@ pub struct NetworkArtifactReport {
     pub activation_authority: bool,
 }
 
-/// Stream verified release parts into one explicit staging artifact.
+/// Acquire one explicit artifact with direct streaming or a parts workspace.
 ///
-/// No parts directory is read or created. `options.resume` permits an existing
-/// regular staging file; a missing staging path always uses create-new. Final
-/// cache verification precedes staging and network access, including when
-/// resume is disabled or the new-byte allowance is zero. The network allowance
-/// and per-mirror timeout have exactly the existing part transport semantics.
+/// Authenticate the local or HTTPS manifest once, then reuse that immutable
+/// authority for cache verification, every transfer and final reconstruction.
+/// Direct mode reads no parts directory. A missing staging path uses create-new;
+/// `options.resume` permits an existing regular stage in either mode. A fully
+/// verified artifact is reused before parts or staging IO. HTTPS cache hits
+/// still fetch the manifest and charge its bytes to the same network allowance.
 ///
 /// The caller must admit local verification and network workspace before this
 /// call. `NlpEngine::acquire_release_artifact_candidate` supplies those modeled
@@ -114,9 +128,11 @@ async fn acquire_release_artifact_inner(
     validate_options(options)?;
     checkpoint(cx, None)?;
     validate_request(request)?;
-    let cached = verify_local_release_cache(
-        &request.manifest, &request.expected_release_manifest_sha256,
-        &request.output, |_| local_cancellation(cx),
+    let mut manifest_downloaded_bytes = 0;
+    let manifest = load_manifest(cx, &request.manifest, &request.expected_release_manifest_sha256,
+        options, &mut manifest_downloaded_bytes).await?;
+    let cached = verify_authenticated_release_cache(
+        &manifest, &request.expected_release_manifest_sha256, &request.output, |_| local_cancellation(cx),
     ).map_err(local_error)?;
     if let Some(cached) = cached {
         checkpoint(cx, None)?;
@@ -128,7 +144,10 @@ async fn acquire_release_artifact_inner(
             part_count: cached.part_count,
             cache_hit: true,
             resumed_bytes: 0,
-            downloaded_bytes: 0,
+            manifest_downloaded_bytes,
+            downloaded_bytes: manifest_downloaded_bytes,
+            reused_part_bytes: 0,
+            copied_bytes: 0,
             retained_new_bytes: 0,
             output: request.output.clone(),
             staging_output: request.staging_output.clone(),
@@ -137,11 +156,10 @@ async fn acquire_release_artifact_inner(
         });
     }
 
-    // Authenticate again rather than allowing a changed local manifest to
-    // change the transfer authority between cache inspection and staging.
-    let manifest = read_pinned_manifest(
-        &request.manifest, &request.expected_release_manifest_sha256,
-    )?;
+    if let NetworkArtifactMode::Parts { parts_dir, max_new_copy_bytes } = &request.mode {
+        return acquire_from_parts(cx, request, &manifest, options, manifest_downloaded_bytes,
+            parts_dir, *max_new_copy_bytes).await;
+    }
     checkpoint(cx, None)?;
     let retained = match fs::symlink_metadata(&request.staging_output) {
         Ok(_) => options.resume,
@@ -157,12 +175,12 @@ async fn acquire_release_artifact_inner(
     check_staging_path(&staging, &request.staging_output, staging_len)?;
     let prefix = authenticate_prefix(
         &mut staging, (&request.staging_output, &request.output), &manifest, staging_len,
-        options.max_new_bytes,
+        remaining_artifact_allowance(options.max_new_bytes, manifest_downloaded_bytes)?,
         &mut |part| checkpoint(cx, part),
     )?;
     let mut resumed_bytes = prefix.retained_bytes;
     check_staging_path(&staging, &request.staging_output, resumed_bytes)?;
-    let mut downloaded_bytes = 0_u64;
+    let mut downloaded_bytes = manifest_downloaded_bytes;
     if prefix.complete_parts < manifest.parts.len() {
         let max_part = manifest.parts.iter().map(|part| part.bytes).max().unwrap_or(1);
         // The pinned streaming transport separately caps frames/buffering;
@@ -300,7 +318,10 @@ async fn acquire_release_artifact_inner(
         part_count: manifest.parts.len(),
         cache_hit: false,
         resumed_bytes,
+        manifest_downloaded_bytes,
         downloaded_bytes,
+        reused_part_bytes: 0,
+        copied_bytes: 0,
         retained_new_bytes,
         output: request.output.clone(),
         staging_output: request.staging_output.clone(),
@@ -309,22 +330,81 @@ async fn acquire_release_artifact_inner(
     })
 }
 
+async fn acquire_from_parts(
+    cx: &PullCheckpoints<'_>,
+    request: &NetworkArtifactRequest,
+    manifest: &ReleaseManifest,
+    options: NetworkPartsOptions,
+    manifest_downloaded_bytes: u64,
+    parts_dir: &Path,
+    max_new_copy_bytes: Option<u64>,
+) -> Result<NetworkArtifactReport, NetworkPullError> {
+    let network = download_verified_parts(cx, manifest, &request.expected_release_manifest_sha256,
+        parts_dir, options, manifest_downloaded_bytes).await?;
+    checkpoint(cx, None)?;
+    let resume = match fs::symlink_metadata(&request.staging_output) {
+        Ok(_) => options.resume,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(PullError::Publish {
+            operation: "inspect reconstruction staging", detail: error.to_string(),
+        }.into()),
+    };
+    let reconstructed = reconstruct_authenticated_release(
+        ReconstructionPaths { parts_dir, staging_output: &request.staging_output, output: &request.output },
+        &request.expected_release_manifest_sha256, manifest,
+        &LocalReconstructOptions { resume, max_new_bytes: max_new_copy_bytes },
+        |_| local_cancellation(cx),
+    ).map_err(local_error)?;
+    checkpoint(cx, None)?;
+    Ok(NetworkArtifactReport {
+        release_manifest_sha256: reconstructed.release_manifest_sha256,
+        artifact_sha256: reconstructed.artifact_sha256,
+        logical_model_sha256: reconstructed.logical_model_sha256,
+        artifact_bytes: reconstructed.artifact_bytes,
+        part_count: reconstructed.part_count,
+        cache_hit: false,
+        resumed_bytes: reconstructed.resumed_bytes,
+        manifest_downloaded_bytes,
+        downloaded_bytes: network.downloaded_bytes,
+        reused_part_bytes: network.reused_bytes,
+        copied_bytes: reconstructed.copied_bytes,
+        retained_new_bytes: reconstructed.copied_bytes,
+        output: reconstructed.output,
+        staging_output: reconstructed.staging_output,
+        directory_durability_confirmed: false,
+        activation_authority: false,
+    })
+}
+
 fn validate_request(request: &NetworkArtifactRequest) -> Result<(), NetworkPullError> {
-    if request.manifest.as_os_str().is_empty() || request.staging_output.as_os_str().is_empty()
-        || request.output.as_os_str().is_empty() || request.manifest.file_name().is_none()
+    request.manifest.validate()?;
+    if request.staging_output.as_os_str().is_empty() || request.output.as_os_str().is_empty()
         || request.staging_output.file_name().is_none() || request.output.file_name().is_none()
     {
-        return Err(NetworkPullError::InvalidOptions("manifest, staging and output must be explicit file paths"));
+        return Err(NetworkPullError::InvalidOptions("staging and output must be explicit file paths"));
     }
-    if request.staging_output == request.output || request.staging_output == request.manifest
-        || request.output == request.manifest
+    if request.staging_output == request.output || request.manifest.local_path()
+        .is_some_and(|path| path == request.staging_output.as_path() || path == request.output.as_path())
     {
         return Err(NetworkPullError::InvalidOptions("manifest, staging and output paths must be distinct"));
     }
     if request.staging_output.parent() != request.output.parent() {
         return Err(NetworkPullError::InvalidOptions("staging and output must have the same parent directory"));
     }
+    if let NetworkArtifactMode::Parts { parts_dir, .. } = &request.mode {
+        if parts_dir.as_os_str().is_empty() {
+            return Err(NetworkPullError::InvalidOptions("parts_dir must be explicit"));
+        }
+    }
     Ok(())
+}
+
+fn remaining_artifact_allowance(limit: Option<u64>, manifest_bytes: u64)
+    -> Result<Option<u64>, NetworkPullError> {
+    limit.map(|limit| limit.checked_sub(manifest_bytes)
+        .ok_or(NetworkPullError::ManifestDownloadBudgetExceeded {
+            limit, downloaded_bytes: manifest_bytes,
+        })).transpose()
 }
 
 struct RetainedPrefix {
