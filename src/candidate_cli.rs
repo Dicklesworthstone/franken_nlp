@@ -38,6 +38,8 @@ mod sentiment_map;
 mod classify_map;
 mod scored_batch;
 mod scored_cohort;
+mod finite_records;
+mod structured_cohort;
 mod scored_documents;
 mod extract;
 mod semantic;
@@ -161,6 +163,7 @@ pub(crate) enum CandidateCommand {
     Batch(batch::BatchCommand),
     ScoreBatch(scored_batch::ScoreBatchCommand),
     ScoreCohort(scored_cohort::ScoreCohortCommand),
+    StructuredCohort(structured_cohort::StructuredCohortCommand),
     DocumentCorpus(scored_documents::DocumentCorpusCommand),
     Job(jobs::JobCommand),
     ScoreJob(jobs::scored::ScoreJobCommand),
@@ -191,6 +194,7 @@ pub(crate) fn definition() -> clap::Command {
         .subcommand(batch::definition())
         .subcommand(scored_batch::definition())
         .subcommand(scored_cohort::definition())
+        .subcommand(structured_cohort::definition())
         .subcommands(scored_documents::definitions())
         .subcommand(extract::definition())
         .subcommand(semantic::one_off_definition())
@@ -314,6 +318,9 @@ impl CandidateCommand {
         }
         if name == "score-cohort" {
             return scored_cohort::ScoreCohortCommand::from_matches(matches).map(Self::ScoreCohort);
+        }
+        if name == "structured-cohort" {
+            return structured_cohort::StructuredCohortCommand::from_matches(matches).map(Self::StructuredCohort);
         }
         if name == "score-batch" {
             return scored_batch::ScoreBatchCommand::from_matches(matches).map(Self::ScoreBatch);
@@ -446,6 +453,7 @@ impl CandidateCommand {
             Self::Source(command) => return command.execute(input, output),
             Self::Scored(command) => return command.execute(input, output),
             Self::ScoreCohort(command) => return command.execute(input, output),
+            Self::StructuredCohort(command) => return command.execute(input, output),
             Self::SentimentMap(command) => return command.execute(input, output),
             Self::ClassifyMap(command) => return command.execute(input, output),
             Self::Extract(command) => return command.execute(input, output),

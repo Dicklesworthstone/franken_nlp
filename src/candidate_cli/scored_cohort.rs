@@ -188,36 +188,12 @@ pub(super) fn read_records(command: &ScoreCohortCommand, input: &mut impl BufRea
 }
 fn read_population<A: DeserializeOwned>(command: &ScoreCohortCommand, input: &mut impl BufRead,
     check: &impl Fn() -> Result<(), CandidateError>) -> Result<(Vec<BatchDocument<A>>, u64), CandidateError> {
-    let mut records: Vec<BatchDocument<A>> = Vec::new();
-    records.try_reserve_exact(command.max_documents).map_err(|_| CandidateError::Memory)?;
-    let mut total = 0_u64;
-    loop {
-        check()?;
-        let next = text_batch::read_line(input, command.max_line_bytes, &mut total, command.max_total_input_bytes);
-        check()?;
-        let Some(line) = next? else { break; };
-        if line.trim().is_empty() { continue; }
-        if records.len() == command.max_documents { return Err(CandidateError::Input); }
-        let parsed = parse_record(&line, command.max_line_bytes, command.host.max_input_bytes);
-        check()?;
-        let record: BatchDocument<A> = parsed?;
-        if records.iter().any(|prior| prior.id == record.id) { return Err(CandidateError::Input); }
-        records.push(record);
-    }
-    if records.is_empty() { return Err(CandidateError::Input); }
-    Ok((records, total))
+    super::finite_records::read(super::finite_records::Bounds {
+        max_documents: command.max_documents, max_line_bytes: command.max_line_bytes,
+        max_total_input_bytes: command.max_total_input_bytes, max_source_bytes: command.host.max_input_bytes,
+    }, input, check)
 }
-fn parse_record<A: DeserializeOwned>(line: &str, wire_cap: usize, source_cap: usize)
-    -> Result<BatchDocument<A>, CandidateError> {
-    if line.len() > wire_cap { return Err(CandidateError::Input); }
-    let value = canonjson::parse_str_with_limits(line, canonjson::ParseLimits {
-        max_depth: 16, max_string_bytes: wire_cap,
-    }).map_err(|_| CandidateError::Input)?;
-    let record: BatchDocument<A> = serde_json::from_value(value).map_err(|_| CandidateError::Input)?;
-    if record.id.is_empty() || record.id.len() > 128 || record.id.chars().any(char::is_control)
-        || record.text.len() > source_cap { return Err(CandidateError::Input); }
-    Ok(record)
-}
+
 fn product(value: u64, count: u64) -> Result<u64, CandidateError> {
     value.checked_mul(count).ok_or(CandidateError::Arguments)
 }

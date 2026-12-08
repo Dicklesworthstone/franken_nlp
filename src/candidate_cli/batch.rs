@@ -9,7 +9,9 @@ use crate::{
 };
 use source::{Kind, SourceHostArgs};
 mod writer;
-mod extraction;
+pub(in crate::candidate_cli) mod extraction;
+#[cfg(feature = "asupersync-runtime")]
+pub(in crate::candidate_cli) use extraction::validate_extract_record;
 pub(in crate::candidate_cli) mod document;
 pub(super) use writer::CandidateWriter;
 #[cfg(test)] mod tests;
@@ -213,58 +215,7 @@ impl BatchCommand {
     }
     pub(super) fn load_defaults(&self, text: Option<&str>, ceiling: TaskBudget)
         -> Result<Option<SourceBatchArgs>, CandidateError> {
-        let defaults = match text {
-            Some(text) => {
-                if text.len() > MAX_SOURCE_ARGUMENT_BYTES { return Err(CandidateError::Input); }
-                let value = canonjson::parse_str_with_limits(text, canonjson::ParseLimits {
-                    max_depth: 16, max_string_bytes: MAX_SOURCE_ARGUMENT_BYTES,
-                }).map_err(|_| CandidateError::Input)?;
-                Some(serde_json::from_value::<SourceBatchArgs>(value).map_err(|_| CandidateError::Input)?)
-            }
-            None => match self.kind()? {
-                Kind::Ner => Some(SourceBatchArgs::Ner { options: NerOptions::default(), budget: ceiling }),
-                Kind::Keyphrases => Some(SourceBatchArgs::Keyphrases { options: KeyphraseOptions::default(), budget: ceiling }),
-                Kind::Summarize => Some(SourceBatchArgs::Summarize { options: SummaryOptions::default(), budget: ceiling }),
-                Kind::Answer => None, // Never invent or recycle another document's QA evidence.
-            },
-        };
-        if let Some(defaults) = &defaults { self.validate_defaults(defaults, ceiling)?; }
-        Ok(defaults)
-    }
-    fn validate_defaults(&self, defaults: &SourceBatchArgs, ceiling: TaskBudget) -> Result<(), CandidateError> {
-        let (kind, budget) = match defaults {
-            SourceBatchArgs::Ner { options, budget } => {
-                options.schema_source().map_err(|_| CandidateError::Planning)?; (Kind::Ner, budget)
-            }
-            SourceBatchArgs::Keyphrases { options, budget } => {
-                options.schema_source().map_err(|_| CandidateError::Planning)?; (Kind::Keyphrases, budget)
-            }
-            SourceBatchArgs::Summarize { options, budget } => {
-                options.schema_source().map_err(|_| CandidateError::Planning)?; (Kind::Summarize, budget)
-            }
-            SourceBatchArgs::Answer { passages, options, budget } => {
-                options.schema_source().map_err(|_| CandidateError::Planning)?;
-                if passages.is_empty() || passages.len() > source::MAX_PASSAGES { return Err(CandidateError::Input); }
-                let mut ids = std::collections::BTreeSet::new();
-                let mut bytes = 0_usize;
-                for passage in passages {
-                    if passage.id.is_empty() || passage.id.len() > 128 || passage.id.chars().any(char::is_control)
-                        || !ids.insert(passage.id.as_str()) { return Err(CandidateError::Input); }
-                    bytes = bytes.checked_add(passage.id.len()).and_then(|n| n.checked_add(passage.text.len()))
-                        .filter(|&n| n <= self.host.max_input_bytes).ok_or(CandidateError::Input)?;
-                }
-                (Kind::Answer, budget)
-            }
-        };
-        budget.validate().map_err(|_| CandidateError::Planning)?;
-        // Native KV is allocated for the fixed whole context. Smaller default
-        // KV authority cannot cover that storage even for a short document.
-        if kind != self.kind()? || budget.max_input_tokens > ceiling.max_input_tokens
-            || budget.max_output_tokens > ceiling.max_output_tokens || budget.max_output_bytes > ceiling.max_output_bytes
-            || budget.max_grammar_states > ceiling.max_grammar_states || budget.max_kv_bytes != ceiling.max_kv_bytes {
-            return Err(CandidateError::Planning);
-        }
-        Ok(())
+        parse_source_defaults(self.kind()?, &self.host, text, ceiling)
     }
     pub(super) fn run_owned<R: Read + Send + 'static, W: Write + Send + 'static>(self,
         input: R, output: W, diagnostics: &mut impl Write) -> ExitCode {
@@ -284,6 +235,79 @@ impl BatchCommand {
         #[cfg(not(feature = "asupersync-runtime"))]
         { let _ = (self, args, limits, envelope, input, output); Err(CandidateError::Unavailable) }
     }
+}
+
+/// Exact source-task defaults shared by streaming and finite collection routes.
+pub(in crate::candidate_cli) fn parse_source_defaults(kind: Kind, host: &SourceHostArgs,
+    text: Option<&str>, ceiling: TaskBudget) -> Result<Option<SourceBatchArgs>, CandidateError> {
+    let defaults = match text {
+        Some(text) => {
+            if text.len() > MAX_SOURCE_ARGUMENT_BYTES { return Err(CandidateError::Input); }
+            let value = canonjson::parse_str_with_limits(text, canonjson::ParseLimits {
+                max_depth: 16, max_string_bytes: MAX_SOURCE_ARGUMENT_BYTES,
+            }).map_err(|_| CandidateError::Input)?;
+            Some(serde_json::from_value::<SourceBatchArgs>(value).map_err(|_| CandidateError::Input)?)
+        }
+        None => match kind {
+            Kind::Ner => Some(SourceBatchArgs::Ner { options: NerOptions::default(), budget: ceiling }),
+            Kind::Keyphrases => Some(SourceBatchArgs::Keyphrases { options: KeyphraseOptions::default(), budget: ceiling }),
+            Kind::Summarize => Some(SourceBatchArgs::Summarize { options: SummaryOptions::default(), budget: ceiling }),
+            Kind::Answer => None, // Never invent or recycle another document's QA evidence.
+        },
+    };
+    if let Some(defaults) = &defaults { validate_source_defaults(kind, host, defaults, ceiling)?; }
+    Ok(defaults)
+}
+
+pub(in crate::candidate_cli) fn validate_source_defaults(kind: Kind, host: &SourceHostArgs,
+    defaults: &SourceBatchArgs, ceiling: TaskBudget) -> Result<(), CandidateError> {
+    validate_source_args(kind, host, defaults, ceiling, true)
+}
+
+/// An explicit record may lower its own KV authority. The sealed native plan
+/// must subsequently fit that exact grant; this check never widens the record.
+pub(in crate::candidate_cli) fn validate_source_record(kind: Kind, host: &SourceHostArgs,
+    args: &SourceBatchArgs, ceiling: TaskBudget) -> Result<(), CandidateError> {
+    validate_source_args(kind, host, args, ceiling, false)
+}
+
+fn validate_source_args(kind: Kind, host: &SourceHostArgs, defaults: &SourceBatchArgs,
+    ceiling: TaskBudget, exact_kv: bool) -> Result<(), CandidateError> {
+    let (actual_kind, budget) = match defaults {
+        SourceBatchArgs::Ner { options, budget } => {
+            options.schema_source().map_err(|_| CandidateError::Planning)?; (Kind::Ner, budget)
+        }
+        SourceBatchArgs::Keyphrases { options, budget } => {
+            options.schema_source().map_err(|_| CandidateError::Planning)?; (Kind::Keyphrases, budget)
+        }
+        SourceBatchArgs::Summarize { options, budget } => {
+            options.schema_source().map_err(|_| CandidateError::Planning)?; (Kind::Summarize, budget)
+        }
+        SourceBatchArgs::Answer { passages, options, budget } => {
+            options.schema_source().map_err(|_| CandidateError::Planning)?;
+            if passages.is_empty() || passages.len() > source::MAX_PASSAGES { return Err(CandidateError::Input); }
+            let mut ids = std::collections::BTreeSet::new();
+            let mut bytes = 0_usize;
+            for passage in passages {
+                if passage.id.is_empty() || passage.id.len() > 128 || passage.id.chars().any(char::is_control)
+                    || !ids.insert(passage.id.as_str()) { return Err(CandidateError::Input); }
+                bytes = bytes.checked_add(passage.id.len()).and_then(|n| n.checked_add(passage.text.len()))
+                    .filter(|&n| n <= host.max_input_bytes).ok_or(CandidateError::Input)?;
+            }
+            (Kind::Answer, budget)
+        }
+    };
+    budget.validate().map_err(|_| CandidateError::Planning)?;
+    // Shared defaults retain the fixed-context contract. A finite explicit
+    // record may shrink KV; exact compiled-context admission remains required.
+    let invalid_kv = if exact_kv { budget.max_kv_bytes != ceiling.max_kv_bytes }
+        else { budget.max_kv_bytes > ceiling.max_kv_bytes };
+    if actual_kind != kind || budget.max_input_tokens > ceiling.max_input_tokens
+        || budget.max_output_tokens > ceiling.max_output_tokens || budget.max_output_bytes > ceiling.max_output_bytes
+        || budget.max_grammar_states > ceiling.max_grammar_states || invalid_kv {
+        return Err(CandidateError::Planning);
+    }
+    Ok(())
 }
 
 fn scale_work(mut work: Int8Work, count: u64) -> Result<Int8Work, CandidateError> {

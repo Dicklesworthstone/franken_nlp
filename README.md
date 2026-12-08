@@ -1401,6 +1401,23 @@ Byte fallback and bounded SafeBPE are supported. See the
 [finite INT8 scoring-cohort guide](docs/candidate-int8-score-cohort.md) for
 commands, defaults, complete-result semantics and resource controls.
 
+### Finite structured-cohort CLI
+
+`fnlp candidate structured-cohort --task extract|ner|keyphrases|summarize|answer`
+exposes complete schema/source requests through one native INT8 cohort.
+Required `--max-documents` bounds 1 through 64 original documents; exact
+schemas, source bytes, per-record budgets, grammars and finalizers remain
+bound to each request. Shared defaults and complete per-record overrides use
+the existing batch argument schemas.
+
+The command accepts bounded ordered NDJSON through EOF and publishes one
+complete result after all members succeed. All five native work ceilings
+cover the whole population. Simultaneous KV, every retained source/grammar
+graph, original results, output staging and optional persistent worker rows
+are admitted before weight materialization. Byte fallback and bounded SafeBPE
+are supported. See the [finite INT8 structured-cohort guide](docs/candidate-int8-structured-cohort.md)
+for schema extraction, source tasks, passage QA and complete-result semantics.
+
 ## Implemented candidate INT8 complete-source faithfulness chunk cohorts
 
 `fnlp candidate faithfulness-map` can explicitly share native projections

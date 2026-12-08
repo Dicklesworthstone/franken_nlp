@@ -1,5 +1,6 @@
 //! Source tasks on the existing hosted INT8 path, with one end-to-end deadline.
 use super::*;
+pub(in crate::candidate_cli) mod cohort;
 use std::{path::PathBuf, sync::{Arc, Mutex}};
 use crate::{CommittedMemory,
     hosted::{HostedError, ResidentInt8, SourceLimits},
