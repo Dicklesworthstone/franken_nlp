@@ -517,4 +517,5 @@ fn check_model_identity(model: &ArtifactIdentity, identity: &ExecutionIdentity) 
 #[cfg(test)] mod tests;
 mod prefill;
 mod cohort;
-pub use cohort::ChatCohortLimits;
+pub use cohort::{ChatCohortLimits, Int8StructuredCohortBounds, Int8StructuredCohortRequirements};
+pub(crate) use cohort::{int8_extract_cohort_requirements, int8_source_cohort_requirements};

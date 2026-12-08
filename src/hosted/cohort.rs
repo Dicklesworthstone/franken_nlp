@@ -247,3 +247,5 @@ fn build_input(prepared: Vec<PreparedInt8Chat>, limits: ChatCohortLimits) -> Res
 #[cfg(test)] mod tests;
 mod refill;
 mod structured;
+pub use structured::{Int8StructuredCohortBounds, Int8StructuredCohortRequirements};
+pub(crate) use structured::{int8_extract_cohort_requirements, int8_source_cohort_requirements};
