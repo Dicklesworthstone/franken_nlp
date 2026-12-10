@@ -134,7 +134,8 @@ impl ExtractionArgs {
     pub(in crate::candidate_cli) fn check_schedule_memory(&self, command: &MapCommand, args: &CandidateArgs, limits: Limits)
         -> Result<(), CandidateError> {
         let object_bytes = self.object_workspace_bytes(command)?;
-        if limits.compute.threads == 1 && self.prefill()?.is_none() && object_bytes == 0 { return Ok(()); }
+        if limits.compute.threads == 1 && self.prefill()?.is_none() && object_bytes == 0
+            && command.cohort_chunks.is_none() { return Ok(()); }
         if self.schedule_peak_bytes(command, args, limits)? > limits.memory_bytes {
             return Err(CandidateError::Arguments);
         }
@@ -142,9 +143,15 @@ impl ExtractionArgs {
     }
     pub(in crate::candidate_cli) fn schedule_peak_bytes(&self, command: &MapCommand, args: &CandidateArgs, limits: Limits)
         -> Result<u64, CandidateError> {
-        let native = Int8MemoryRequirement::for_context(args.context_tokens).map_err(|_| CandidateError::Arguments)?;
+        let cohort = command.cohort_requirements(limits)?;
+        let native = match cohort {
+            Some(required) => required.native,
+            None => Int8MemoryRequirement::for_context(args.context_tokens).map_err(|_| CandidateError::Arguments)?,
+        };
         let storage = command.schedule_storage(limits)?;
-        let base = compute::request_peak_bytes(limits, native, command.max_map_result_bytes as u64,
+        let result_bytes = (command.max_map_result_bytes as u64)
+            .checked_add(if cohort.is_some() { 4096 } else { 0 }).ok_or(CandidateError::Arguments)?;
+        let base = compute::request_peak_bytes(limits, native, result_bytes,
             storage.output_tokens, 0, limits.preparation_bytes)?;
         let extra = self.prefill()?.map(Int8PrefillLimits::validate).transpose()
             .map_err(|_| CandidateError::Arguments)?.unwrap_or(0);
@@ -162,7 +169,8 @@ impl ExtractionArgs {
         // the host independently reserves its own schema/reducer peak through
         // physical drain. Admit both before either source or schema is read.
         let object = self.object_workspace_bytes(command)?.checked_mul(2).ok_or(CandidateError::Arguments)?;
-        [base, extra, object, storage.reduction_bytes, storage.question_bytes, fields, spans,
+        [base, extra, cohort.map_or(0, |required| required.workspace_bytes),
+            object, storage.reduction_bytes, storage.question_bytes, fields, spans,
             (args.max_input_bytes as u64).checked_mul(4).ok_or(CandidateError::Arguments)?,
             2 * schema::SCHEMA_BYTES as u64, encoding]
             .into_iter().try_fold(0_u64, |sum, bytes| sum.checked_add(bytes))

@@ -60,7 +60,7 @@ counts and can shrink chunks geometrically. It preserves every source byte,
 Unicode scalar boundaries and CRLF pairs. Boundaries are not promised to be
 linguistic sentences or the longest possible fitting chunks.
 
-Before weights are materialized, the CLI makes a bounded partition/counting
+In the default schedule, before weights are materialized, the CLI makes a bounded partition/counting
 pass over the real document, computes all five native work counters, and checks
 the complete mask allowance. That temporary metadata plan is dropped. The host
 then independently rebuilds the deterministic partition and compiles all actual
@@ -68,6 +68,87 @@ source-bound grammars before the first native forward. Full source-grammar
 compilation is therefore pre-inference, not pre-weight-loading. Completed work,
 chunk counts and whole-source coordinates must agree with the CLI preflight.
 No second model, alternate tokenizer or inference retry is introduced.
+
+## Native INT8 chunk cohorts
+
+Add `--cohort-chunks N` for extraction, NER, keyphrases or cited summaries.
+This explicitly schedules up to N independent chunks through shared native
+layers. N must be 1 through 64 and no greater than `--max-chunks`; a ragged
+final window uses only its actual rows. Width 1 selects the same explicit
+selected-row cohort path with one chunk per window. Omitting the option keeps
+the default map behavior.
+
+```sh
+fnlp candidate map report.txt --task ner --reduce-entities \
+  --model ./model.fnlpq --memory-mib "$MEMORY_MIB" \
+  --cohort-chunks 4 --compute-threads 4
+
+fnlp candidate map document.txt --task extract --schema schema.json \
+  --model ./model.fnlpq --memory-mib "$MEMORY_MIB" \
+  --cohort-chunks 3 --input-encoding safe-bpe-v1
+
+fnlp candidate map report.txt --task summarize \
+  --model ./model.fnlpq --memory-mib "$MEMORY_MIB" --cohort-chunks 4
+```
+
+Set `MEMORY_MIB` to an explicit allowance that fits the host and the complete
+modeled request peak. Multiple simultaneous contexts and their retained
+results require more memory than a single serial chunk. The CLI checks the
+declared native/window, worker, preparation, reduction and output peak before
+opening private source, options, schema or model files.
+
+The cohort route compiles every actual schema/source plan and preflights all
+future windows before weight materialization. It applies the exact selected
+projection strategy before summing whole-document work. The same retained
+planner then reconstructs the plans inside the host under the original
+tokenizer ledger. Both plans and the completed result remain bound to the
+original document, task, schema, ceilings and physical schedule.
+
+`--max-selected-rows R` requires `--cohort-chunks`. Its domain is 1 through
+166144, with default 166144. It bounds the complete set of legal token rows at
+each decoding step. If that set is larger than R, the entire document fails;
+the route never prunes a legal candidate. A lower cap can reduce the reserved
+head-projection work, but cannot discount causal KV, native scratch, retained
+outputs or worker storage. All five complete-document work caps still apply.
+
+`--compute-threads` independently chooses the coordinator plus persistent
+workers. The same fixed team spans all windows. `--input-encoding safe-bpe-v1`
+and extraction `--source-membership` remain available; all exact schemas,
+original UTF-8 source coordinates and independent finalizers are retained.
+Compact sizing probes, initial preflight and hosted replanning spend from one
+nonrenewable operation ledger.
+
+| Combination | Cohort behavior |
+| --- | --- |
+| `--task extract --schema FILE` | Ordered independent exact-schema JSON strings |
+| `--task ner` | Ordered independent entity results and original evidence |
+| `--task ner --reduce-entities` | Existing exact surface/type union after complete cohort verification |
+| `--task keyphrases` | Independent per-chunk phrase rankings |
+| `--task summarize` | Independent cited chunk summaries |
+| `--prefill-rows` | Rejected as an incompatible schedule |
+| `--task answer`, `--reconcile-object`, `--reduce-keyphrases`, `--reduce-summary`, neural synthesis | Rejected before private IO |
+
+The complete candidate response places the original semantic document under
+`output.document` and cohort/chunk counts, shared decoder steps, planned work
+and actual work under `output.cohorts`. The optional top-level `compute` and
+`input_encoding` reports retain their existing meanings. Extraction JSON
+remains an exact string, including decimal spellings and escapes. The NER
+union is derived only after verification of the original complete map.
+
+The host retains source, preparation, native/workspace and reduction owners
+until every numerical worker physically joins. Returned output and CLI
+preparation guards remain alive through complete bounded serialization,
+writing and flushing. Any failed chunk, later-window preflight refusal or
+cancellation returns no successful document; earlier typed cancellation is
+preserved when a later checkpoint reports another cause.
+
+This option belongs only to standalone `candidate map`. Existing streaming,
+corpus and retained-job commands keep their independent contracts. The
+[library guide](native-int8-structured-map-cohorts.md) covers core and hosted
+entrypoints, the separate memory quotes and private completion verification.
+Regression definitions and independent source review are present; no build,
+executable test, pinned-model parity, physical-drain or performance result is
+claimed without the controller's named `production` DSR gates.
 
 ## Bounded compact input
 
@@ -193,7 +274,8 @@ prompt/grammar storage and complete-result staging, not only one chunk.
 The default whole-map result cap is 16 MiB (`--max-map-result-bytes`), the live
 serialized-value cap is 32 MiB (`--max-live-value-bytes`), and cumulative accepted
 values are capped at 64 MiB (`--max-total-value-bytes`). These three caps have a
-64 MiB hard maximum. Candidate provenance adds at most 4096 bytes. The native
+64 MiB hard maximum. Candidate provenance adds at most 4096 bytes; the explicit
+cohort route reserves 8192 bytes for provenance plus its scheduling envelope. The native
 host separately reserves transient result/reduction storage and explicit
 `--reduction-reserve-mib` headroom, default 64 MiB. These are modeled process
 ledger commitments, not measured or operating-system-enforced RSS ceilings.

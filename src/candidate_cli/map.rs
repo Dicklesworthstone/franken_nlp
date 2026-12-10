@@ -7,6 +7,7 @@ pub(super) mod extraction;
 pub(super) mod keyphrase_reduction;
 pub(super) mod entity_reduction;
 pub(super) mod encoding;
+mod cohort;
 use serde::de::DeserializeOwned;
 use crate::{native_engine::{portable_int8::ProjectionWork, strict_int8::Int8Work},
     tasks::{BuiltInTask, mapreduce::{ChunkLimits, ExecutionLimits},
@@ -42,6 +43,10 @@ pub(crate) struct MapCommand {
     pub(super) encoding: encoding::EncodingArgs,
     #[arg(skip)]
     pub(super) compute: compute::Args,
+    #[arg(skip)]
+    pub(super) cohort_chunks: Option<usize>,
+    #[arg(skip)]
+    pub(super) max_selected_rows: Option<usize>,
     /// Complete typed options for the selected task; never prompt instructions.
     #[arg(long, value_name = "FILE")]
     pub(super) options: Option<PathBuf>,
@@ -84,6 +89,12 @@ pub(super) fn definition() -> clap::Command {
         .about("Process a long document with source-aligned, independent native chunk results")
         .long_about("Losslessly partition one UTF-8 document using the actual pinned task scaffold and source encoder, then run NER, keyphrases or cited summaries on one resident candidate model. By default output retains ordered independent chunk results and original-document coordinates; it is not a global synthesized summary, global entity census or global ranking. Add --reduce-entities with --task ner for one document-wide union of exact surface/type pairs. Each group retains original byte/scalar evidence and ambiguity from every proposing chunk. Names and aliases are not resolved, and matching text in chunks that did not propose the type adds no evidence. Add --reduce-summary with --task summarize for exact bullet/evidence union and a final document-wide ranking of existing bullets, without a neural synthesis pass. Add --reduce-keyphrases with --task keyphrases for exact phrase/evidence union and one document-wide support/rank ordering; --document-keyphrases controls final top-k, never intermediate pruning. Use --task answer --question FILE for independent passage-scoped QA with original-source citations; all differing answer texts remain visible without majority voting or a global answer. Use --task extract --schema FILE for independent exact-schema JSON strings; --source-membership adds verbatim source evidence in original coordinates. Required fields must be satisfiable in each chunk by default. Add --reconcile-object to derive partial root objects by relaxing only root required fields, then combine complementary properties into one independently validated original-schema object. Exactly equal atomic values retain all origins; conflicting values or missing final required fields refuse the complete document. Nested objects and arrays remain atomic. This explicit mode supports the same compact input, bounded prompt morsels and persistent compute team. Source verification uses the remaining original whole-document allowance; no mode repairs or invents a missing value. No mode establishes overlapping-window analysis or single-context equivalence. No partial success is published."))))
         .mut_arg("compute_threads", |arg| arg.help("Coordinator plus persistent INT8 row workers, 1..=64, for complete source maps, extraction, QA and neural summary/answer synthesis. One fixed team spans every chunk, evidence pass and hierarchy level; --prefill-rows uses that same team. Default 1 is serial. Worker, prompt and complete-document storage are admitted before private IO"))
+        .arg(clap::Arg::new("cohort_chunks").long("cohort-chunks").value_name("N")
+            .value_parser(clap::value_parser!(usize)).conflicts_with("prefill_rows")
+            .help("Execute up to N complete extraction or source chunks through shared native layers, 1..=64; supports persistent workers and compact input"))
+        .arg(clap::Arg::new("max_selected_rows").long("max-selected-rows").value_name("N")
+            .value_parser(clap::value_parser!(usize)).requires("cohort_chunks")
+            .help("Complete legal-token projection ceiling per cohort row, 1..=166144 (default 166144); exceeding it refuses, never prunes candidates"))
 }
 
 impl MapCommand {
@@ -91,6 +102,8 @@ impl MapCommand {
         let mut command = Self::from_arg_matches(matches)?;
         command.encoding.input = input_encoding::InputEncodingArgs::from_matches(matches)?;
         command.compute = compute::Args::from_matches(matches)?;
+        command.cohort_chunks = matches.try_get_one::<usize>("cohort_chunks").ok().flatten().copied();
+        command.max_selected_rows = matches.try_get_one::<usize>("max_selected_rows").ok().flatten().copied();
         Ok(command)
     }
     pub(super) fn kind(&self) -> Result<BuiltInTask, CandidateError> {
@@ -108,8 +121,12 @@ impl MapCommand {
         self.keyphrases.validate(&self.task, self.max_map_result_bytes)?;
         let (mut args, mut limits) = self.host.common(self.input.clone())?;
         let prefill = self.extraction.prefill()?;
+        self.cohort_selection()?;
         args.compute = self.compute;
-        limits.compute = self.compute.admit_prefill(prefill)?;
+        limits.compute = match self.cohort_chunks {
+            Some(rows) => self.compute.admit_cohort_rows(rows)?,
+            None => self.compute.admit_prefill(prefill)?,
+        };
         if self.host.max_input_bytes < 4 || !(1..=MAX_CHUNKS).contains(&self.max_chunks)
             || !(1..=1_000_000).contains(&self.max_tokenizer_calls)
             || self.max_chunk_bytes.is_some_and(|n| !(4..=MAX_INPUT_BYTES).contains(&n))
@@ -144,7 +161,8 @@ impl MapCommand {
         let floor = per_chunk.checked_mul(self.max_chunks as u64)
             .and_then(|n| n.checked_add(256 * MIB))
             .and_then(|n| n.checked_add(self.host.max_input_bytes as u64 * 64))
-            .and_then(|n| n.checked_add((self.max_map_result_bytes as u64 + 4096) * 2))
+            .and_then(|n| n.checked_add((self.max_map_result_bytes as u64
+                + if self.cohort_chunks.is_some() { 8192 } else { 4096 }) * 2))
             .ok_or(CandidateError::Arguments)?;
         let floor = floor.checked_add(encoding.map(|limits| limits.workspace_bytes()).transpose()?.unwrap_or(0))
             .ok_or(CandidateError::Arguments)?;
@@ -205,7 +223,7 @@ impl MapCommand {
     }
     pub(super) fn mapping_limits(&self, chunks: ChunkLimits) -> Int8SourceMapLimits {
         Int8SourceMapLimits { chunks,
-            reduction: ExecutionLimits { map_batch_chunks: 1, reduce_fan_in: 8,
+            reduction: ExecutionLimits { map_batch_chunks: self.cohort_chunks.unwrap_or(1), reduce_fan_in: 8,
                 max_reduction_levels: 8, max_task_calls: 1024,
                 max_value_bytes: self.max_map_result_bytes, max_live_value_bytes: self.max_live_value_bytes,
                 max_total_value_bytes: self.max_total_value_bytes, max_result_bytes: self.max_map_result_bytes },

@@ -1418,6 +1418,37 @@ are admitted before weight materialization. Byte fallback and bounded SafeBPE
 are supported. See the [finite INT8 structured-cohort guide](docs/candidate-int8-structured-cohort.md)
 for schema extraction, source tasks, passage QA and complete-result semantics.
 
+### Complete-document structured chunk cohorts
+
+`fnlp candidate map --task extract|ner|keyphrases|summarize` accepts
+`--cohort-chunks N` to execute up to 64 independently constrained source chunks
+through shared native INT8 layers. It supports bounded compact input and an
+optional persistent `--compute-threads` team. For example:
+
+```sh
+fnlp candidate map report.txt --task ner --reduce-entities \
+  --model ./model.fnlpq --memory-mib "$MEMORY_MIB" \
+  --cohort-chunks 4 --compute-threads 4 --input-encoding safe-bpe-v1
+```
+
+Each chunk retains its original task/KV allowance, exact source evidence and
+finalizer. Every actual window is prepared and checked before weights are
+loaded. Whole-document work, masks and tokenizer ledgers never renew between
+windows. `--max-selected-rows` bounds the complete legal-token projection;
+exceeding that ceiling refuses rather than pruning candidates.
+
+The completed result has `output.document` and `output.cohorts`, with original
+ordered results or the explicitly requested exact NER union plus physical
+grouping counters. A failed later chunk publishes no successful document.
+Omitting the flag retains the existing map route. This explicit schedule
+rejects `--prefill-rows`, passage QA, root-object reconciliation, global
+summary/keyphrase reducers and neural synthesis before private IO.
+
+See the [CLI contract](docs/candidate-long-document-cli.md#native-int8-chunk-cohorts)
+and [library API guide](docs/native-int8-structured-map-cohorts.md). Source
+review and regression definitions are complete; compilation, executed tests,
+model parity, physical-drain qualification and performance remain unrun.
+
 ## Implemented candidate INT8 complete-source faithfulness chunk cohorts
 
 `fnlp candidate faithfulness-map` can explicitly share native projections

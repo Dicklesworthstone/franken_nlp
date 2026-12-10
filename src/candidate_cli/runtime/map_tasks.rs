@@ -5,6 +5,7 @@ mod question;
 mod extraction;
 mod synthesis;
 mod keyphrase_reduction;
+mod cohort;
 use std::sync::Arc;
 use super::source_tasks::{Session, planner, source_identity};
 use crate::{candidate_cli::map::{MapCommand, encoding},
@@ -66,6 +67,9 @@ fn scheduled_session(command: &MapCommand, args: &CandidateArgs, limits: Limits)
 
 pub(in crate::candidate_cli) fn execute(command: MapCommand, args: CandidateArgs, limits: Limits,
     input: &mut impl Read, output: &mut impl Write) -> Result<(), CandidateError> {
+    if command.cohort_chunks.is_some() {
+        return cohort::execute(command, args, limits, input, output);
+    }
     if command.kind()? == crate::tasks::BuiltInTask::Answer {
         return question::execute(command, args, limits, input, output);
     }
