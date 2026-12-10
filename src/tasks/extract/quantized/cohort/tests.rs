@@ -82,6 +82,34 @@ fn row_identity_controls_and_explicit_mode_are_checked_before_native_execution()
     assert!(check_request(&self::requests(&dense)[0], &vocabulary).is_err());
 }
 #[test]
+fn model_free_preflight_checks_every_native_and_mask_authority() {
+    let plans = [plan(r#"{"type":"boolean"}"#, None, true)];
+    let requests = requests(&plans);
+    let vocabulary = ExtractionVocabulary::pinned(registry().template_controls()).unwrap();
+    assert_eq!(preflight(&requests[0], &vocabulary).unwrap(), plans[0].planned_work());
+    for axis in 0..9 {
+        let mut budget = requests[0].budget;
+        match axis {
+            0 => budget.json.max_forward_positions -= 1,
+            1 => budget.json.max_projected_logits -= 1,
+            2 => budget.native.max_forward_positions -= 1,
+            3 => budget.native.max_attention_pairs -= 1,
+            4 => budget.native.max_projection_work.dot_products -= 1,
+            5 => budget.native.max_projection_work.multiply_accumulates -= 1,
+            6 => budget.json.max_total_mask_node_visits = 1,
+            7 => budget.json.mask_limits.max_trie_node_visits = 0,
+            _ => budget.json.mask_limits.checkpoint_interval_nodes = 0,
+        }
+        let request = Int8ExtractCohortRequest { prepared: &plans[0],
+            admitted_identity: plans[0].execution_identity(), budget };
+        assert!(preflight(&request, &vocabulary).is_err(), "axis {axis}");
+    }
+    let mut changed = plans[0].execution_identity().clone();
+    changed.schema_digest = Sha256Digest::of_bytes(b"another schema");
+    assert!(preflight(&Int8ExtractCohortRequest { prepared: &plans[0],
+        admitted_identity: &changed, budget: requests[0].budget }, &vocabulary).is_err());
+}
+#[test]
 fn independent_source_occurrences_and_input_order_survive_cohort_finalization() {
     let plans = [plan(SOURCE, Some("é Alice Alice"), true), plan(SOURCE, Some("Bob"), true)];
     let requests = requests(&plans);

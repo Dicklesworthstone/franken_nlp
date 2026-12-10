@@ -8,9 +8,9 @@ use crate::{
     tokenizer::specials::ArchivedControlRegistries,
 };
 
-struct Continue;
+pub(super) struct Continue;
 impl DecodeStepControl for Continue { fn checkpoint(&mut self, _: usize) -> Option<DecodeCancellationKind> { None } }
-fn planner() -> SourceTaskPlanner {
+pub(super) fn planner() -> SourceTaskPlanner {
     let t = EmbeddedTokenizer::pinned().unwrap();
     let entries: Vec<_> = [IM_START, IM_END, THINK_START, THINK_END].iter().map(|&surface| {
         let ids = t.tokenizer().encode_ids_with_options(surface, EncodeOptions { add_bos: false, add_eos: false }).unwrap();
@@ -23,11 +23,11 @@ fn planner() -> SourceTaskPlanner {
         &serde_json::json!({"schema_version":1,"registry":"TemplateControlIds","entries":entries}).to_string()).unwrap();
     SourceTaskPlanner::pinned(registry.template_controls(), t.eos_token_id().unwrap()).unwrap()
 }
-fn budget() -> TaskBudget {
+pub(super) fn budget() -> TaskBudget {
     TaskBudget { max_input_tokens: 8192, max_output_tokens: 64, max_output_bytes: 1 << 20,
         max_grammar_states: 4096, max_kv_bytes: 1 << 31 }
 }
-fn identity(p: &SourceTaskPlanner, task: &SourceMapTask) -> ExecutionIdentity {
+pub(super) fn identity(p: &SourceTaskPlanner, task: &SourceMapTask) -> ExecutionIdentity {
     let d = Sha256Digest::of_bytes(b"synthetic source-map fixture");
     ExecutionIdentity { schema_version: 1, source_revision: "fixture".to_owned(), logical_model_digest: d,
         artifact_format: "fixture".to_owned(), quant_recipe: "int8-fixture".to_owned(), packing_set_digest: d,
@@ -44,7 +44,7 @@ fn unlimited() -> Int8Work {
     w.forward_positions = u64::MAX; w.projected_logits = u64::MAX; w.attention_pairs = u64::MAX;
     w.projections.dot_products = u64::MAX; w.projections.multiply_accumulates = u64::MAX; w
 }
-fn limits() -> Int8SourceMapLimits {
+pub(super) fn limits() -> Int8SourceMapLimits {
     Int8SourceMapLimits {
         chunks: ChunkLimits { max_input_bytes: 4096, max_chunk_bytes: 8, max_chunk_tokens: 8,
             context_tokens: 8192, reserved_tokens: 1024, max_chunks: 256, max_tokenizer_calls: 1024 },

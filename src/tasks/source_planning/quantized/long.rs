@@ -26,6 +26,8 @@ pub mod keyphrase_reduction;
 pub mod entity_reduction;
 /// Question-aware passage planning and evidence-preserving answer collection.
 pub mod question;
+/// Shared-layer selected-row execution across complete source chunks.
+pub mod cohort;
 
 pub const INT8_SOURCE_MAP_EXECUTION: &str = "portable-int8-source-map-ordered-merge-v1";
 const MAX_SOURCE_CHUNKS: usize = 256;
@@ -170,6 +172,7 @@ pub struct Int8SourceMapRun {
 pub struct Int8SourceMapPreflight {
     source_span: VerifiedSourceSpan,
     chunks: usize,
+    cohort_chunks: usize,
     task: BuiltInTask,
     work: Int8Work,
     masks: u64,
@@ -261,6 +264,27 @@ impl SourceTaskPlanner {
         task: &SourceMapTask, budget: TaskBudget, context: &PlanContext<'_>,
         planning: SourcePlanningLimits, limits: Int8SourceMapLimits, control: &mut C)
         -> Result<Int8SourceMapPreflight, Int8SourceMapError> {
+        self.preflight_int8_map_strategy(source, task, budget, context, planning, limits, None, control)
+    }
+
+    /// Admit the selected-row ceiling before aggregating whole-document work.
+    /// Sizing and compilation retain the same nonrenewable encoding ledger.
+    #[allow(clippy::too_many_arguments)]
+    pub fn preflight_int8_map_selected_with_control<C: DecodeStepControl>(&self, source: &str,
+        task: &SourceMapTask, budget: TaskBudget, context: &PlanContext<'_>,
+        planning: SourcePlanningLimits, limits: Int8SourceMapLimits,
+        selected: constrained_int8::sparse::Int8JsonSparseLimits, control: &mut C)
+        -> Result<Int8SourceMapPreflight, Int8SourceMapError> {
+        selected.validate().map_err(Int8SourceError::from)?;
+        self.preflight_int8_map_strategy(source, task, budget, context, planning, limits, Some(selected), control)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn preflight_int8_map_strategy<C: DecodeStepControl>(&self, source: &str,
+        task: &SourceMapTask, budget: TaskBudget, context: &PlanContext<'_>,
+        planning: SourcePlanningLimits, limits: Int8SourceMapLimits,
+        selected: Option<constrained_int8::sparse::Int8JsonSparseLimits>, control: &mut C)
+        -> Result<Int8SourceMapPreflight, Int8SourceMapError> {
         limits.validate(budget, planning)?;
         let capacity = self.int8_map_capacity_with_control(task, budget, context, planning, control)?;
         let chunks = self.partition_int8_map_with_control(source, limits, control)?;
@@ -271,14 +295,18 @@ impl SourceTaskPlanner {
             if prompt > budget.max_input_tokens as usize
                 || prompt.checked_add(budget.max_output_tokens as usize)
                     .is_none_or(|n| n > planning.max_context_tokens) { return Err(Int8SourceMapError::WorkLimit); }
-            let part = constrained_int8::planned_work(prompt, budget.max_output_tokens as usize)
-                .map_err(|_| Int8SourceMapError::WorkLimit)?;
+            let part = match selected {
+                Some(selected) => constrained_int8::sparse::planned_work(prompt, budget.max_output_tokens as usize, selected),
+                None => constrained_int8::planned_work(prompt, budget.max_output_tokens as usize),
+            }.map_err(|_| Int8SourceMapError::WorkLimit)?;
             work = add_work(work, part).filter(|&n| within(n, limits.max_model_work))
                 .ok_or(Int8SourceMapError::WorkLimit)?;
         }
         let masks = limits.mask_visits_per_chunk.checked_mul(chunks.chunks().len() as u64)
             .filter(|&n| n <= limits.max_mask_visits).ok_or(Int8SourceMapError::WorkLimit)?;
-        self.int8_map_expectation(source, task, budget, context, planning, limits, &chunks, work, masks, control)
+        let expected = self.int8_map_expectation(source, task, budget, context, planning, limits,
+            &chunks, work, masks, control)?;
+        bind_selected_map(expected, selected, control)
     }
 
     /// Compile every chunk with the SAME admitted task/profile and source
@@ -288,6 +316,27 @@ impl SourceTaskPlanner {
     pub fn plan_int8_map_with_control<'s, C: DecodeStepControl>(&self, source: &'s str,
         task: &SourceMapTask, budget: TaskBudget, context: &PlanContext<'_>,
         planning: SourcePlanningLimits, limits: Int8SourceMapLimits, control: &mut C)
+        -> Result<PreparedInt8SourceMap<'s>, Int8SourceMapError> {
+        self.plan_int8_map_strategy(source, task, budget, context, planning, limits, None, control)
+    }
+
+    /// Select every complete grammar's bounded projection strategy before
+    /// whole-document admission. The legal language is never truncated.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_int8_map_selected_with_control<'s, C: DecodeStepControl>(&self, source: &'s str,
+        task: &SourceMapTask, budget: TaskBudget, context: &PlanContext<'_>,
+        planning: SourcePlanningLimits, limits: Int8SourceMapLimits,
+        selected: constrained_int8::sparse::Int8JsonSparseLimits, control: &mut C)
+        -> Result<PreparedInt8SourceMap<'s>, Int8SourceMapError> {
+        selected.validate().map_err(Int8SourceError::from)?;
+        self.plan_int8_map_strategy(source, task, budget, context, planning, limits, Some(selected), control)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_int8_map_strategy<'s, C: DecodeStepControl>(&self, source: &'s str,
+        task: &SourceMapTask, budget: TaskBudget, context: &PlanContext<'_>,
+        planning: SourcePlanningLimits, limits: Int8SourceMapLimits,
+        selected: Option<constrained_int8::sparse::Int8JsonSparseLimits>, control: &mut C)
         -> Result<PreparedInt8SourceMap<'s>, Int8SourceMapError> {
         limits.validate(budget, planning)?;
         checkpoint(control)?;
@@ -306,12 +355,14 @@ impl SourceTaskPlanner {
             checkpoint(control)?;
             let request = task.request(chunk.text().to_owned(), budget);
             let plan = self.plan_int8_with_control(&request, context, planning, control)?;
+            let plan = match selected { Some(selected) => plan.with_selected_rows(selected)?, None => plan };
             work = add_work(work, plan.planned_work()).ok_or(Int8SourceMapError::WorkLimit)?;
             if !within(work, limits.max_model_work) { return Err(Int8SourceMapError::WorkLimit); }
             plans.push(plan);
         }
         let expected = self.int8_map_expectation(source, task, budget, context, planning, limits,
             &chunks, work, masks, control)?;
+        let expected = bind_selected_map(expected, selected, control)?;
         checkpoint(control)?;
         Ok(PreparedInt8SourceMap { chunks, plans, limits, work, masks, expected })
     }
@@ -354,9 +405,20 @@ impl SourceTaskPlanner {
             source, task, budget, context, planning, limits, self, chunks, control)?;
         Ok(Int8SourceMapPreflight { source_span: VerifiedSourceSpan { byte_start: 0, byte_end: source.len(),
             scalar_start: 0, scalar_end: last.scalar_end }, chunks: chunks.chunks().len(), task: task.kind(),
+            cohort_chunks: limits.reduction.map_batch_chunks,
             work, masks, max_value_bytes: limits.reduction.max_value_bytes,
             max_result_bytes: limits.reduction.max_result_bytes as u64, request_binding })
     }
+}
+fn bind_selected_map<C: DecodeStepControl>(mut expected: Int8SourceMapPreflight,
+    selected: Option<constrained_int8::sparse::Int8JsonSparseLimits>, control: &mut C)
+    -> Result<Int8SourceMapPreflight, Int8SourceMapError> {
+    if let Some(selected) = selected {
+        expected.request_binding = question::binding::derived_request_with_checkpoints(
+            b"fnlp-int8-selected-source-map-request-v1", expected.request_binding,
+            &selected.max_rows_per_step, &mut || checkpoint(control).map_err(Int8SourceMapError::from))?;
+    }
+    Ok(expected)
 }
 impl PreparedInt8SourceMap<'_> {
     pub fn preflight_metadata(&self) -> Int8SourceMapPreflight { self.expected }
@@ -398,7 +460,7 @@ impl PreparedInt8SourceMap<'_> {
         self.execute_with_driver(admitted, driver)
     }
 
-    fn execute_with_driver<D: SourceDriver>(self, admitted: &[ExecutionIdentity], driver: D)
+    fn execute_with_driver<D: SourceDriver>(&self, admitted: &[ExecutionIdentity], driver: D)
         -> Result<Int8SourceMapRun, Int8SourceMapError> {
         verify_identities(&self.plans, admitted)?;
         let mut task = SourceMapExecutor { chunks: &self.chunks, plans: &self.plans, admitted,
@@ -406,8 +468,13 @@ impl PreparedInt8SourceMap<'_> {
         // The SAME control is borrowed by the native driver and every map/
         // merge checkpoint. No second no-op controller enters native execution.
         let mapped = mapreduce::execute(&self.chunks, &mut task, self.limits.reduction, || Ok(()));
-        task.driver.checkpoint()?;
-        let mapped = mapped.map_err(Int8SourceMapError::Reduction)?;
+        // Poll after the complete operation, including failures, without
+        // replacing its already observed typed cancellation with a later one.
+        let mapped = match (mapped, task.driver.checkpoint()) {
+            (Err(error), _) if matches!(&error, ExecutionError::Task { source, .. }
+                if source.cancellation().is_some()) => return Err(Int8SourceMapError::Reduction(error)),
+            (result, completed) => { completed?; result.map_err(Int8SourceMapError::Reduction)? },
+        };
         if task.next_chunk != self.plans.len() || mapped.root().value().len() != self.plans.len()
             || !within(task.work, self.work) || task.masks > self.masks { return Err(Int8SourceError::InvalidResult.into()); }
         let mut result = Int8SourceMapRun { schema_version: 1, execution: INT8_SOURCE_MAP_EXECUTION,
@@ -540,8 +607,8 @@ fn check_run(plan: &PreparedInt8SourceTask, run: &Int8SourceTaskRun, mask_cap: u
         SourceTaskResult::Summarize(r) => (&r.task_spec_version, &r.numerics_profile, &r.generated_token_ids, r.forward_positions, r.projected_logits),
         SourceTaskResult::Answer(r) => (&r.task_spec_version, &r.numerics_profile, &r.generated_token_ids, r.forward_positions, r.projected_logits),
     };
-    let expected = constrained_int8::planned_work(plan.prompt_tokens(), ids.len()).map_err(|_| Int8SourceError::InvalidResult)?;
-    if run.schema_version != 1 || run.execution != INT8_SOURCE_EXECUTION
+    let expected = plan.extraction.completed_work(ids.len(), run.model_work.projected_logits)?;
+    if run.schema_version != 1 || run.execution != plan.execution_version()
         || spec != &plan.execution_identity().task_spec || profile != STRICT_INT8_PROFILE
         || ids.is_empty() || ids.len() > plan.task_budget().max_output_tokens as usize
         || expected != run.model_work || positions != expected.forward_positions || logits != expected.projected_logits

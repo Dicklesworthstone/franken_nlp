@@ -43,6 +43,28 @@ fn check_request(request: &Int8ExtractCohortRequest<'_>, vocabulary: &Extraction
     }
     Ok(())
 }
+/// Model-free admission for a later row of a complete document. The task's
+/// exact identity/control registry and every native/mask work ceiling are
+/// checked before any earlier window may enter native execution. Model and
+/// simultaneous resident-KV authority remain the caller's separate checks.
+pub fn preflight(request: &Int8ExtractCohortRequest<'_>, vocabulary: &ExtractionVocabulary)
+    -> Result<Int8Work, Int8ExtractError> {
+    check_request(request, vocabulary)?;
+    let plan = request.prepared;
+    let mut budget = request.budget;
+    budget.json.max_kv_bytes = budget.json.max_kv_bytes.min(plan.max_kv_bytes());
+    let rows = [Int8JsonCohortRequest { identity: request.admitted_identity,
+        prompt: &plan.extraction.prompt, program: &plan.extraction.program,
+        options: plan.options(), budget,
+        limits: plan.selected_rows().ok_or(Int8ExtractError::Identity)? }];
+    let work = native::requests_preflight(&rows, &vocabulary.oracle, Int8JsonCohortBudget {
+        native: budget.native, max_kv_bytes: budget.json.max_kv_bytes,
+        max_mask_node_visits: budget.json.max_total_mask_node_visits,
+        max_result_bytes: plan.max_result_bytes(),
+    })?;
+    if work != plan.planned_work() { return Err(Int8JsonError::WorkMismatch.into()); }
+    Ok(work)
+}
 pub fn execute<C: DecodeStepControl>(engine: &mut Int8CohortEngine<'_>,
     requests: &[Int8ExtractCohortRequest<'_>], vocabulary: &ExtractionVocabulary,
     budget: Int8ExtractCohortBudget, control: &mut C) -> Result<Int8ExtractCohortRun, Int8ExtractError> {

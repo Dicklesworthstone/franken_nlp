@@ -5,6 +5,7 @@ mod question;
 mod keyphrase_reduction;
 mod team;
 mod scheduled;
+mod cohort;
 use crate::{
     native_engine::{constrained_int8, lmhead::NANBEIGE_VOCAB_SIZE,
         simd::Int8Kernel, strict_int8::prefill::Int8PrefillLimits},
@@ -158,6 +159,9 @@ impl NlpEngine {
 
 fn validate(config: &SourceMapConfig, source_bytes: usize, kv_bytes: u64) -> Result<(), HostedError> {
     validate_common(config, source_bytes, kv_bytes)?;
+    validate_task(config)
+}
+fn validate_task(config: &SourceMapConfig) -> Result<(), HostedError> {
     let task = match &config.task {
         SourceMapTask::Ner(_) => "ner-v1", SourceMapTask::Keyphrases(_) => "keyphrases-v1",
         SourceMapTask::Summarize(_) => "summarize-v1",
@@ -175,6 +179,14 @@ fn input_bytes<T>(config: &SourceMapConfig<T>, source_capacity: usize, planner: 
     sum(&[source_capacity as u64, config.preparation_reserve_bytes, encoding])
 }
 fn validate_common<T>(config: &SourceMapConfig<T>, source_bytes: usize, kv_bytes: u64) -> Result<(), HostedError> {
+    validate_common_shape(config, source_bytes, kv_bytes)?;
+    // Existing serial maps project the complete head on every possible step.
+    if config.mapping.max_model_work.projected_logits < NANBEIGE_VOCAB_SIZE as u64 {
+        return Err(HostedError::Limits("source map full-vocabulary work"));
+    }
+    Ok(())
+}
+fn validate_common_shape<T>(config: &SourceMapConfig<T>, source_bytes: usize, kv_bytes: u64) -> Result<(), HostedError> {
     config.native.run.validate()?;
     config.budget.validate().map_err(|_| HostedError::Limits("source map task budget"))?;
     config.identity.validate().map_err(|_| HostedError::ModelIdentity)?;
@@ -184,10 +196,6 @@ fn validate_common<T>(config: &SourceMapConfig<T>, source_bytes: usize, kv_bytes
         || config.planning.max_context_tokens > config.native.context_tokens
         || kv_bytes > config.budget.max_kv_bytes {
         return Err(HostedError::Limits("source map input, preparation or complete native capacity"));
-    }
-    // A full projection per possible output token is required by this backend.
-    if config.mapping.max_model_work.projected_logits < NANBEIGE_VOCAB_SIZE as u64 {
-        return Err(HostedError::Limits("source map full-vocabulary work"));
     }
     Ok(())
 }

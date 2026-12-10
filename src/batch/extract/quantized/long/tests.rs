@@ -8,12 +8,12 @@ use crate::{native_engine::{decode::DecodeCancellationKind, constrained::JsonDec
 const SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["quote"],"properties":{"quote":{"type":"string","maxLength":64,"x-fnlp-source":"verbatim"}}}"#;
 struct Continue;
 impl DecodeStepControl for Continue { fn checkpoint(&mut self, _: usize) -> Option<DecodeCancellationKind> { None } }
-fn args(schema: &str, grounding: ExtractionBatchGrounding) -> ExtractionBatchArgs {
+pub(super) fn args(schema: &str, grounding: ExtractionBatchGrounding) -> ExtractionBatchArgs {
     ExtractionBatchArgs { schema: schema.to_owned(), grounding, budget: TaskBudget { max_input_tokens: 8192,
         max_output_tokens: 64, max_output_bytes: 1 << 20, max_grammar_states: 4096, max_kv_bytes: 1 << 31 } }
 }
-fn source_args() -> ExtractionBatchArgs { args(SCHEMA, ExtractionBatchGrounding::SourceMembership) }
-fn planner() -> Int8ExtractionBatchPlanner {
+pub(super) fn source_args() -> ExtractionBatchArgs { args(SCHEMA, ExtractionBatchGrounding::SourceMembership) }
+pub(super) fn planner() -> Int8ExtractionBatchPlanner {
     let controls = pinned_controls::pinned().unwrap();
     let eos = controls.template_controls().entries().iter().find(|e| e.special && e.surface == IM_END).unwrap().id;
     let d = Sha256Digest::of_bytes(b"private extraction map fixture");
@@ -27,7 +27,7 @@ fn planner() -> Int8ExtractionBatchPlanner {
     Int8ExtractionBatchPlanner::pinned(controls.template_controls(), eos, identity, source_args().budget,
         CompileLimits::default(), SourceRuntimeLimits::default(), None).unwrap()
 }
-fn limits() -> Int8ExtractionMapLimits {
+pub(super) fn limits() -> Int8ExtractionMapLimits {
     Int8ExtractionMapLimits { mapping: Int8SourceMapLimits {
         chunks: ChunkLimits { max_input_bytes: 8192, max_chunk_bytes: 6, max_chunk_tokens: 8192,
             context_tokens: 8192, reserved_tokens: 64, max_chunks: 256, max_tokenizer_calls: 1024 },

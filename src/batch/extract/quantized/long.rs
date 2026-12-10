@@ -8,6 +8,7 @@ use super::*;
 use std::{cell::RefCell, sync::{Arc, Mutex}};
 use sha2::{Digest, Sha256};
 use crate::{
+    native_engine::constrained_int8::sparse::Int8JsonSparseLimits,
     tasks::{extract::{ExtractionGrounding, quantized::check_size},
         mapreduce::{self, ChunkPlan, MapReduceError, MapReduceResult, MapReduceTask, MapOutput,
             ReduceInput, ReductionPolicy, SourceChunk},
@@ -16,12 +17,15 @@ use crate::{
         SourceOccurrence, FieldGroundingError, GroundingScanError, scan_occurrences_with_checkpoints},
 };
 mod execution;
+/// Explicit shared-layer execution of independently sealed document chunks.
+pub mod cohort;
 /// Explicit partial-root-object extraction and exact complete-document reconciliation.
 pub mod object;
 /// Bounded corpus transport over complete documents and one native driver.
 pub mod stream;
 
 pub const INT8_EXTRACTION_MAP_EXECUTION: &str = "portable-int8-exact-schema-document-map-v1";
+pub const INT8_EXTRACTION_MAP_SELECTED_EXECUTION: &str = "portable-int8-selected-row-exact-schema-document-map-v1";
 const SEMANTICS: &str = "independent-chunk-json-no-global-object-merge-v1";
 
 /// The planner owns one nonrenewable operation ledger across sizing, every
@@ -46,6 +50,8 @@ pub struct Int8ExtractionMapPreflight {
     masks: u64,
     grounding: ExtractionGrounding,
     verification: GroundingBudget,
+    selected_rows: Option<Int8JsonSparseLimits>,
+    map_batch_chunks: usize,
     // Process-private association authority; never a public source fingerprint.
     request_binding: [u8; 32],
     max_result_bytes: u64,
@@ -56,6 +62,8 @@ impl fmt::Debug for Int8ExtractionMapPreflight {
             .field("source_span", &self.source_span).field("chunks", &self.chunks)
             .field("work", &self.work).field("masks", &self.masks)
             .field("grounding", &self.grounding).field("verification", &self.verification)
+            .field("selected_rows", &self.selected_rows)
+            .field("map_batch_chunks", &self.map_batch_chunks)
             .field("max_result_bytes", &self.max_result_bytes).finish()
     }
 }
@@ -64,6 +72,7 @@ impl Int8ExtractionMapPreflight {
     pub fn chunk_count(&self) -> usize { self.chunks }
     pub fn planned_work(&self) -> Int8Work { self.work }
     pub fn reserved_mask_visits(&self) -> u64 { self.masks }
+    pub fn selected_rows(&self) -> Option<Int8JsonSparseLimits> { self.selected_rows }
     pub fn verify_completed(&self, run: &Int8ExtractionMapRun) -> Result<(), Int8SourceMapError> {
         self.verify_completed_with_control(run, &mut VerificationOnly)
     }
@@ -80,7 +89,9 @@ impl Int8ExtractionMapPreflight {
         }
         let root = run.mapped.root();
         let (work, masks, fields, spans) = execution::statistics(root.value(), control)?;
-        if run.schema_version != 1 || run.execution != INT8_EXTRACTION_MAP_EXECUTION
+        let execution = if self.selected_rows.is_some() { INT8_EXTRACTION_MAP_SELECTED_EXECUTION }
+            else { INT8_EXTRACTION_MAP_EXECUTION };
+        if run.schema_version != 1 || run.execution != execution
             || run.numerics_profile != STRICT_INT8_PROFILE || run.semantics != SEMANTICS
             || run.grounding != self.grounding || run.untrusted_fields != ["mapped.root.value"]
             || root.source_span() != self.source_span || root.chunk_range() != (0..self.chunks)
@@ -213,6 +224,22 @@ impl Int8ExtractionBatchPlanner {
     pub fn plan_document_with_control<'s, C: DecodeStepControl>(&self, source: &'s str,
         args: &ExtractionBatchArgs, limits: Int8ExtractionMapLimits, control: &mut C)
         -> Result<PreparedInt8ExtractionMap<'s>, Int8SourceMapError> {
+        self.plan_document_with_projection_control(source, args, limits, None, control)
+    }
+    /// Compile every chunk with an explicit complete-legal-row ceiling BEFORE
+    /// computing the document work reservation and execution identities. The
+    /// ordinary full-vocabulary plan cannot authorize this selected strategy.
+    pub fn plan_document_selected_with_control<'s, C: DecodeStepControl>(&self, source: &'s str,
+        args: &ExtractionBatchArgs, limits: Int8ExtractionMapLimits,
+        selected_rows: Int8JsonSparseLimits, control: &mut C)
+        -> Result<PreparedInt8ExtractionMap<'s>, Int8SourceMapError> {
+        selected_rows.validate().map_err(Int8ExtractError::from).map_err(Int8SourceError::from)?;
+        self.plan_document_with_projection_control(source, args, limits, Some(selected_rows), control)
+    }
+    fn plan_document_with_projection_control<'s, C: DecodeStepControl>(&self, source: &'s str,
+        args: &ExtractionBatchArgs, limits: Int8ExtractionMapLimits,
+        selected_rows: Option<Int8JsonSparseLimits>, control: &mut C)
+        -> Result<PreparedInt8ExtractionMap<'s>, Int8SourceMapError> {
         step(control)?;
         self.map_document_encoding_workspace_bytes().map_err(|_| Int8SourceMapError::InvalidLimits)?;
         let total = self.map_document_encoding_limits();
@@ -275,7 +302,8 @@ impl Int8ExtractionBatchPlanner {
         let mut expected = Int8ExtractionMapPreflight {
             source_span: VerifiedSourceSpan { byte_start: first.byte_start, byte_end: last.byte_end,
                 scalar_start: first.scalar_start, scalar_end: last.scalar_end }, chunks: chunks.chunks().len(),
-            work: Int8Work::default(), masks: 0, verification: v,
+            work: Int8Work::default(), masks: 0, verification: v, selected_rows,
+            map_batch_chunks: m.reduction.map_batch_chunks,
             request_binding: [0; 32], max_result_bytes: m.reduction.max_result_bytes as u64,
             grounding: match args.grounding { ExtractionBatchGrounding::Structural => ExtractionGrounding::NotRequested,
                 ExtractionBatchGrounding::SourceMembership => ExtractionGrounding::SourceMembership } };
@@ -288,6 +316,10 @@ impl Int8ExtractionBatchPlanner {
                 task_args: Some(ExtractionBatchArgs { schema: copy(&args.schema)?, grounding: args.grounding, budget: b }) },
                 used, total, control)
                 .map_err(batch_error)?;
+            let plan = match selected_rows {
+                Some(selected) => plan.with_selected_rows(selected).map_err(Int8SourceError::from)?,
+                None => plan,
+            };
             if non_source.checked_add(chunk.tokens()) != Some(plan.plan.prompt_tokens())
                 || plan.plan.prompt_tokens().checked_add(b.max_output_tokens as usize).is_none_or(|n| n > chunk_limits.context_tokens)
                 || plan.source().text() != chunk.text()

@@ -3,6 +3,21 @@ use super::*;
 use crate::grammar::{CompileLimits, runtime::SourceRuntimeLimits};
 use crate::execution_identity::{NumericsProfile, Sha256Digest, ThinkingMode, ToolMode};
 
+#[test]
+fn workspace_quote_retains_all_rows_and_refuses_overflow() {
+    let single = required_workspace_bytes(1, 64, 4096).unwrap();
+    let pair = required_workspace_bytes(2, 128, 8192).unwrap();
+    assert_eq!(pair - single, 64 * 64 + 4096 * 8 + 65536);
+    assert!(required_workspace_bytes(0, 64, 4096).is_err());
+    assert!(required_workspace_bytes(MAX_BATCH_ROWS + 1, 64, 4096).is_err());
+    assert!(required_workspace_bytes(1, 0, 4096).is_err());
+    assert!(required_workspace_bytes(2, 1, 4096).is_err());
+    assert!(required_workspace_bytes(1, 64, 0).is_err());
+    assert!(required_workspace_bytes(1, 64, u64::MAX).is_err());
+    assert!(required_workspace_bytes(1,
+        crate::native_engine::rope::DEFAULT_ADMITTED_CONTEXT_CAP as u64 + 1, 4096).is_err());
+}
+
 struct Table(Vec<Vec<u8>>);
 impl Vocabulary for Table {
     fn width(&self) -> usize { self.0.len() }

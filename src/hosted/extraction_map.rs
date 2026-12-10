@@ -3,6 +3,7 @@
 //! separately admitted. No implicit model loading or per-chunk budget renewal.
 use super::*;
 pub(super) mod object;
+mod cohort;
 pub use object::Int8ObjectExtractionMapConfig;
 use crate::{
     batch::extract::{ExtractionBatchArgs, quantized::{Int8ExtractionBatchPlanner,

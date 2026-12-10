@@ -41,7 +41,22 @@ pub struct Int8JsonCohortRun {
     pub planned_work: Int8Work,
     pub model_work: Int8Work,
 }
-fn requests_preflight<V: Vocabulary>(requests: &[Int8JsonCohortRequest<'_>], vocabulary: &V,
+/// Bounded decoder/task retention separate from native KV, projection rails,
+/// caller-owned preparation and allocator reserve. A final output limit never
+/// discounts the simultaneous per-row result bounds supplied by its caller.
+pub fn required_workspace_bytes(count: usize, tokens: u64, cap: u64) -> Result<u64, Int8JsonError> {
+    if !(1..=MAX_BATCH_ROWS).contains(&count) || tokens < count as u64 || cap == 0
+        || tokens > count as u64 * crate::native_engine::rope::DEFAULT_ADMITTED_CONTEXT_CAP as u64 {
+        return Err(JsonDecodeError::InvalidRequest("invalid structured cohort workspace bounds").into());
+    }
+    tokens.checked_mul(64)
+        .and_then(|bytes| cap.checked_mul(8).and_then(|results| bytes.checked_add(results)))
+        .and_then(|bytes| bytes.checked_add(count as u64 * 65536))
+        .and_then(|bytes| bytes.checked_add(NANBEIGE_VOCAB_SIZE.div_ceil(8) as u64))
+        .ok_or_else(|| StrictInt8Error::Memory.into())
+}
+
+pub(crate) fn requests_preflight<V: Vocabulary>(requests: &[Int8JsonCohortRequest<'_>], vocabulary: &V,
     budget: Int8JsonCohortBudget) -> Result<Int8Work, Int8JsonError> {
     if requests.is_empty() || requests.len() > MAX_BATCH_ROWS || budget.max_result_bytes == 0 {
         return Err(JsonDecodeError::InvalidRequest("invalid structured cohort bounds").into());

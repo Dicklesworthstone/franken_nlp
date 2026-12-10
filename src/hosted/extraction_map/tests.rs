@@ -158,6 +158,82 @@ fn reduction_arithmetic_never_wraps_into_a_smaller_reservation() {
     let mut c = config(); c.request.budget.max_output_bytes = u64::MAX / 2;
     assert!(reduction_bytes(&c, 1).is_err());
 }
+
+#[test]
+fn cohort_quote_prices_every_simultaneous_context_without_widening_task_authority() {
+    let mut c = config();
+    let original = c.request.budget;
+    c.limits.mapping.reduction.map_batch_chunks = 3;
+    let required = c.cohort_requirements().unwrap();
+    let actual = Int8MemoryRequirement::for_cohort(&[128, 128, 128]).unwrap();
+    assert_eq!(required.native.kv_bytes, actual.kv_bytes);
+    assert_eq!(required.native.rope_bytes, actual.rope_bytes);
+    assert_eq!(required.native.scratch_payload_bound, actual.scratch_payload_bound);
+    assert_eq!(c.request.budget, original);
+    // A window quote never authorizes a chunk whose own KV allowance is too small.
+    let row = Int8MemoryRequirement::for_context(128).unwrap();
+    assert!(validate(&c, &identity(), 10, row.kv_bytes).is_err());
+    c.request.budget.max_kv_bytes = row.kv_bytes;
+    validate(&c, &identity(), 10, row.kv_bytes).unwrap();
+    assert!(required.native.kv_bytes > c.request.budget.max_kv_bytes);
+}
+
+#[test]
+fn cohort_quote_rejects_invalid_widths_and_document_geometry() {
+    for width in [0, 17, 65, usize::MAX] {
+        let mut c = config();
+        c.limits.mapping.reduction.map_batch_chunks = width;
+        assert!(c.cohort_requirements().is_err(), "width {width}");
+    }
+    for width in [1, 2, 16] {
+        let mut c = config();
+        c.limits.mapping.reduction.map_batch_chunks = width;
+        assert!(c.cohort_requirements().is_ok());
+    }
+    let mut c = config();
+    c.native.context_tokens = 0;
+    assert!(c.cohort_requirements().is_err());
+}
+
+#[test]
+fn small_final_output_cap_cannot_hide_simultaneous_chunk_results() {
+    let mut c = config();
+    c.limits.mapping.reduction.map_batch_chunks = 4;
+    c.request.budget.max_output_bytes = 1024 * 1024;
+    c.limits.mapping.reduction.max_result_bytes = 4096;
+    let required = c.cohort_requirements().unwrap();
+    assert!(required.max_result_bytes >= 4 * c.request.budget.max_output_bytes);
+    assert!(required.workspace_bytes >= required.max_result_bytes);
+    assert!(reduction_bytes(&c, 8).unwrap() > required.max_result_bytes);
+}
+
+#[test]
+fn cohort_reservations_reject_overflow_instead_of_clamping() {
+    let mut c = config();
+    c.limits.mapping.reduction.map_batch_chunks = 2;
+    c.request.budget.max_output_bytes = u64::MAX;
+    assert!(c.cohort_requirements().is_err());
+    let mut c = config();
+    c.native.context_tokens = usize::MAX;
+    assert!(c.cohort_requirements().is_err());
+}
+
+#[test]
+fn cohort_rows_and_persistent_worker_counts_have_independent_storage() {
+    let mut c = config();
+    c.limits.mapping.reduction.map_batch_chunks = 2;
+    let two = c.cohort_requirements().unwrap();
+    c.limits.mapping.reduction.map_batch_chunks = 4;
+    let four = c.cohort_requirements().unwrap();
+    assert!(four.native.kv_bytes > two.native.kv_bytes);
+    let two_workers = dispatch::int8_prefill_team_workspace_bytes(2, 4).unwrap();
+    let four_workers = dispatch::int8_prefill_team_workspace_bytes(4, 4).unwrap();
+    assert!(two_workers > 0 && four_workers > 0);
+    assert!(dispatch::int8_prefill_team_workspace_bytes(2, 65).is_err());
+    assert!(dispatch::int8_prefill_team_workspace_bytes(1, 4).is_err());
+    // Worker storage is additional; selecting more workers cannot reduce KV.
+    assert_eq!(c.cohort_requirements().unwrap().native.kv_bytes, four.native.kv_bytes);
+}
 #[test]
 fn structural_mode_does_not_bypass_whole_document_admission() {
     let mut c = config(); c.request.grounding = ExtractionBatchGrounding::Structural;

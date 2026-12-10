@@ -54,21 +54,8 @@ impl PreparedInt8ExtractionMap<'_> {
         let mapped = mapped.map_err(Int8SourceMapError::Reduction)?;
         step(&mut **control.borrow_mut())?;
         if task.next != self.expected.chunks || !task.driver.clean() { return Err(Int8SourceError::InvalidResult.into()); }
-        let remaining = task.remaining; let total = self.limits.verification;
-        let mut run = Int8ExtractionMapRun { schema_version: 1, execution: INT8_EXTRACTION_MAP_EXECUTION,
-            numerics_profile: STRICT_INT8_PROFILE, semantics: SEMANTICS, grounding: self.expected.grounding,
-            planned_model_work: self.expected.work, model_work: task.work, reserved_mask_node_visits: self.expected.masks,
-            mask_node_visit_charge: task.masks, verification_used: ExtractionMapVerification {
-                fields: total.max_fields.checked_sub(remaining.max_fields).ok_or(Int8SourceMapError::WorkLimit)?,
-                matches: total.max_matches.checked_sub(remaining.max_matches).ok_or(Int8SourceMapError::WorkLimit)?,
-                scan_steps: total.max_scan_steps.checked_sub(remaining.max_scan_steps).ok_or(Int8SourceMapError::WorkLimit)? },
-            untrusted_fields: ["mapped.root.value"], mapped,
-            request_binding: self.expected.request_binding, result_binding: [0; 32] };
-        run.result_binding = result_binding(&run, self.max_result_bytes(), &mut **control.borrow_mut())?;
-        self.expected.verify_completed_with_control(&run, &mut **control.borrow_mut())?;
-        check_size(&run, self.max_result_bytes()).map_err(Int8SourceError::from)?;
-        step(&mut **control.borrow_mut())?;
-        Ok(run)
+        complete(self.expected, self.limits.verification, task.remaining, task.work, task.masks,
+            mapped, self.max_result_bytes(), &mut **control.borrow_mut())
     }
 }
 
@@ -80,9 +67,7 @@ struct Executor<'a, 'c, D, C> {
 impl<D: Driver, C: DecodeStepControl> MapReduceTask for Executor<'_, '_, D, C> {
     type Value = ExtractionMapValue;
     type Error = Int8SourceError;
-    fn policy(&self) -> ReductionPolicy {
-        ReductionPolicy { id: "lossless-independent-schema-values-source-order-v1", may_discard_information: false }
-    }
+    fn policy(&self) -> ReductionPolicy { policy() }
     fn map_batch(&mut self, chunks: &[SourceChunk<'_>]) -> Result<Vec<MapOutput<Self::Value>>, Int8SourceError> {
         let mut output = Vec::new();
         output.try_reserve_exact(chunks.len()).map_err(|_| ExtractError::AllocationRefused)?;
@@ -93,40 +78,87 @@ impl<D: Driver, C: DecodeStepControl> MapReduceTask for Executor<'_, '_, D, C> {
             let plan = self.plans.get(chunk.id()).ok_or(Int8SourceError::InvalidResult)?;
             let identity = self.admitted.get(chunk.id()).ok_or(Int8SourceError::InvalidResult)?;
             let native = self.driver.execute(plan, identity, plan.budget(self.mask_budget), &mut **control)?;
-            if !self.driver.clean() || !valid_result(plan, &native, self.mask_budget.max_visits_per_item) {
-                return Err(Int8SourceError::InvalidResult);
-            }
-            // Recompute schema/JSON/field/EOS invariants from the sealed plan,
-            // not just plausible counters supplied alongside the native output.
-            plan.plan.verify_completed(&native)?;
-            let fields = original_fields(chunk, &native.result.source_fields, &mut self.remaining, &mut **control)?;
+            if !self.driver.clean() { return Err(Int8SourceError::InvalidResult); }
             self.work = add_work(self.work, native.model_work).ok_or(Int8SourceError::InvalidResult)?;
             self.masks = self.masks.checked_add(native.result.output.mask_node_visit_charge).ok_or(Int8SourceError::InvalidResult)?;
-            output.push(MapOutput { chunk_id: chunk.id(), value: ExtractionMapValue { chunks: vec![Arc::new(MappedExtractionChunk {
-                chunk_id: chunk.id(), source_span: chunk.span(), native, original_fields: fields })] } });
+            output.push(map_output(chunk, plan, native, self.mask_budget.max_visits_per_item,
+                &mut self.remaining, &mut **control)?);
             self.next += 1;
             step(&mut **control)?;
         }
         Ok(output)
     }
     fn reduce(&mut self, input: ReduceInput<'_, Self::Value>) -> Result<Self::Value, Int8SourceError> {
-        let mut control = self.control.borrow_mut(); step(&mut **control)?;
-        let count = input.children.iter().try_fold(0_usize, |n, child| n.checked_add(child.value().chunks.len()))
-            .ok_or(Int8SourceError::InvalidResult)?;
-        let mut chunks = Vec::new(); chunks.try_reserve_exact(count).map_err(|_| ExtractError::AllocationRefused)?;
-        let mut next = input.children.first().ok_or(Int8SourceError::InvalidResult)?.chunk_range().start;
-        for child in input.children {
-            if child.chunk_range().start != next { return Err(Int8SourceError::InvalidResult); }
-            for chunk in &child.value().chunks {
-                step(&mut **control)?;
-                if chunk.chunk_id != next { return Err(Int8SourceError::InvalidResult); }
-                chunks.push(Arc::clone(chunk)); next += 1;
-            }
-            if child.chunk_range().end != next { return Err(Int8SourceError::InvalidResult); }
-        }
-        step(&mut **control)?;
-        Ok(ExtractionMapValue { chunks })
+        reduce(input, &mut **self.control.borrow_mut())
     }
+}
+
+pub(super) fn policy() -> ReductionPolicy {
+    ReductionPolicy { id: "lossless-independent-schema-values-source-order-v1", may_discard_information: false }
+}
+
+/// Both schedules retain the same sealed task finalizer and original-source
+/// occurrence checks. Selected heads change admitted work, never semantics.
+pub(super) fn map_output<C: DecodeStepControl>(chunk: &SourceChunk<'_>,
+    plan: &PreparedInt8BatchExtraction, native: Int8ExtractRun, mask_cap: u64,
+    remaining: &mut GroundingBudget, control: &mut C)
+    -> Result<MapOutput<ExtractionMapValue>, Int8SourceError> {
+    step(control)?;
+    if plan.source().text() != chunk.text() || plan.source().total_token_count() != chunk.tokens()
+        || !fits(native.model_work, plan.planned_work())
+        || native.result.output.mask_node_visit_charge > mask_cap {
+        return Err(Int8SourceError::InvalidResult);
+    }
+    // Recompute exact schema/JSON/field/EOS invariants from the genuine plan.
+    plan.plan.verify_completed(&native)?;
+    let fields = original_fields(chunk, &native.result.source_fields, remaining, control)?;
+    step(control)?;
+    Ok(MapOutput { chunk_id: chunk.id(), value: ExtractionMapValue { chunks: vec![Arc::new(MappedExtractionChunk {
+        chunk_id: chunk.id(), source_span: chunk.span(), native, original_fields: fields })] } })
+}
+
+pub(super) fn reduce<C: DecodeStepControl>(input: ReduceInput<'_, ExtractionMapValue>, control: &mut C)
+    -> Result<ExtractionMapValue, Int8SourceError> {
+    step(control)?;
+    let count = input.children.iter().try_fold(0_usize, |n, child| n.checked_add(child.value().chunks.len()))
+        .ok_or(Int8SourceError::InvalidResult)?;
+    let mut chunks = Vec::new(); chunks.try_reserve_exact(count).map_err(|_| ExtractError::AllocationRefused)?;
+    let mut next = input.children.first().ok_or(Int8SourceError::InvalidResult)?.chunk_range().start;
+    for child in input.children {
+        if child.chunk_range().start != next { return Err(Int8SourceError::InvalidResult); }
+        for chunk in &child.value().chunks {
+            step(control)?;
+            if chunk.chunk_id != next { return Err(Int8SourceError::InvalidResult); }
+            chunks.push(Arc::clone(chunk)); next += 1;
+        }
+        if child.chunk_range().end != next { return Err(Int8SourceError::InvalidResult); }
+    }
+    step(control)?;
+    Ok(ExtractionMapValue { chunks })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn complete<C: DecodeStepControl>(expected: Int8ExtractionMapPreflight,
+    total: GroundingBudget, remaining: GroundingBudget, work: Int8Work, masks: u64,
+    mapped: MapReduceResult<ExtractionMapValue>, cap: u64, control: &mut C)
+    -> Result<Int8ExtractionMapRun, Int8SourceMapError> {
+    step(control)?;
+    let execution = if expected.selected_rows.is_some() { INT8_EXTRACTION_MAP_SELECTED_EXECUTION }
+        else { INT8_EXTRACTION_MAP_EXECUTION };
+    let mut run = Int8ExtractionMapRun { schema_version: 1, execution,
+        numerics_profile: STRICT_INT8_PROFILE, semantics: SEMANTICS, grounding: expected.grounding,
+        planned_model_work: expected.work, model_work: work, reserved_mask_node_visits: expected.masks,
+        mask_node_visit_charge: masks, verification_used: ExtractionMapVerification {
+            fields: total.max_fields.checked_sub(remaining.max_fields).ok_or(Int8SourceMapError::WorkLimit)?,
+            matches: total.max_matches.checked_sub(remaining.max_matches).ok_or(Int8SourceMapError::WorkLimit)?,
+            scan_steps: total.max_scan_steps.checked_sub(remaining.max_scan_steps).ok_or(Int8SourceMapError::WorkLimit)? },
+        untrusted_fields: ["mapped.root.value"], mapped,
+        request_binding: expected.request_binding, result_binding: [0; 32] };
+    run.result_binding = result_binding(&run, cap, control)?;
+    expected.verify_completed_with_control(&run, control)?;
+    check_size(&run, cap).map_err(Int8SourceError::from)?;
+    step(control)?;
+    Ok(run)
 }
 
 fn original_fields<C: DecodeStepControl>(chunk: &SourceChunk<'_>, fields: &[SourceFieldEvidence],
