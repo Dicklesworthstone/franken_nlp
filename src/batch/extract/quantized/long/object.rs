@@ -11,6 +11,9 @@ use crate::{
         RootObjectResult, RootObjectSchema, ROOT_OBJECT_DERIVATION, ROOT_OBJECT_RECONCILIATION},
 };
 
+/// Shared-layer partial-object maps with the same original-schema reconciliation.
+pub mod cohort;
+
 pub const INT8_OBJECT_MAP_EXECUTION: &str = "portable-int8-partial-root-object-document-map-v1";
 pub const ROOT_OBJECT_MAP_PROMPT: &str = "extract-present-atomic-root-properties-only-v1";
 
@@ -127,6 +130,23 @@ impl Int8ObjectExtractionPlanner {
     pub fn plan_document_with_control<'s, C: DecodeStepControl>(&self, source: &'s str,
         original_request: &ExtractionBatchArgs, limits: Int8ObjectExtractionMapLimits, control: &mut C)
         -> Result<PreparedInt8ObjectExtractionMap<'s>, Int8ObjectExtractionMapError> {
+        self.plan_document_with_projection_control(source, original_request, limits, None, control)
+    }
+    /// Install the complete legal-token selection policy before quoting any
+    /// whole-document model work. The original schema and its required set
+    /// remain independently bound even when partial native schemas coincide.
+    pub fn plan_document_selected_with_control<'s, C: DecodeStepControl>(&self, source: &'s str,
+        original_request: &ExtractionBatchArgs, limits: Int8ObjectExtractionMapLimits,
+        selected_rows: Int8JsonSparseLimits, control: &mut C)
+        -> Result<PreparedInt8ObjectExtractionMap<'s>, Int8ObjectExtractionMapError> {
+        selected_rows.validate().map_err(Int8ExtractError::from).map_err(Int8SourceError::from)
+            .map_err(Int8SourceMapError::from)?;
+        self.plan_document_with_projection_control(source, original_request, limits, Some(selected_rows), control)
+    }
+    fn plan_document_with_projection_control<'s, C: DecodeStepControl>(&self, source: &'s str,
+        original_request: &ExtractionBatchArgs, limits: Int8ObjectExtractionMapLimits,
+        selected_rows: Option<Int8JsonSparseLimits>, control: &mut C)
+        -> Result<PreparedInt8ObjectExtractionMap<'s>, Int8ObjectExtractionMapError> {
         poll(control)?;
         limits.reconciliation_workspace_bytes()?;
         let schema = RootObjectSchema::derive(&original_request.schema, self.compiler_limits(),
@@ -137,7 +157,11 @@ impl Int8ObjectExtractionPlanner {
         let request = ExtractionBatchArgs { schema: copy(schema.partial_schema())?,
             grounding: original_request.grounding, budget: original_request.budget };
         let before = self.map_document_encoding_work().map_err(|_| Int8ObjectExtractionMapError::Admission)?;
-        let mapped = self.inner.plan_document_with_control(source, &request, limits.mapping, control)?;
+        let mapped = match selected_rows {
+            None => self.inner.plan_document_with_control(source, &request, limits.mapping, control),
+            Some(selected) => self.inner.plan_document_selected_with_control(source, &request,
+                limits.mapping, selected, control),
+        }?;
         let after = self.map_document_encoding_work().map_err(|_| Int8ObjectExtractionMapError::Admission)?;
         let encoding_work = match (before, after) {
             (None, None) => None,
@@ -181,6 +205,7 @@ impl Int8ObjectExtractionMapPreflight {
     pub fn chunk_count(&self) -> usize { self.mapped.chunk_count() }
     pub fn planned_work(&self) -> Int8Work { self.mapped.planned_work() }
     pub fn reserved_mask_visits(&self) -> u64 { self.mapped.reserved_mask_visits() }
+    pub fn selected_rows(&self) -> Option<Int8JsonSparseLimits> { self.mapped.selected_rows() }
     pub fn execution_version(&self) -> &'static str { INT8_OBJECT_MAP_EXECUTION }
     pub fn verify_completed(&self, run: &Int8ObjectExtractionMapRun) -> Result<(), Int8ObjectExtractionMapError> {
         self.verify_completed_with_control(run, &mut VerificationOnly)

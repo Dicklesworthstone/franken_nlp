@@ -74,6 +74,36 @@ fn run(prepared: PreparedInt8ExtractionMap<'_>, args: &ExtractionBatchArgs,
     prepared.execute_cohorts_with_driver(&ids, memory,
         |plans, _, _, _| Ok(raw(plans, args, json)), &mut Continue)
 }
+/// Private deterministic numerical boundary for composed object regressions.
+/// Real selected plans, every window, map reduction and private completion
+/// bindings still execute; these fixtures never claim native-model evidence.
+pub(crate) fn scripted_map<C: DecodeStepControl>(prepared: PreparedInt8ExtractionMap<'_>,
+    args: &ExtractionBatchArgs, json: &[String], memory: Option<Int8ExtractionMapCohortBudget>,
+    windows: &mut Vec<usize>, control: &mut C) -> Result<Int8ExtractionMapCohortRun, Int8SourceMapError> {
+    assert_eq!(json.len(), prepared.preflight_metadata().chunk_count());
+    let ids: Vec<_> = prepared.execution_identities().cloned().collect();
+    let memory = match memory { Some(memory) => memory,
+        None => budget(prepared.cohort_requirements(8192)?) };
+    let mut next = 0;
+    prepared.execute_cohorts_with_driver(&ids, memory, |plans, _, _, _| {
+        windows.push(plans.len());
+        let end = next + plans.len();
+        let mut planned_work = Int8Work::default();
+        let mut model_work = Int8Work::default();
+        let mut group_steps = 0;
+        let sequences = plans.iter().zip(&json[next..end]).map(|(plan, json)| {
+            let row = raw_row(plan, args, Some(json));
+            planned_work = add_work(planned_work, plan.planned_work()).unwrap();
+            model_work = add_work(model_work, row.model_work).unwrap();
+            group_steps = group_steps.max(row.model_work.forward_positions);
+            row
+        }).collect();
+        next = end;
+        Ok(Int8ExtractCohortRun { schema_version: 1, execution: INT8_EXTRACT_COHORT_EXECUTION.to_owned(),
+            sequences, group_steps, planned_work, model_work })
+    }, control)
+}
+
 struct Serial<'a> { args: &'a ExtractionBatchArgs }
 impl Driver for Serial<'_> {
     fn capacity(&self) -> usize { 8192 }

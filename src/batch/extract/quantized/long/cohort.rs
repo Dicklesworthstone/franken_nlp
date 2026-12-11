@@ -474,4 +474,4 @@ fn cohort_binding<C: DecodeStepControl>(run: &Int8ExtractionMapCohortRun, cap: u
     writer.finish()
 }
 
-#[cfg(test)] mod tests;
+#[cfg(test)] pub(crate) mod tests;

@@ -8,6 +8,8 @@ use crate::{
     tasks::extract::object_reconcile::{RootObjectLimits, RootObjectSchema},
 };
 
+mod cohort;
+
 /// Explicit opt-in to partial root objects. The original caller schema stays
 /// in mapping.request; only the sealed object planner derives chunk schemas.
 pub struct Int8ObjectExtractionMapConfig {

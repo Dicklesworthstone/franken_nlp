@@ -6,13 +6,13 @@ use crate::{native_engine::{decode::DecodeCancellationKind, constrained::JsonDec
     tasks::{ir::ScoreSpace, mapreduce::{ChunkLimits, ExecutionLimits}},
     tokenizer::pinned_controls, grammar::runtime::JsonProgram};
 const SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["quote"],"properties":{"quote":{"type":"string","maxLength":64,"x-fnlp-source":"verbatim"}}}"#;
-struct Continue;
+pub(super) struct Continue;
 impl DecodeStepControl for Continue { fn checkpoint(&mut self, _: usize) -> Option<DecodeCancellationKind> { None } }
-fn args(schema: &str, grounding: ExtractionBatchGrounding) -> ExtractionBatchArgs {
+pub(super) fn args(schema: &str, grounding: ExtractionBatchGrounding) -> ExtractionBatchArgs {
     ExtractionBatchArgs { schema: schema.to_owned(), grounding, budget: TaskBudget { max_input_tokens: 8192,
         max_output_tokens: 64, max_output_bytes: 1 << 20, max_grammar_states: 4096, max_kv_bytes: 1 << 31 } }
 }
-fn source_args() -> ExtractionBatchArgs { args(SCHEMA, ExtractionBatchGrounding::SourceMembership) }
+pub(super) fn source_args() -> ExtractionBatchArgs { args(SCHEMA, ExtractionBatchGrounding::SourceMembership) }
 fn base_planner() -> Int8ExtractionBatchPlanner {
     let controls = pinned_controls::pinned().unwrap();
     let eos = controls.template_controls().entries().iter().find(|e| e.special && e.surface == IM_END).unwrap().id;
@@ -39,8 +39,8 @@ fn base_limits() -> Int8ExtractionMapLimits {
 }
 
 
-const STRUCTURAL: &str = r#"{"type":"object","additionalProperties":false,"properties":{"a":{"type":"number"},"b":{"type":"string","maxLength":16}},"required":["a","b"]}"#;
-const SOURCE: &str = "éAéA      éAéA";
+pub(super) const STRUCTURAL: &str = r#"{"type":"object","additionalProperties":false,"properties":{"a":{"type":"number"},"b":{"type":"string","maxLength":16}},"required":["a","b"]}"#;
+pub(super) const SOURCE: &str = "éAéA      éAéA";
 
 struct Control { polls: usize, stop: usize, cause: DecodeCancellationKind }
 impl Default for Control {
@@ -52,8 +52,8 @@ impl DecodeStepControl for Control {
         (self.polls == self.stop).then_some(self.cause)
     }
 }
-fn planner() -> Int8ObjectExtractionPlanner { Int8ObjectExtractionPlanner::new(base_planner()).unwrap() }
-fn limits() -> Int8ObjectExtractionMapLimits {
+pub(super) fn planner() -> Int8ObjectExtractionPlanner { Int8ObjectExtractionPlanner::new(base_planner()).unwrap() }
+pub(super) fn limits() -> Int8ObjectExtractionMapLimits {
     Int8ObjectExtractionMapLimits { mapping: base_limits(),
         reconciliation: RootObjectLimits { max_properties: 16, max_origins: 128,
             max_input_bytes: 1 << 20, max_json_bytes: 1 << 20,
@@ -63,14 +63,14 @@ fn prepare<'s>(planner: &Int8ObjectExtractionPlanner, source: &'s str, args: &Ex
     limits: Int8ObjectExtractionMapLimits) -> PreparedInt8ObjectExtractionMap<'s> {
     planner.plan_document_with_control(source, args, limits, &mut Continue).unwrap()
 }
-fn complementary(prepared: &PreparedInt8ObjectExtractionMap<'_>, number: &str, text: &str) -> Vec<String> {
+pub(super) fn complementary(prepared: &PreparedInt8ObjectExtractionMap<'_>, number: &str, text: &str) -> Vec<String> {
     let count = prepared.preflight_metadata().chunk_count(); assert!(count >= 2);
     let mut values = vec!["{}".to_owned(); count];
     values[0] = format!("{{\"a\":{number}}}");
     values[count - 1] = format!("{{\"b\":{}}}", serde_json::to_string(text).unwrap());
     values
 }
-fn grounded_values(prepared: &PreparedInt8ObjectExtractionMap<'_>) -> Vec<String> {
+pub(super) fn grounded_values(prepared: &PreparedInt8ObjectExtractionMap<'_>) -> Vec<String> {
     prepared.mapped.chunks.chunks().iter().map(|chunk| {
         if chunk.text().contains("éA") { r#"{"quote":"éA"}"#.to_owned() } else { "{}".to_owned() }
     }).collect()

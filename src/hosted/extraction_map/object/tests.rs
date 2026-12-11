@@ -9,7 +9,7 @@ use crate::{
     validation::grounded_fields::GroundingBudget,
 };
 
-fn config() -> Int8ObjectExtractionMapConfig {
+pub(super) fn config() -> Int8ObjectExtractionMapConfig {
     Int8ObjectExtractionMapConfig { mapping: ExtractionMapConfig {
         request: ExtractionBatchArgs {
             schema: r#"{"type":"object","additionalProperties":false,"properties":{"a":{"type":"integer"}},"required":["a"]}"#.to_owned(),
