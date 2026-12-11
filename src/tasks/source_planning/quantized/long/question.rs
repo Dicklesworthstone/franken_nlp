@@ -17,6 +17,8 @@ use crate::validation::grounded_fields::scan_occurrences;
 mod planning;
 mod execution;
 pub(super) mod binding;
+/// Shared-layer selected-row execution of complete independent passage QA.
+pub mod cohort;
 /// Explicit evidence-only neural synthesis; independent passage QA is unchanged.
 pub mod synthesis;
 
@@ -58,6 +60,8 @@ pub struct Int8QuestionPreflight {
     verification: GroundingBudget,
     request_binding: [u8; 32],
     max_result_bytes: u64,
+    cohort_chunks: usize,
+    selected_rows: Option<usize>,
 }
 impl fmt::Debug for Int8QuestionPreflight {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

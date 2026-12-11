@@ -3,9 +3,11 @@
 use super::*;
 use crate::{tasks::{answer::ANSWER_TASK_VERSION,
     source_planning::quantized::long::question::{SourceQuestion, Int8QuestionRun}},
-    tokenizer::untrusted::UntrustedEncoding};
+    tokenizer::untrusted::UntrustedEncoding,
+    validation::grounded_fields::{SourceFieldEvidence, VerifiedSourceSpan}};
 #[cfg(test)] use crate::tasks::source_planning::quantized::Int8SourceError;
 mod synthesis;
+mod cohort;
 
 impl NlpEngine {
     /// Apply one question to every nonblank source chunk and retain all passage
@@ -72,7 +74,7 @@ impl NlpEngine {
                 let expected = prepared.preflight_metadata();
                 // Every chunk remains funded, including whitespace ranges and
                 // transient native payloads that are lifted into source answers.
-                let temporary = reduction_bytes(config, expected.chunk_count())?;
+                let temporary = question_reduction_bytes(config, expected.chunk_count())?;
                 let output_bytes = prepared.max_result_bytes();
                 let admitted = scheduled::admit(prepared.execution_identities(),
                     invocation.artifact(), &input.planner, control)?;
@@ -91,6 +93,10 @@ fn validate_question(config: &SourceMapConfig<SourceQuestion>, source_bytes: usi
     encoding: &UntrustedEncoding)
     -> Result<(), HostedError> {
     validate_common(config, source_bytes, kv_bytes)?;
+    validate_question_task(config, encoding)
+}
+fn validate_question_task(config: &SourceMapConfig<SourceQuestion>, encoding: &UntrustedEncoding)
+    -> Result<(), HostedError> {
     if config.identity.task_spec != ANSWER_TASK_VERSION { return Err(HostedError::ModelIdentity); }
     config.task.validate().map_err(HostedError::SourceMap)?;
     let byte_limit = match encoding {
@@ -108,6 +114,20 @@ fn input_bytes(source_capacity: usize, config: &SourceMapConfig<SourceQuestion>,
         .map_err(|_| HostedError::Limits("INT8 question map encoding admission"))?;
     sum(&[source_capacity as u64, config.task.question.capacity() as u64,
         config.preparation_reserve_bytes, encoding])
+}
+
+/// The independent citation scanner can grow to the original verification
+/// allowance before rejecting a bad native result. Fund its temporary vector
+/// alongside all retained lifted evidence, including on refusal paths.
+fn question_reduction_bytes(config: &SourceMapConfig<SourceQuestion>, chunks: usize)
+    -> Result<u64, HostedError> {
+    let verification = config.task.verification;
+    let fields = (verification.max_fields as u64).checked_mul(std::mem::size_of::<SourceFieldEvidence>() as u64)
+        .ok_or(HostedError::Limits("INT8 question verification field arithmetic"))?;
+    let spans = (verification.max_matches as u64).checked_mul(std::mem::size_of::<VerifiedSourceSpan>() as u64)
+        .and_then(|bytes| bytes.checked_mul(2))
+        .ok_or(HostedError::Limits("INT8 question verification occurrence arithmetic"))?;
+    sum(&[reduction_bytes(config, chunks)?, fields, spans])
 }
 
 #[cfg(test)] mod tests;

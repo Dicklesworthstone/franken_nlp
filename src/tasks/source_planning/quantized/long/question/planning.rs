@@ -1,5 +1,6 @@
 //! Exact question-aware sizing and complete pre-model admission.
 use super::*;
+use crate::native_engine::constrained_int8::sparse::Int8JsonSparseLimits;
 
 struct Capacity { chunks: ChunkLimits, scaffold: usize, non_source: usize }
 
@@ -11,6 +12,27 @@ impl SourceTaskPlanner {
     pub fn preflight_int8_question_with_control<C: DecodeStepControl>(&self, source: &str,
         question: &SourceQuestion, budget: TaskBudget, context: &PlanContext<'_>,
         planning: SourcePlanningLimits, mapping: Int8SourceMapLimits, control: &mut C)
+        -> Result<Int8QuestionPreflight, Int8SourceMapError> {
+        self.preflight_int8_question_strategy(source, question, budget, context, planning, mapping, None, control)
+    }
+
+    /// Price the complete legal-row policy before aggregate model-work admission.
+    /// The question, actual passage manifest and tokenizer ledger are unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub fn preflight_int8_question_selected_with_control<C: DecodeStepControl>(&self, source: &str,
+        question: &SourceQuestion, budget: TaskBudget, context: &PlanContext<'_>,
+        planning: SourcePlanningLimits, mapping: Int8SourceMapLimits,
+        selected: Int8JsonSparseLimits, control: &mut C)
+        -> Result<Int8QuestionPreflight, Int8SourceMapError> {
+        selected.validate().map_err(Int8SourceError::from)?;
+        self.preflight_int8_question_strategy(source, question, budget, context, planning, mapping, Some(selected), control)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn preflight_int8_question_strategy<C: DecodeStepControl>(&self, source: &str,
+        question: &SourceQuestion, budget: TaskBudget, context: &PlanContext<'_>,
+        planning: SourcePlanningLimits, mapping: Int8SourceMapLimits,
+        selected: Option<Int8JsonSparseLimits>, control: &mut C)
         -> Result<Int8QuestionPreflight, Int8SourceMapError> {
         question.validate()?;
         mapping.validate(budget, planning)?;
@@ -28,15 +50,17 @@ impl SourceTaskPlanner {
             let prompt = cap.scaffold.checked_add(answer.document().total_token_count())
                 .ok_or(Int8SourceMapError::WorkLimit)?;
             check_prompt(&cap, chunk, prompt, budget)?;
-            let work = constrained_int8::planned_work(prompt, budget.max_output_tokens as usize)
-                .map_err(Int8SourceError::from)?;
+            let work = match selected {
+                Some(selected) => constrained_int8::sparse::planned_work(prompt, budget.max_output_tokens as usize, selected),
+                None => constrained_int8::planned_work(prompt, budget.max_output_tokens as usize),
+            }.map_err(Int8SourceError::from)?;
             charge(&mut expected, work, mapping)?;
         }
         if expected.native_chunks == 0 { return Err(Int8SourceMapError::EmptySource); }
         expected.request_binding = binding::request(source, question, budget, context, planning,
             mapping, self, &chunks, control)?;
         checkpoint(control)?;
-        Ok(expected)
+        bind_selected(expected, selected, control)
     }
 
     /// Prepare every nonblank passage on the existing native answer compiler.
@@ -46,6 +70,27 @@ impl SourceTaskPlanner {
     pub fn plan_int8_question_with_control<'s, C: DecodeStepControl>(&self, source: &'s str,
         question: &SourceQuestion, budget: TaskBudget, context: &PlanContext<'_>,
         planning: SourcePlanningLimits, mapping: Int8SourceMapLimits, control: &mut C)
+        -> Result<PreparedInt8Question<'s>, Int8SourceMapError> {
+        self.plan_int8_question_strategy(source, question, budget, context, planning, mapping, None, control)
+    }
+
+    /// Compile all nonblank passages with the exact selected-row policy before
+    /// charging the whole invocation. No legal grammar token is discarded.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_int8_question_selected_with_control<'s, C: DecodeStepControl>(&self, source: &'s str,
+        question: &SourceQuestion, budget: TaskBudget, context: &PlanContext<'_>,
+        planning: SourcePlanningLimits, mapping: Int8SourceMapLimits,
+        selected: Int8JsonSparseLimits, control: &mut C)
+        -> Result<PreparedInt8Question<'s>, Int8SourceMapError> {
+        selected.validate().map_err(Int8SourceError::from)?;
+        self.plan_int8_question_strategy(source, question, budget, context, planning, mapping, Some(selected), control)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_int8_question_strategy<'s, C: DecodeStepControl>(&self, source: &'s str,
+        question: &SourceQuestion, budget: TaskBudget, context: &PlanContext<'_>,
+        planning: SourcePlanningLimits, mapping: Int8SourceMapLimits,
+        selected: Option<Int8JsonSparseLimits>, control: &mut C)
         -> Result<PreparedInt8Question<'s>, Int8SourceMapError> {
         question.validate()?;
         mapping.validate(budget, planning)?;
@@ -62,6 +107,7 @@ impl SourceTaskPlanner {
                 passages: vec![AnswerPassage { id: copy(PASSAGE_ID)?, text: copy(chunk.text())? }],
                 options: question.options, budget };
             let plan = self.plan_int8_with_control(&request, context, planning, control)?;
+            let plan = match selected { Some(selected) => plan.with_selected_rows(selected)?, None => plan };
             check_prompt(&cap, chunk, plan.prompt_tokens(), budget)?;
             charge(&mut expected, plan.planned_work(), mapping)?;
             indices.push(Some(plans.len())); plans.push(plan);
@@ -69,10 +115,23 @@ impl SourceTaskPlanner {
         if expected.native_chunks == 0 { return Err(Int8SourceMapError::EmptySource); }
         expected.request_binding = binding::request(source, question, budget, context, planning,
             mapping, self, &chunks, control)?;
+        let expected = bind_selected(expected, selected, control)?;
         checkpoint(control)?;
         Ok(PreparedInt8Question { chunks, plans, plan_indices: indices, mapping,
             options: question.options, verification: question.verification, expected })
     }
+}
+
+fn bind_selected<C: DecodeStepControl>(mut expected: Int8QuestionPreflight,
+    selected: Option<Int8JsonSparseLimits>, control: &mut C)
+    -> Result<Int8QuestionPreflight, Int8SourceMapError> {
+    if let Some(selected) = selected {
+        expected.selected_rows = Some(selected.max_rows_per_step);
+        expected.request_binding = binding::derived_request_with_checkpoints(
+            b"fnlp-int8-selected-question-request-v1", expected.request_binding,
+            &selected.max_rows_per_step, &mut || checkpoint(control).map_err(Int8SourceMapError::from))?;
+    }
+    Ok(expected)
 }
 
 fn capacity<C: DecodeStepControl>(planner: &SourceTaskPlanner, question: &SourceQuestion,
@@ -176,7 +235,8 @@ fn metadata(chunks: &ChunkPlan<'_>, verification: GroundingBudget, mapping: Int8
     Ok(Int8QuestionPreflight { source_span: VerifiedSourceSpan { byte_start: first.byte_start,
         byte_end: last.byte_end, scalar_start: first.scalar_start, scalar_end: last.scalar_end },
         chunks: chunks.chunks().len(), native_chunks: 0, work: Int8Work::default(), masks: 0, verification,
-        request_binding: [0; 32], max_result_bytes: mapping.reduction.max_result_bytes as u64 })
+        request_binding: [0; 32], max_result_bytes: mapping.reduction.max_result_bytes as u64,
+        cohort_chunks: mapping.reduction.map_batch_chunks, selected_rows: None })
 }
 fn charge(expected: &mut Int8QuestionPreflight, work: Int8Work, limits: Int8SourceMapLimits)
     -> Result<(), Int8SourceMapError> {

@@ -7,20 +7,20 @@ use crate::{native_engine::strict_int8::STRICT_INT8_EXECUTION,
 
 struct Continue;
 impl DecodeStepControl for Continue { fn checkpoint(&mut self, _: usize) -> Option<DecodeCancellationKind> { None } }
-fn planner() -> SourceTaskPlanner {
+pub(super) fn planner() -> SourceTaskPlanner {
     let controls = pinned_controls::pinned().unwrap();
     let eos = controls.template_controls().entries().iter().find(|e| e.special && e.surface == IM_END).unwrap().id;
     SourceTaskPlanner::pinned(controls.template_controls(), eos).unwrap()
 }
-fn budget() -> TaskBudget {
+pub(super) fn budget() -> TaskBudget {
     TaskBudget { max_input_tokens: 8192, max_output_tokens: 64, max_output_bytes: 1 << 20,
         max_grammar_states: 4096, max_kv_bytes: 1 << 31 }
 }
-fn question() -> SourceQuestion {
+pub(super) fn question() -> SourceQuestion {
     SourceQuestion { question: "Who is named? private-question-token".to_owned(), options: AnswerOptions::default(),
         verification: GroundingBudget::default() }
 }
-fn identity(p: &SourceTaskPlanner) -> ExecutionIdentity {
+pub(super) fn identity(p: &SourceTaskPlanner) -> ExecutionIdentity {
     let d = Sha256Digest::of_bytes(b"private question-map test fixture");
     ExecutionIdentity { schema_version: 1, source_revision: "fixture".to_owned(), logical_model_digest: d,
         artifact_format: "fixture".to_owned(), quant_recipe: "int8-fixture".to_owned(), packing_set_digest: d,
@@ -32,7 +32,7 @@ fn identity(p: &SourceTaskPlanner) -> ExecutionIdentity {
         calibration_digest: d, decision_policy_digest: d, backend_semantic_version: STRICT_INT8_EXECUTION.to_owned(),
         host_class: None, compiler_identity: None }
 }
-fn limits() -> Int8SourceMapLimits {
+pub(super) fn limits() -> Int8SourceMapLimits {
     let mut work = Int8Work::default();
     work.forward_positions = u64::MAX; work.projected_logits = u64::MAX; work.attention_pairs = u64::MAX;
     work.projections.dot_products = u64::MAX; work.projections.multiply_accumulates = u64::MAX;
@@ -47,7 +47,7 @@ fn prepare<'s>(p: &SourceTaskPlanner, source: &'s str, q: &SourceQuestion, l: In
     p.plan_int8_question_with_control(source, q, budget(), &PlanContext::new(&id, budget()).unwrap(),
         SourcePlanningLimits::default(), l, &mut Continue).unwrap()
 }
-fn raw(chunk: &SourceChunk<'_>) -> AnswerResult {
+pub(super) fn raw(chunk: &SourceChunk<'_>) -> AnswerResult {
     let quote = chunk.text().chars().find(|c| !c.is_whitespace()).unwrap().to_string();
     let spans = scan_occurrences(chunk.text(), &quote, &mut GroundingBudget::default()).unwrap();
     let occurrence = if spans.len() == 1 { SourceOccurrence::Anchored } else { SourceOccurrence::Ambiguous };

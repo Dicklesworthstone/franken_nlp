@@ -10,15 +10,20 @@ impl PreparedInt8Question<'_> {
         self.check_plans(admitted)?;
         preflight_plans(&self.plans, admitted, engine)
     }
-    fn check_plans(&self, admitted: &[ExecutionIdentity]) -> Result<(), Int8SourceMapError> {
+    pub(super) fn check_plans(&self, admitted: &[ExecutionIdentity]) -> Result<(), Int8SourceMapError> {
         verify_identities(&self.plans, admitted)?;
         if self.plan_indices.len() != self.chunks.chunks().len()
+            || self.expected.chunks != self.plan_indices.len()
+            || self.expected.cohort_chunks != self.mapping.reduction.map_batch_chunks
             || self.expected.native_chunks != self.plans.len()
-            || !self.plan_indices.iter().filter_map(|index| *index).eq(0..self.plans.len()) {
+            || !self.plan_indices.iter().filter_map(|index| *index).eq(0..self.plans.len())
+            || self.chunks.chunks().iter().zip(&self.plan_indices)
+                .any(|(chunk, index)| has_text(chunk.text()) != index.is_some()) {
             return Err(Int8SourceMapError::Admission);
         }
         for plan in &self.plans {
             if !matches!(&plan.finalizer, Finalizer::Answer(_, options) if *options == self.options)
+                || plan.selected_rows().map(|selected| selected.max_rows_per_step) != self.expected.selected_rows
                 || plan.execution_identity().task_spec != ANSWER_TASK_VERSION {
                 return Err(Int8SourceMapError::Admission);
             }
@@ -48,7 +53,7 @@ impl PreparedInt8Question<'_> {
     }
     // Private corruption-test seam only. Public entrypoints always use the SAME
     // native driver as the source portfolio, never a caller-supplied fake model.
-    pub(super) fn execute_with_driver<D: SourceDriver>(self, admitted: &[ExecutionIdentity], driver: D)
+    pub(super) fn execute_with_driver<D: SourceDriver>(&self, admitted: &[ExecutionIdentity], driver: D)
         -> Result<Int8QuestionRun, Int8SourceMapError> {
         self.check_plans(admitted)?;
         let driver = RefCell::new(driver);
