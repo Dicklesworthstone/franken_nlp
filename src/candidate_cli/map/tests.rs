@@ -2,7 +2,10 @@
 use super::*;
 
 pub(in crate::candidate_cli) fn command(task: &str, extra: &[&str]) -> MapCommand {
-    let mut args = vec!["candidate", "map", "--task", task, "--model", "local.fnlpq", "--memory-mib", "8192"];
+    // Ordinary QA now admits the same complete source/verification peak as
+    // its scheduled variants; the default 64-chunk ceiling exceeds 8 GiB.
+    let memory = if task == "answer" { "16384" } else { "8192" };
+    let mut args = vec!["candidate", "map", "--task", task, "--model", "local.fnlpq", "--memory-mib", memory];
     args.extend_from_slice(extra);
     let matches = super::super::definition().try_get_matches_from(args).unwrap();
     let CandidateCommand::Map(command) = CandidateCommand::from_matches(&matches).unwrap()

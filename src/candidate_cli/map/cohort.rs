@@ -13,9 +13,18 @@ impl MapCommand {
         let Some(width) = self.cohort_chunks else {
             return if self.max_selected_rows.is_some() { Err(CandidateError::Arguments) } else { Ok(None) };
         };
+        // Recheck semantic selection before private IO, even when a caller
+        // mutates an already parsed command. A cohort must not ignore another
+        // task's options or silently turn a synthesis request into a map.
+        self.kind()?;
+        self.question.validate(&self.task)?;
+        self.extraction.validate(&self.task)?;
+        self.extraction.object_limits(self)?;
+        self.entities.limits(&self.task, self.max_map_result_bytes)?;
         if !(1..=MAX_BATCH_ROWS).contains(&width) || width > self.max_chunks
-            || self.extraction.prefill()?.is_some() || self.task == "answer"
-            || self.extraction.reconcile_object || self.summary.synthesis.synthesize_summary
+            || self.extraction.prefill()?.is_some() || self.summary.synthesis.synthesize_summary
+            || self.question.synthesis.synthesize_answer
+            || (self.task == "extract" && self.options.is_some())
             || self.summary.limits(self.max_map_result_bytes)?.is_some()
             || self.keyphrases.limits(self.max_map_result_bytes)?.is_some() {
             return Err(CandidateError::Arguments);

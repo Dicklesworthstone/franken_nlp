@@ -1,7 +1,8 @@
 # Complete-document INT8 structured chunk cohorts
 
-The native INT8 document planners can execute extraction, NER, keyphrases and
-cited-summary chunks in shared-layer cohorts. Each row keeps an independent
+The native INT8 document planners can execute extraction, root-object
+reconciliation, NER, keyphrases, cited summaries and passage QA in shared-layer
+cohorts. Each row keeps an independent
 prompt, causal KV state, grammar, task allowance and finalizer. The complete
 original document is partitioned losslessly before inference; a failed later
 window refuses the whole result.
@@ -17,25 +18,31 @@ production graph and DSR prerequisites remain separate blockers.
 | Task | Scalar coordinator | Persistent numerical team |
 | --- | --- | --- |
 | Exact-schema extraction | `NlpEngine::extract_int8_document_cohorts` | `NlpEngine::extract_int8_document_cohorts_with_threads` |
+| Reconciled root-object extraction | `NlpEngine::extract_int8_object_document_cohorts` | `NlpEngine::extract_int8_object_document_cohorts_with_threads` |
 | NER, keyphrases, cited summaries | `NlpEngine::map_int8_source_cohorts` | `NlpEngine::map_int8_source_cohorts_with_threads` |
+| Independent passage QA | `NlpEngine::answer_int8_document_cohorts` | `NlpEngine::answer_int8_document_cohorts_with_threads` |
 
-Both families accept the existing resident model, owned source, shared planner
+All families accept the existing resident model, owned source, shared planner
 and vocabulary, map configuration, explicit `Int8JsonSparseLimits`, kernel and
 cancellation token. The team variant additionally accepts its total compute
 thread count, including the coordinator. Its one persistent team spans every
 chunk window; cohort width and thread count are independent.
 
-For extraction, set `config.limits.mapping.reduction.map_batch_chunks`. For
-source tasks, set `config.mapping.reduction.map_batch_chunks`. The width must be
+For extraction, set `config.limits.mapping.reduction.map_batch_chunks`; for
+object extraction, set `config.mapping.limits.mapping.reduction.map_batch_chunks`.
+For source tasks and QA, set `config.mapping.reduction.map_batch_chunks`. The width must be
 1 through 64 and no greater than the declared document chunk ceiling. A short
 final window retains its actual row count. These new methods opt into the
 cohort schedule; existing serial methods keep their original behavior.
 
-The source methods cover the existing `SourceMapTask` variants: NER,
-keyphrases and cited summaries. Passage QA, neural synthesis, root-object
-reconciliation and durable/corpus adapters require their own explicitly
-composed entrypoints. The returned source document can be passed through the
-existing independently verified entity-union reducer.
+The generic source methods cover the existing `SourceMapTask` variants: NER,
+keyphrases and cited summaries. Object extraction uses
+`Int8ObjectExtractionMapConfig` and its original-schema planner. QA uses
+`SourceMapConfig<SourceQuestion>` so the exact question, typed answer options
+and complete citation-verification limits remain attached to every passage.
+The returned source document can also be passed through the independently
+verified entity-union reducer. Neural synthesis and durable/corpus adapters
+retain their separate explicitly composed entrypoints.
 
 ## Selected projection before admission
 
@@ -45,6 +52,13 @@ selected-row policy before adding whole-document model work. The source
 planner also exposes `preflight_int8_map_selected_with_control` for metadata
 planning. This allows an exact selected projection allowance to be admitted
 without first requiring the larger full-vocabulary work reservation.
+
+Object extraction uses
+`Int8ObjectExtractionPlanner::plan_document_selected_with_control`. QA uses
+`SourceTaskPlanner::plan_int8_question_selected_with_control` and
+`preflight_int8_question_selected_with_control`. They install the selected
+policy before summing complete-document work, while preserving both original
+and partial schema authorities or the exact repeated question and manifest.
 
 `max_rows_per_step` ranges from 1 through 166144. Every legal token remains a
 candidate: if the complete legal set exceeds the ceiling, decoding refuses
@@ -68,6 +82,16 @@ ceiling for the declared simultaneous window. Their memory-limit types are
 Prepared maps independently quote the componentwise peak over every actual
 window, including the ragged final window.
 
+`Int8ObjectExtractionMapConfig::cohort_requirements` delegates the native
+window quote while keeping its original/partial schemas and reconciliation
+workspace separately charged. QA's prepared `cohort_requirements` uses
+`Int8SourceMapCohortRequirement` and only real nonblank rows. Its host retains
+the full logical source/result frontier and explicitly reserves custom
+verification fields plus two sets of occurrence spans. Native token arrays
+remain in transient workspace/reduction storage; the final QA result has a
+tokenless output claim. The same verification reservation also applies to
+ordinary hosted QA.
+
 The quote includes all simultaneous native contexts, native scratch and RoPE,
 decoder/task workspace, and the complete transient per-row result envelopes.
 A small final map-result cap cannot discount the larger transient result
@@ -86,8 +110,8 @@ delivery.
 
 ## Completion and exact source semantics
 
-The result types are `Int8ExtractionMapCohortRun` and
-`Int8SourceMapCohortRun`. Each has:
+The result types are `Int8ExtractionMapCohortRun`, `Int8SourceMapCohortRun`,
+`Int8ObjectExtractionMapCohortRun` and `Int8QuestionCohortRun`. Each has:
 
 - `document`: the complete original map result, in source order;
 - `cohorts`: actual cohort/chunk counts, shared decoder steps, planned work and
@@ -105,8 +129,24 @@ Extraction retains exact JSON strings, including bounded decimal spellings;
 it does not round-trip them through a numeric JSON value. Source membership
 and built-in task finalizers independently verify the original UTF-8 bytes,
 Unicode-scalar coordinates and ambiguity. Chunk results remain independent;
-cohort scheduling does not establish a global summary, a merged root object,
-overlapping analysis or equivalence to a single long context.
+cohort scheduling alone does not establish a global summary, overlapping
+analysis or equivalence to a single long context.
+
+The explicit object family reconciles only the complete sealed partial map.
+Its unchanged reducer validates against the original schema, preserves exact
+bounded decimal values and all equal-value origins, and treats nested values
+atomically. Conflicts or missing original required properties refuse the
+whole document; no missing value is synthesized.
+
+QA preserves all independent passage answers, abstentions and original
+citations. Whitespace ranges retain their logical source coverage but allocate
+no native row. Cohort windows follow the original logical chunk partition;
+blank-only windows make no native call. Thus `.cohorts.chunks` equals the
+document's native passage count and `.cohorts.cohorts` counts nonempty windows,
+while the logical document may contain more chunks and map batches. The
+private completion check independently recomputes these physical counters.
+An entirely blank source is refused, and no answer is promoted by majority
+vote or relabeled as a calibrated global answer.
 
 Late cancellation prevents successful publication. When native work already
 returned a typed cancellation, a later checkpoint preserves that original

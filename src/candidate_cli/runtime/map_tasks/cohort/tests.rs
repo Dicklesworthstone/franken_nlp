@@ -14,6 +14,7 @@ impl Write for NoIo {
 fn selected(task: &str) -> MapCommand {
     let mut flags = vec!["--cohort-chunks", "3", "--compute-threads", "4"];
     if task == "extract" { flags.extend(["--schema", "private-schema.json"]); }
+    if task == "answer" { flags.extend(["--question", "private-question.txt"]); }
     let mut command = command(task, &flags);
     command.host.memory_mib = 32768;
     command
@@ -21,9 +22,11 @@ fn selected(task: &str) -> MapCommand {
 
 #[test]
 fn runtime_rechecks_cohort_peak_and_schedule_before_any_private_io() {
-    for task in ["extract", "ner", "keyphrases", "summarize"] {
+    for (task, object) in [("extract", false), ("extract", true), ("ner", false),
+        ("keyphrases", false), ("summarize", false), ("answer", false)] {
         for corrupt in 0..4 {
             let mut command = selected(task);
+            command.extraction.reconcile_object = object;
             let (mut args, mut limits) = command.validate().unwrap();
             match corrupt {
                 0 => limits.compute.workspace_bytes -= 1,
@@ -37,17 +40,34 @@ fn runtime_rechecks_cohort_peak_and_schedule_before_any_private_io() {
     }
 }
 
-struct Control { calls: usize, stop_at: usize, cause: DecodeCancellationKind }
+#[test]
+fn runtime_rechecks_changed_task_semantics_before_private_io() {
+    for corrupt in 0..4 {
+        let mut command = selected(if corrupt == 0 { "answer" } else { "extract" });
+        let (args, limits) = command.validate().unwrap();
+        match corrupt {
+            0 => command.question.synthesis.synthesize_answer = true,
+            1 => command.options = Some("private-options.json".into()),
+            2 => command.task = "answer".to_owned(),
+            _ => command.task = "ner".to_owned(),
+        }
+        assert_eq!(execute(command, args, limits, &mut NoIo, &mut NoIo),
+            Err(CandidateError::Arguments), "{corrupt}");
+    }
+}
+
+pub(super) struct Control { pub(super) calls: usize, pub(super) stop_at: usize,
+    pub(super) cause: DecodeCancellationKind }
 impl DecodeStepControl for Control {
     fn checkpoint(&mut self, _: usize) -> Option<DecodeCancellationKind> {
         self.calls += 1;
         (self.calls >= self.stop_at).then_some(self.cause)
     }
 }
-fn continuing() -> Control {
+pub(super) fn continuing() -> Control {
     Control { calls: 0, stop_at: usize::MAX, cause: DecodeCancellationKind::PollQuota }
 }
-fn facts() -> ArtifactIdentity {
+pub(super) fn facts() -> ArtifactIdentity {
     ArtifactIdentity { model_id: "Nanbeige4.2-3B".to_owned(),
         revision: "f56ec5a9650268aa098496734743c25ea778bd2d".to_owned(),
         recipe_id: "metadata-only-cohort-planning-fixture".to_owned(),

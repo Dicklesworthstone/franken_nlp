@@ -5,6 +5,7 @@ use crate::candidate_cli::map::tests::command;
 fn selected(task: &str, extra: &[&str]) -> MapCommand {
     let mut flags = vec!["--cohort-chunks", "3"];
     if task == "extract" { flags.extend(["--schema", "schema.json"]); }
+    if task == "answer" { flags.extend(["--question", "question.txt"]); }
     flags.extend_from_slice(extra);
     let mut command = command(task, &flags);
     command.host.memory_mib = 32768;
@@ -13,8 +14,10 @@ fn selected(task: &str, extra: &[&str]) -> MapCommand {
 
 #[test]
 fn explicit_chunk_cohorts_preserve_task_and_complete_document_allowances() {
-    for task in ["extract", "ner", "keyphrases", "summarize"] {
-        let ordinary = command(task, if task == "extract" { &["--schema", "s"] } else { &[] });
+    for task in ["extract", "ner", "keyphrases", "summarize", "answer"] {
+        let ordinary = command(task, match task {
+            "extract" => &["--schema", "s"], "answer" => &["--question", "q"], _ => &[],
+        });
         let (_, ordinary_limits) = ordinary.validate().unwrap();
         assert!(ordinary.cohort_selection().unwrap().is_none());
         for workers in ["1", "2", "7", "64"] {
@@ -48,7 +51,7 @@ fn selected_projection_caps_do_not_discount_context_output_or_worker_storage() {
 
 #[test]
 fn simultaneous_native_rows_and_workers_have_an_exact_peak_admission_boundary() {
-    for task in ["extract", "ner", "keyphrases", "summarize"] {
+    for task in ["extract", "ner", "keyphrases", "summarize", "answer"] {
         for threads in ["1", "4"] {
             let selected = selected(task, &["--compute-threads", threads]);
             let (args, mut limits) = selected.validate().unwrap();
@@ -86,11 +89,10 @@ fn invalid_geometry_and_incompatible_global_modes_refuse_before_io() {
         assert_eq!(selected.execute(&mut NoIo, &mut NoIo), Err(CandidateError::Arguments));
     }
     for (task, flags) in [
-        ("extract", vec!["--reconcile-object"]),
         ("summarize", vec!["--reduce-summary"]),
         ("summarize", vec!["--synthesize-summary"]),
         ("keyphrases", vec!["--reduce-keyphrases"]),
-        ("answer", vec!["--question", "private-question.txt"]),
+        ("answer", vec!["--synthesize-answer"]),
     ] {
         assert_eq!(selected(task, &flags).execute(&mut NoIo, &mut NoIo),
             Err(CandidateError::Arguments));
@@ -118,7 +120,7 @@ fn clap_rejects_ambiguous_schedules_and_selection_without_explicit_cohorts() {
 
 #[test]
 fn compact_input_and_exact_entity_union_keep_the_explicit_cohort_schedule() {
-    for task in ["extract", "ner", "keyphrases", "summarize"] {
+    for task in ["extract", "ner", "keyphrases", "summarize", "answer"] {
         let selected = selected(task, &["--input-encoding", "safe-bpe-v1"]);
         selected.validate().unwrap();
         assert!(selected.encoding.limits(&selected).unwrap().is_some());
@@ -129,4 +131,44 @@ fn compact_input_and_exact_entity_union_keep_the_explicit_cohort_schedule() {
     let help = super::super::definition().render_long_help().to_string();
     assert!(help.contains("--cohort-chunks"));
     assert!(help.contains("never prunes candidates"));
+}
+
+#[test]
+fn exact_object_reconciliation_keeps_two_workspace_owners_beside_native_cohorts() {
+    let ordinary = selected("extract", &[]);
+    let (plain_args, plain_limits) = ordinary.validate().unwrap();
+    for workers in ["1", "4"] {
+        let object = selected("extract", &["--reconcile-object", "--compute-threads", workers]);
+        let (args, mut limits) = object.validate().unwrap();
+        assert!(object.extraction.object_limits(&object).unwrap().is_some());
+        let object_bytes = object.extraction.object_workspace_bytes(&object).unwrap();
+        assert!(object_bytes > 0);
+        let peak = object.extraction.schedule_peak_bytes(&object, &args, limits).unwrap();
+        if workers == "1" {
+            let ordinary_peak = ordinary.extraction.schedule_peak_bytes(&ordinary, &plain_args, plain_limits).unwrap();
+            assert_eq!(peak - ordinary_peak, 2 * object_bytes);
+        }
+        limits.memory_bytes = peak - 1;
+        assert_eq!(object.extraction.check_schedule_memory(&object, &args, limits), Err(CandidateError::Arguments));
+        assert_eq!(object.work_ceiling(), ordinary.work_ceiling());
+        assert_eq!(object.max_total_mask_node_visits, ordinary.max_total_mask_node_visits);
+    }
+    selected("extract", &["--reconcile-object", "--input-encoding", "safe-bpe-v1"])
+        .validate().unwrap();
+}
+
+#[test]
+fn question_peak_prices_the_actual_complete_citation_and_occurrence_allowances() {
+    use crate::validation::grounded_fields::{SourceFieldEvidence, VerifiedSourceSpan};
+    let small = selected("answer", &["--max-qa-citations", "3", "--max-qa-evidence-spans", "7"]);
+    let large = selected("answer", &["--max-qa-citations", "30", "--max-qa-evidence-spans", "70"]);
+    let (small_args, small_limits) = small.validate().unwrap();
+    let (large_args, large_limits) = large.validate().unwrap();
+    let a = small.extraction.schedule_peak_bytes(&small, &small_args, small_limits).unwrap();
+    let b = large.extraction.schedule_peak_bytes(&large, &large_args, large_limits).unwrap();
+    assert_eq!(b - a, 27 * std::mem::size_of::<SourceFieldEvidence>() as u64
+        + 2 * 63 * std::mem::size_of::<VerifiedSourceSpan>() as u64);
+    assert_eq!(small.cohort_requirements(small_limits).unwrap(), large.cohort_requirements(large_limits).unwrap());
+    assert_eq!(small.work_ceiling(), large.work_ceiling());
+    assert_eq!(small.max_total_mask_node_visits, large.max_total_mask_node_visits);
 }

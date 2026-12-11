@@ -1420,7 +1420,7 @@ for schema extraction, source tasks, passage QA and complete-result semantics.
 
 ### Complete-document structured chunk cohorts
 
-`fnlp candidate map --task extract|ner|keyphrases|summarize` accepts
+`fnlp candidate map --task extract|ner|keyphrases|summarize|answer` accepts
 `--cohort-chunks N` to execute up to 64 independently constrained source chunks
 through shared native INT8 layers. It supports bounded compact input and an
 optional persistent `--compute-threads` team. For example:
@@ -1429,6 +1429,12 @@ optional persistent `--compute-threads` team. For example:
 fnlp candidate map report.txt --task ner --reduce-entities \
   --model ./model.fnlpq --memory-mib "$MEMORY_MIB" \
   --cohort-chunks 4 --compute-threads 4 --input-encoding safe-bpe-v1
+
+fnlp candidate map report.txt --task extract --schema schema.json --reconcile-object \
+  --model ./model.fnlpq --memory-mib "$MEMORY_MIB" --cohort-chunks 4
+
+fnlp candidate map report.txt --task answer --question question.txt \
+  --model ./model.fnlpq --memory-mib "$MEMORY_MIB" --cohort-chunks 4
 ```
 
 Each chunk retains its original task/KV allowance, exact source evidence and
@@ -1437,12 +1443,20 @@ loaded. Whole-document work, masks and tokenizer ledgers never renew between
 windows. `--max-selected-rows` bounds the complete legal-token projection;
 exceeding that ceiling refuses rather than pruning candidates.
 
-The completed result has `output.document` and `output.cohorts`, with original
-ordered results or the explicitly requested exact NER union plus physical
-grouping counters. A failed later chunk publishes no successful document.
-Omitting the flag retains the existing map route. This explicit schedule
-rejects `--prefill-rows`, passage QA, root-object reconciliation, global
-summary/keyphrase reducers and neural synthesis before private IO.
+The completed result has `output.document` and `output.cohorts`, with the
+original semantic result plus physical grouping counters. Extraction can
+explicitly reconcile complementary root properties against the original
+schema; equal exact values retain every origin, while conflicts and missing
+required properties refuse the complete result. Passage QA repeats the same
+private question for each nonblank chunk and preserves all distinct answers,
+abstentions and original-source citations. Blank logical ranges remain
+visible and consume no native row. Neither route renews its original source
+verification allowance at a chunk boundary.
+
+A failed later chunk publishes no successful document. Omitting the flag
+retains the existing map route. This explicit schedule rejects
+`--prefill-rows`, global summary/keyphrase reducers and neural synthesis
+before private IO. The exact NER union remains available.
 
 See the [CLI contract](docs/candidate-long-document-cli.md#native-int8-chunk-cohorts)
 and [library API guide](docs/native-int8-structured-map-cohorts.md). Source

@@ -135,7 +135,7 @@ impl ExtractionArgs {
         -> Result<(), CandidateError> {
         let object_bytes = self.object_workspace_bytes(command)?;
         if limits.compute.threads == 1 && self.prefill()?.is_none() && object_bytes == 0
-            && command.cohort_chunks.is_none() { return Ok(()); }
+            && command.cohort_chunks.is_none() && command.task != "answer" { return Ok(()); }
         if self.schedule_peak_bytes(command, args, limits)? > limits.memory_bytes {
             return Err(CandidateError::Arguments);
         }
@@ -158,7 +158,9 @@ impl ExtractionArgs {
         // Price the complete retained frontier, original-coordinate scans and
         // a separately transferred input owner, not one chunk multiplied only
         // after allocation. The host independently reserves its actual counts.
-        let verification = self.verification()?;
+        let verification = if command.task == "answer" {
+            command.question.verification()?
+        } else { self.verification()? };
         let fields = (verification.max_fields as u64).checked_mul(std::mem::size_of::<SourceFieldEvidence>() as u64)
             .ok_or(CandidateError::Arguments)?;
         let spans = (verification.max_matches as u64).checked_mul(std::mem::size_of::<VerifiedSourceSpan>() as u64)

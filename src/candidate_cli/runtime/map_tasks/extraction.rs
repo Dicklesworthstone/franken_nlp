@@ -1,6 +1,6 @@
 //! Exact-schema document extraction; all actual chunks compile before weights.
 use super::*;
-mod object;
+pub(super) mod object;
 use super::super::extraction as compiler;
 use crate::{
     batch::extract::{ExtractionBatchArgs, quantized::{Int8ExtractionBatchPlanner,

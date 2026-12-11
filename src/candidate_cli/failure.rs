@@ -40,6 +40,10 @@ impl From<HostedError> for CandidateError {
             HostedError::Model(_) | HostedError::ModelIdentity | HostedError::ResourceDomain => Self::Identity,
             HostedError::Chat(error) => chat(error),
             HostedError::Source(error) => source(error),
+            HostedError::SourceMap(error) => error.cancellation()
+                .map(Self::cancelled).unwrap_or(Self::Execution),
+            HostedError::Int8ObjectExtractionMap(error) => error.cancellation()
+                .map(Self::cancelled).unwrap_or(Self::Execution),
             HostedError::Extraction(error) => extraction(error),
             HostedError::Classification(error) => {
                 use crate::tasks::classify::quantized::Int8ClassificationError as E;
@@ -224,6 +228,13 @@ mod tests {
                 HostedError::Chat(Int8ChatError::Chat(ChatError::Native(GenerationError::Cancelled(cause)))),
                 HostedError::Source(Int8SourceError::Extraction(Int8ExtractError::Native(
                     Int8JsonError::Decode(JsonDecodeError::Cancelled(cause))))),
+                HostedError::SourceMap(Int8SourceError::Cancelled(cause).into()),
+                HostedError::Int8ObjectExtractionMap(
+                    crate::batch::extract::quantized::long::object::Int8ObjectExtractionMapError::Map(
+                        Int8SourceError::Cancelled(cause).into())),
+                HostedError::Int8ObjectExtractionMap(
+                    crate::batch::extract::quantized::long::object::Int8ObjectExtractionMapError::Reconciliation(
+                        crate::tasks::extract::object_reconcile::RootObjectError::Cancelled(cause))),
                 HostedError::Source(Int8SourceError::Planning(SourcePlanningError::Summary(
                     crate::tasks::summarize::SummaryError::Extraction(ExtractError::Decode(JsonDecodeError::Cancelled(cause))))))] {
                 let classified = CandidateError::from(error);

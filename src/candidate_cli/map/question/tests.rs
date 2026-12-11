@@ -62,6 +62,22 @@ fn question_mapping_keeps_all_native_and_serialized_value_ceilings() {
     let help = definition().render_long_help().to_string();
     assert!(help.contains("--question")); assert!(help.contains("without majority voting or a global answer"));
 }
+
+#[test]
+fn ordinary_scalar_qa_does_not_bypass_complete_verification_memory_admission() {
+    let mut cmd = command("answer", &["--question", "q", "--max-qa-citations", "1000000",
+        "--max-qa-evidence-spans", "1000000"]);
+    cmd.host.memory_mib = 32768;
+    let (args, mut limits) = cmd.validate().unwrap();
+    assert!(cmd.cohort_chunks.is_none());
+    assert!(cmd.extraction.prefill().unwrap().is_none());
+    assert_eq!(limits.compute.threads, 1);
+    let peak = cmd.extraction.schedule_peak_bytes(&cmd, &args, limits).unwrap();
+    limits.memory_bytes = peak;
+    cmd.extraction.check_schedule_memory(&cmd, &args, limits).unwrap();
+    limits.memory_bytes -= 1;
+    assert_eq!(cmd.extraction.check_schedule_memory(&cmd, &args, limits), Err(CandidateError::Arguments));
+}
 #[cfg(not(feature = "asupersync-runtime"))]
 #[test]
 fn disabled_runtime_or_invalid_question_mode_performs_no_source_question_model_or_output_io() {

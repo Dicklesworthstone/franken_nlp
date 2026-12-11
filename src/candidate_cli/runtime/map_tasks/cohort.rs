@@ -1,6 +1,8 @@
 //! Explicit complete-document native cohorts. Every actual chunk and window
 //! preflights before materializing weights; no successful prefix is published.
 use super::*;
+mod object;
+mod question;
 use super::super::extraction as compiler;
 use crate::{
     batch::extract::{ExtractionBatchArgs, quantized::Int8ExtractionBatchPlanner,
@@ -60,10 +62,13 @@ fn publication_cap(command: &MapCommand) -> Result<usize, CandidateError> {
 
 pub(super) fn execute(command: MapCommand, args: CandidateArgs, limits: Limits,
     input: &mut impl Read, output: &mut impl Write) -> Result<(), CandidateError> {
-    if command.kind()? == crate::tasks::BuiltInTask::Extract {
-        return extraction(command, args, limits, input, output);
+    match command.kind()? {
+        crate::tasks::BuiltInTask::Answer => question::execute(command, args, limits, input, output),
+        crate::tasks::BuiltInTask::Extract if command.extraction.reconcile_object =>
+            object::execute(command, args, limits, input, output),
+        crate::tasks::BuiltInTask::Extract => extraction(command, args, limits, input, output),
+        _ => source(command, args, limits, input, output),
     }
-    source(command, args, limits, input, output)
 }
 
 #[allow(clippy::too_many_arguments)]

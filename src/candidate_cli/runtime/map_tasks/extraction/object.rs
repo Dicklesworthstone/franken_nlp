@@ -98,13 +98,20 @@ pub(super) fn execute(command: MapCommand, args: CandidateArgs, limits: Limits,
         evidence: "non_authoritative", model_id: &facts.model_id, source_revision: &facts.revision,
         source_root_sha256: &facts.source_root_sha256, logical_model_sha256: &facts.logical_model_sha256,
         quant_recipe: &facts.recipe_id, output: result.result() };
-    let response = ObjectResponse { response, root_object: ObjectSelection::new(reconciliation) };
+    let response = wrap_response(response, reconciliation);
     let response = encoding::EncodedResponse { response, input_encoding: report.as_ref() };
     let response = compute::Response { response: &response, compute: result.compute() };
     // Keep the guarded partial map AND final object beside the caller schema
     // reserve through the last checked external write.
     publish_checked(&response, command.max_map_result_bytes + 4096, output,
         &|| session.remaining().map(|_| ()))
+}
+
+/// Keep the explicit partial-object policy in every scheduling mode's public
+/// envelope while the extracted JSON remains an exact serialized string.
+pub(in crate::candidate_cli::runtime::map_tasks) fn wrap_response<T: Serialize>(
+    response: T, limits: RootObjectLimits) -> impl Serialize {
+    ObjectResponse { response, root_object: ObjectSelection::new(limits) }
 }
 
 #[derive(Serialize)]

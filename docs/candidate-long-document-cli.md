@@ -71,7 +71,8 @@ No second model, alternate tokenizer or inference retry is introduced.
 
 ## Native INT8 chunk cohorts
 
-Add `--cohort-chunks N` for extraction, NER, keyphrases or cited summaries.
+Add `--cohort-chunks N` for extraction, root-object reconciliation, NER,
+keyphrases, cited summaries or independent passage QA.
 This explicitly schedules up to N independent chunks through shared native
 layers. N must be 1 through 64 and no greater than `--max-chunks`; a ragged
 final window uses only its actual rows. Width 1 selects the same explicit
@@ -89,20 +90,32 @@ fnlp candidate map document.txt --task extract --schema schema.json \
 
 fnlp candidate map report.txt --task summarize \
   --model ./model.fnlpq --memory-mib "$MEMORY_MIB" --cohort-chunks 4
+
+fnlp candidate map document.txt --task extract --schema schema.json --reconcile-object \
+  --model ./model.fnlpq --memory-mib "$MEMORY_MIB" \
+  --cohort-chunks 4 --compute-threads 4
+
+fnlp candidate map report.txt --task answer --question question.txt \
+  --model ./model.fnlpq --memory-mib "$MEMORY_MIB" \
+  --cohort-chunks 3 --input-encoding safe-bpe-v1
 ```
 
 Set `MEMORY_MIB` to an explicit allowance that fits the host and the complete
 modeled request peak. Multiple simultaneous contexts and their retained
 results require more memory than a single serial chunk. The CLI checks the
 declared native/window, worker, preparation, reduction and output peak before
-opening private source, options, schema or model files.
+opening private source, question, options, schema or model files. Object
+reconciliation adds separate caller and hosted original/partial-schema and
+reducer ownership. QA prices the actual `--max-qa-citations` and
+`--max-qa-evidence-spans` allowances, including independent occurrence scans;
+ordinary scalar QA also checks that complete peak before private IO.
 
-The cohort route compiles every actual schema/source plan and preflights all
+The cohort route compiles every actual schema/source/question plan and preflights all
 future windows before weight materialization. It applies the exact selected
 projection strategy before summing whole-document work. The same retained
 planner then reconstructs the plans inside the host under the original
 tokenizer ledger. Both plans and the completed result remain bound to the
-original document, task, schema, ceilings and physical schedule.
+original document, exact question or schema, task, ceilings and physical schedule.
 
 `--max-selected-rows R` requires `--cohort-chunks`. Its domain is 1 through
 166144, with default 166144. It bounds the complete set of legal token rows at
@@ -121,12 +134,14 @@ nonrenewable operation ledger.
 | Combination | Cohort behavior |
 | --- | --- |
 | `--task extract --schema FILE` | Ordered independent exact-schema JSON strings |
+| `--task extract --schema FILE --reconcile-object` | Complete partial maps followed by exact original-schema object reconciliation |
 | `--task ner` | Ordered independent entity results and original evidence |
 | `--task ner --reduce-entities` | Existing exact surface/type union after complete cohort verification |
 | `--task keyphrases` | Independent per-chunk phrase rankings |
 | `--task summarize` | Independent cited chunk summaries |
+| `--task answer --question FILE` | Independent question-aware answers or abstentions for every nonblank passage |
 | `--prefill-rows` | Rejected as an incompatible schedule |
-| `--task answer`, `--reconcile-object`, `--reduce-keyphrases`, `--reduce-summary`, neural synthesis | Rejected before private IO |
+| `--reduce-keyphrases`, `--reduce-summary`, neural summary/answer synthesis | Rejected before private IO |
 
 The complete candidate response places the original semantic document under
 `output.document` and cohort/chunk counts, shared decoder steps, planned work
@@ -134,6 +149,26 @@ and actual work under `output.cohorts`. The optional top-level `compute` and
 `input_encoding` reports retain their existing meanings. Extraction JSON
 remains an exact string, including decimal spellings and escapes. The NER
 union is derived only after verification of the original complete map.
+
+Object mode retains the existing top-level `root_object` policy, schema
+derivation and limits metadata. Under `output.document`, `partial_map`
+preserves every exact native JSON string and `object` contains the reconciled
+original-schema object and all origins. Only root required fields become
+optional in each chunk; nested objects and arrays remain atomic. Equal exact
+decimal values may share an origin group without rewriting the native JSON.
+Conflicts or missing final required fields refuse the complete invocation.
+
+For QA, the question file remains private and is repeated with the exact
+passage manifest in each actual prompt. `output.document` retains the existing
+independent-passage answer contract: differing answers remain visible, with
+no voting, ranking or synthesized global answer. Every citation is independently
+checked against the original source under one cumulative verification budget.
+Whitespace chunks retain their logical coverage without native execution.
+`output.cohorts.chunks` counts nonblank native passages, and
+`output.cohorts.cohorts` counts only logical windows containing native rows;
+the document's logical map-batch count may therefore be larger. An entirely
+blank document is refused. Source membership establishes exact byte/scalar
+evidence, not semantic truth or calibrated answer confidence.
 
 The host retains source, preparation, native/workspace and reduction owners
 until every numerical worker physically joins. Returned output and CLI
