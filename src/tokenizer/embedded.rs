@@ -185,6 +185,8 @@ pub struct EmbeddedTokenizer {
     tokenizer: SpBpeTokenizer,
     configured_bos_id: i32,
     configured_eos_id: i32,
+    /// Whether all release-bound tokenizer assets are available for verification.
+    pinned_assets: bool,
 }
 
 impl EmbeddedTokenizer {
@@ -216,6 +218,7 @@ impl EmbeddedTokenizer {
             configured_bos_id: tokenizer.configured_bos_id(),
             configured_eos_id: tokenizer.configured_eos_id(),
             tokenizer,
+            pinned_assets: true,
         })
     }
 
@@ -249,6 +252,7 @@ impl EmbeddedTokenizer {
             configured_bos_id: tokenizer.configured_bos_id(),
             configured_eos_id: tokenizer.configured_eos_id(),
             tokenizer,
+            pinned_assets: false,
         })
     }
 
@@ -295,7 +299,8 @@ impl EmbeddedTokenizer {
     }
 
     /// Refuse an artifact whose checked `TOKENIZER_MODEL` section differs from
-    /// the tokenizer embedded in this executable.
+    /// this tokenizer. The pinned constructor also verifies `TOKENIZER_CONFIG`;
+    /// synthetic constructors preserve model-only compatibility.
     pub fn verify_artifact(
         &self,
         artifact: &FnlpqArtifact,
@@ -316,6 +321,10 @@ impl EmbeddedTokenizer {
                 binary_sha256: self.sha256,
                 artifact_sha256,
             });
+        }
+        if !self.pinned_assets {
+            // Synthetic constructors have no pinned configuration authority.
+            return Ok(());
         }
         let config_section = artifact.sections().iter()
             .find(|section| section.kind == SectionKind::TokenizerConfig)
@@ -353,6 +362,9 @@ impl EmbeddedTokenizer {
                     artifact_sha256,
                 },
             ));
+        }
+        if !self.pinned_assets {
+            return Ok(());
         }
         let config_section = artifact.sections().iter()
             .find(|section| section.kind == SectionKind::TokenizerConfig)
