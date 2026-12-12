@@ -117,10 +117,19 @@ impl Error for EmbeddedTokenizerError {
 pub enum TokenizerArtifactIntegrityError {
     /// A checked artifact unexpectedly has no `TOKENIZER_MODEL` section.
     MissingTokenizerModelSection,
+    /// Missing tokenizer configuration section.
+    MissingTokenizerConfigSection,
     /// A checked directory entry could not be resolved back to its stored bytes.
     UnavailableTokenizerModelSection { ordinal: u64 },
+    /// Unreadable tokenizer configuration section.
+    UnavailableTokenizerConfigSection { ordinal: u64 },
     /// The binary and artifact carry different tokenizer byte strings.
     DigestMismatch {
+        binary_sha256: [u8; 32],
+        artifact_sha256: [u8; 32],
+    },
+    /// Artifact and binary tokenizer configuration disagree.
+    ConfigDigestMismatch {
         binary_sha256: [u8; 32],
         artifact_sha256: [u8; 32],
     },
@@ -132,9 +141,22 @@ impl fmt::Display for TokenizerArtifactIntegrityError {
             Self::MissingTokenizerModelSection => {
                 formatter.write_str("checked artifact has no TOKENIZER_MODEL section")
             }
+            Self::MissingTokenizerConfigSection => {
+                formatter.write_str("checked artifact has no TOKENIZER_CONFIG section")
+            }
             Self::UnavailableTokenizerModelSection { ordinal } => write!(
                 formatter,
                 "checked artifact TOKENIZER_MODEL section ordinal={ordinal} has no readable stored bytes"
+            ),
+            Self::UnavailableTokenizerConfigSection { ordinal } => write!(
+                formatter,
+                "checked artifact TOKENIZER_CONFIG section ordinal={ordinal} has no readable stored bytes"
+            ),
+            Self::ConfigDigestMismatch { binary_sha256, artifact_sha256 } => write!(
+                formatter,
+                "tokenizer configuration digest mismatch binary_sha256={} artifact_sha256={}; next=use fnlp pull for a matching artifact or install a matching binary release",
+                digest_hex(binary_sha256),
+                digest_hex(artifact_sha256),
             ),
             Self::DigestMismatch {
                 binary_sha256,
@@ -295,6 +317,15 @@ impl EmbeddedTokenizer {
                 artifact_sha256,
             });
         }
+        let config_section = artifact.sections().iter()
+            .find(|section| section.kind == SectionKind::TokenizerConfig)
+            .ok_or(TokenizerArtifactIntegrityError::MissingTokenizerConfigSection)?;
+        let config_bytes = artifact.section_bytes(config_section.ordinal).ok_or(
+            TokenizerArtifactIntegrityError::UnavailableTokenizerConfigSection {
+                ordinal: config_section.ordinal,
+            },
+        )?;
+        verify_config_digest(Sha256::digest(config_bytes).into())?;
         Ok(())
     }
 
@@ -323,8 +354,26 @@ impl EmbeddedTokenizer {
                 },
             ));
         }
+        let config_section = artifact.sections().iter()
+            .find(|section| section.kind == SectionKind::TokenizerConfig)
+            .ok_or(TokenizerArtifactIntegrityError::MissingTokenizerConfigSection)
+            .map_err(VerifyArtifactTokenizerError::Integrity)?;
+        let config_digest = artifact.raw_section_sha256(config_section.ordinal)
+            .map_err(VerifyArtifactTokenizerError::Read)?;
+        verify_config_digest(config_digest).map_err(VerifyArtifactTokenizerError::Integrity)?;
         Ok(())
     }
+}
+
+fn verify_config_digest(artifact_sha256: [u8; 32]) -> Result<(), TokenizerArtifactIntegrityError> {
+    let binary_sha256 = PINNED_TOKENIZER_DIGESTS.config.into_bytes();
+    if artifact_sha256 != binary_sha256 {
+        return Err(TokenizerArtifactIntegrityError::ConfigDigestMismatch {
+            binary_sha256,
+            artifact_sha256,
+        });
+    }
+    Ok(())
 }
 
 /// Full error boundary for a requested artifact path.
@@ -460,5 +509,20 @@ mod digest_tests {
             PINNED_TOKENIZER_CONFIG_BYTES, PINNED_SPECIAL_TOKENS_MAP_BYTES].map(Sha256Digest::of_bytes);
         assert_eq!(PINNED_TOKENIZER_DIGESTS.identity_assets(), expected);
         assert_eq!(PINNED_TOKENIZER_DIGESTS.model, expected[0]);
+    }
+
+    #[test]
+    fn artifact_config_must_match_compiled_tokenizer_configuration() {
+        let pinned: [u8; 32] = Sha256::digest(PINNED_TOKENIZER_CONFIG_BYTES).into();
+        assert!(verify_config_digest(pinned).is_ok());
+        let mut changed = pinned;
+        changed[0] ^= 1;
+        assert_eq!(
+            verify_config_digest(changed).unwrap_err(),
+            TokenizerArtifactIntegrityError::ConfigDigestMismatch {
+                binary_sha256: pinned,
+                artifact_sha256: changed,
+            },
+        );
     }
 }
