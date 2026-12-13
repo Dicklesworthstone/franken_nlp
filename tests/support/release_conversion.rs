@@ -47,8 +47,8 @@ pub fn canonical_receipt(artifact: &[u8]) -> String {
         final_disk_bytes: bytes,
         measured_disk_bytes: bytes,
         output_len: bytes,
-        fnlpq_file_sha256: framed_sha256_hex(digest_domain::FILE, &[artifact]).unwrap(),
-        artifact_raw_sha256: format!("{:x}", Sha256::digest(artifact)),
+        fnlpq_file_sha256: format!("{:x}", Sha256::digest(artifact)),
+        fnlpq_framed_sha256: framed_sha256_hex(digest_domain::FILE, &[artifact]).unwrap(),
         license_bundle_sha256: framed_sha256_hex(digest_domain::LICENSE_BUNDLE, &[&license_payload()]).unwrap(),
     }
     .canonical_json()

@@ -17,7 +17,7 @@ use std::{
 
 use super::{
     converter::ConversionReceipt,
-    format::{digest_domain, framed_stream_field_prefix, framed_stream_hasher},
+    format::{ArtifactHashers, FnlpqFileDigests},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -290,7 +290,7 @@ fn verify_package_records(staging_dir: &Path) -> Result<(ModelAssetReceipt, Conv
     }
     let conversion = parse_conversion_receipt(&conversion_bytes)?;
     verify_conversion_length(&conversion, receipt.artifact_bytes)?;
-    verify_conversion_digest("artifact_raw_sha256", &conversion.artifact_raw_sha256, &receipt.fnlpq_file_sha256)?;
+    verify_conversion_digest("fnlpq_file_sha256", &conversion.fnlpq_file_sha256, &receipt.fnlpq_file_sha256)?;
     let licenses = checked_license_files(staging_dir, &conversion)?;
     for (record, bytes) in receipt.license_bundle.iter().zip(&licenses) {
         if record.bytes != bytes.len() as u64 || record.sha256 != hex_digest(Sha256::digest(bytes)) {
@@ -320,7 +320,7 @@ fn verify_package_records(staging_dir: &Path) -> Result<(ModelAssetReceipt, Conv
             ),
         });
     }
-    let observed_whole = whole_hasher.verify(&conversion)?;
+    let observed_whole = verify_file_digests(whole_hasher.finish(), &conversion)?;
     if observed_whole != receipt.fnlpq_file_sha256 {
         return Err(PackageError::Integrity {
             member: "reconstruction".to_owned(),
@@ -486,7 +486,7 @@ fn split_artifact(
             path: source_path.to_owned(),
         });
     }
-    Ok((artifact_bytes, parts, whole_hasher.verify(conversion)?))
+    Ok((artifact_bytes, parts, verify_file_digests(whole_hasher.finish(), conversion)?))
 }
 
 fn hash_regular_file(
@@ -628,31 +628,16 @@ fn verify_conversion_length(conversion: &ConversionReceipt, bytes: u64) -> Resul
     Ok(())
 }
 
-/// Hash a single concatenated file in both namespaces used by the conversion receipt.
-struct ArtifactHashers {
-    raw: Sha256,
-    physical: Sha256,
-}
-
-impl ArtifactHashers {
-    fn new(bytes: u64) -> Self {
-        let mut physical = framed_stream_hasher(digest_domain::FILE, 1);
-        framed_stream_field_prefix(&mut physical, bytes);
-        Self { raw: Sha256::new(), physical }
-    }
-
-    fn update(&mut self, data: &[u8]) {
-        self.raw.update(data);
-        self.physical.update(data);
-    }
-
-    fn verify(self, conversion: &ConversionReceipt) -> Result<String, PackageError> {
-        let raw = hex_digest(self.raw.finalize());
-        let physical = hex_digest(self.physical.finalize());
-        verify_conversion_digest("artifact_raw_sha256", &conversion.artifact_raw_sha256, &raw)?;
-        verify_conversion_digest("fnlpq_file_sha256", &conversion.fnlpq_file_sha256, &physical)?;
-        Ok(raw)
-    }
+/// Check both identities. Only the raw file checksum enters the release manifest.
+fn verify_file_digests(
+    digests: FnlpqFileDigests,
+    conversion: &ConversionReceipt,
+) -> Result<String, PackageError> {
+    let raw = hex_digest(digests.fnlpq_file_sha256);
+    let framed = hex_digest(digests.fnlpq_framed_sha256);
+    verify_conversion_digest("fnlpq_file_sha256", &conversion.fnlpq_file_sha256, &raw)?;
+    verify_conversion_digest("fnlpq_framed_sha256", &conversion.fnlpq_framed_sha256, &framed)?;
+    Ok(raw)
 }
 
 fn verify_conversion_digest(field: &str, expected: &str, observed: &str) -> Result<(), PackageError> {
@@ -1141,12 +1126,13 @@ mod tests {
             };
             super::verify_file_record(&dir, &record, Some(&mut whole)).unwrap();
         }
+        let digests = whole.finish();
         assert_eq!(
-            super::hex_digest(whole.raw.finalize()),
+            super::hex_digest(digests.fnlpq_file_sha256),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
         );
         assert_eq!(
-            super::hex_digest(whole.physical.finalize()),
+            super::hex_digest(digests.fnlpq_framed_sha256),
             "cbd9dc14d23d9e4112428afbe80a7e1579ef128505314754a816730ce030f2d0",
         );
         let wrong = PackageFile { name: "part01".to_owned(), bytes: 2, sha256: "0".repeat(64) };

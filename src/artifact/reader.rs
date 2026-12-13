@@ -22,7 +22,8 @@ use sha2::{Digest, Sha256};
 
 use crate::artifact::converter::expected_nanbeige42_census;
 use crate::artifact::format::{
-    ArchTarget, BF16_VERBATIM_V1, CanonicalDtype, FORMAT_VERSION, FnlpqWriterInput, MAGIC,
+    ArchTarget, ArtifactHashers, BF16_VERBATIM_V1, CanonicalDtype, FORMAT_VERSION,
+    FnlpqFileDigests, FnlpqWriterInput, MAGIC,
     MAX_ALIGNMENT, MAX_ENTRIES, MAX_FILE_BYTES, MAX_HEADER_BYTES, PRELUDE_BYTES, PackingSetInput,
     SECTION_DIRECTORY_ENTRY_BYTES, SectionKind, SectionPayload, SectionRange, TensorInput,
     digest_domain, framed_sha256, framed_stream_field_prefix, framed_stream_hasher,
@@ -295,6 +296,47 @@ impl FnlpqRangeReader {
             })
     }
 
+    /// Compute both whole-file identities from the held descriptor, including
+    /// the prelude, directory and all padding. Keep this pass opt-in so ordinary
+    /// inference does not pay for a second traversal. As with mapping reads,
+    /// the caller owns file immutability and must release any mapping cursor first.
+    pub fn file_digests_with_checkpoint(
+        &self,
+        mut checkpoint: impl FnMut() -> Option<DecodeCancellationKind>,
+    ) -> Result<FnlpqFileDigests, FnlpqReadError> {
+        read_checkpoint(&mut checkpoint)?;
+        let mut file = self.file.lock().map_err(|_| FnlpqReadError::Io {
+            operation: "range-reader file lock",
+            detail: "poisoned file mutex".to_owned(),
+        })?;
+        file.rewind().map_err(|error| FnlpqReadError::Io {
+            operation: "rewind for file digests",
+            detail: error.to_string(),
+        })?;
+        let mut remaining = self.prelude.file_len;
+        let mut hashers = ArtifactHashers::new(remaining);
+        let mut scratch = [0_u8; RANGE_READ_CHUNK_BYTES];
+        while remaining != 0 {
+            let take = usize_from_u64(remaining.min(RANGE_READ_CHUNK_BYTES as u64), "file digest chunk")?;
+            read_exact_with_checkpoint(&mut *file, &mut scratch[..take], "read file digests", &mut checkpoint)?;
+            hashers.update(&scratch[..take]);
+            remaining -= take as u64;
+        }
+        read_checkpoint(&mut checkpoint)?;
+        let trailing = file.read(&mut scratch[..1]).map_err(|error| FnlpqReadError::Io {
+            operation: "check EOF after file digests",
+            detail: error.to_string(),
+        })?;
+        read_checkpoint(&mut checkpoint)?;
+        if trailing != 0 {
+            return Err(FnlpqReadError::Io {
+                operation: "check EOF after file digests",
+                detail: "artifact grew after preflight".to_owned(),
+            });
+        }
+        Ok(hashers.finish())
+    }
+
     /// Raw SHA-256 of one already preflighted stored section, computed with
     /// bounded scratch. This is distinct from the directory's domain-framed
     /// stored identity and is useful for matching embedded source assets.
@@ -354,17 +396,36 @@ impl FnlpqRangeReader {
             CheckedTensorMapping::RowSum => &tensor.row_sum,
         };
         let section = section_for(&self.sections, mapping.section_ordinal, "range-reader mapping")?;
+        self.open_verified_range(section, mapping.offset, mapping.len)
+    }
+
+    /// Stream one full checked section, without exposing adjacent alignment
+    /// padding or the next section. Drop the cursor before opening another
+    /// range on this reader.
+    pub fn open_section(&self, ordinal: u64) -> Result<VerifiedMappingReader<'_>, FnlpqReadError> {
+        let section = section_for(&self.sections, ordinal, "range-reader section")?;
+        self.open_verified_range(section, 0, section.stored_len)
+    }
+
+    fn open_verified_range(
+        &self,
+        section: &CheckedSection,
+        offset: u64,
+        len: u64,
+    ) -> Result<VerifiedMappingReader<'_>, FnlpqReadError> {
+        offset.checked_add(len).filter(|&end| end <= section.stored_len)
+            .ok_or_else(|| section_error(section, "mapping exceeds checked section range"))?;
+        let absolute = section.file_offset.checked_add(offset)
+            .ok_or_else(|| section_error(section, "mapping absolute offset overflow"))?;
         let mut file = self.file.lock().map_err(|_| FnlpqReadError::Io {
             operation: "range-reader file lock",
             detail: "poisoned file mutex".to_owned(),
         })?;
-        let absolute = section.file_offset.checked_add(mapping.offset)
-            .ok_or_else(|| section_error(section, "mapping absolute offset overflow"))?;
         file.seek(SeekFrom::Start(absolute)).map_err(|error| FnlpqReadError::Io {
             operation: "seek verified mapping",
             detail: error.to_string(),
         })?;
-        Ok(VerifiedMappingReader { file, remaining: mapping.len })
+        Ok(VerifiedMappingReader { file, remaining: len })
     }
 }
 
@@ -734,6 +795,13 @@ impl FnlpqArtifact {
     /// Packing-independent computational model identity.
     pub fn logical_model_sha256(&self) -> &str {
         &self.header.logical_model_sha256
+    }
+
+    /// Both identities over the exact checked bytes, without reserialization.
+    pub fn file_digests(&self) -> FnlpqFileDigests {
+        let mut hashers = ArtifactHashers::new(self.prelude.file_len);
+        hashers.update(&self.bytes);
+        hashers.finish()
     }
 
     /// Identity of the retained physical representation set.
@@ -2333,8 +2401,8 @@ fn section_for<'a>(
     ordinal: u64,
     context: &str,
 ) -> Result<&'a CheckedSection, FnlpqReadError> {
-    sections
-        .get(ordinal as usize)
+    usize::try_from(ordinal).ok()
+        .and_then(|index| sections.get(index))
         .ok_or_else(|| FnlpqReadError::Header {
             field: context.to_owned(),
             reason: format!("section ordinal {ordinal} is absent"),

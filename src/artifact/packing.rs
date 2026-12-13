@@ -191,8 +191,7 @@ pub struct DerivedNativeArtifact {
     pub target: NativePackingTarget,
     /// Full checked derived envelope bytes.
     pub bytes: Vec<u8>,
-    /// `D("fnlpq-file-v1", bytes)`; this necessarily differs from the
-    /// Generic root's file identity.
+    /// Raw SHA-256 of the derived bytes, distinct from the Generic root's checksum.
     pub fnlpq_file_sha256: String,
     /// Packing-set digest from the derived physical envelope.
     pub packing_set_sha256: String,
@@ -329,8 +328,8 @@ pub fn derive_native_packing(
         ],
     })
     .map_err(PackingError::Format)?;
-    let derived_raw_sha256 = hex_lower(&Sha256::digest(&written.bytes));
-    if derived_raw_sha256 == generic_sha256 {
+    let fnlpq_file_sha256 = hex_lower(&written.fnlpq_file_sha256);
+    if fnlpq_file_sha256 == generic_sha256 {
         return Err(PackingError::GenericRoot {
             detail: "derived physical bytes equal the Generic root".to_owned(),
         });
@@ -389,7 +388,6 @@ pub fn derive_native_packing(
         "derived verification payload footprint",
     )?;
     let peak_derivation_bytes = writer_peak_payload_bytes.max(verification_peak_payload_bytes);
-    let fnlpq_file_sha256 = hex_lower(&written.fnlpq_file_sha256);
     let packing_set_sha256 = derived.packing_set_sha256().to_owned();
     let logical_model_sha256 = derived.logical_model_sha256().to_owned();
     Ok(DerivedNativeArtifact {

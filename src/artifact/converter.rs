@@ -53,9 +53,9 @@ pub const PORTABLE_QUANT_V1: &str = "portable-quant-v1";
 pub const BF16_VERBATIM_V1: &str = "bf16-verbatim-v1";
 /// The only Generic packing declaration emitted by the initial converter.
 pub const GENERIC_PACKING_V1: &str = "generic-v1";
-/// The only canonical JSON schema emitted for conversion receipts.
-pub const CONVERSION_RECEIPT_SCHEMA: &str = "fnlp-conversion-receipt-v3";
-/// Exact artifact schema recorded in a v3 conversion receipt.
+/// V3 used `fnlpq_file_sha256` for a framed identity. Never reinterpret it as raw.
+pub const CONVERSION_RECEIPT_SCHEMA: &str = "fnlp-conversion-receipt-v4";
+/// Candidate envelope bytes are unchanged by the receipt schema revision.
 pub const CONVERSION_ARTIFACT_FORMAT: &str = "fnlpq-v1";
 
 /// The only source-to-artifact target admitted by `fnlp convert`.
@@ -1450,10 +1450,10 @@ pub struct ConversionReceipt {
     pub measured_disk_bytes: u64,
     /// Exact activated artifact length.
     pub output_len: u64,
-    /// Domain-framed `D("fnlpq-file-v1", exact file bytes)` identity.
-    pub fnlpq_file_sha256: String,
     /// Raw SHA-256 of the exact staged artifact byte stream.
-    pub artifact_raw_sha256: String,
+    pub fnlpq_file_sha256: String,
+    /// Domain-framed `D("fnlpq-file-v1", exact file bytes)` identity.
+    pub fnlpq_framed_sha256: String,
     /// Exact embedded Apache-2.0/attribution/notice identity.
     pub license_bundle_sha256: String,
 }
@@ -1499,7 +1499,7 @@ impl ConversionReceipt {
             ("census_sha256", self.census_sha256.as_str()),
             ("logical_model_sha256", self.logical_model_sha256.as_str()),
             ("fnlpq_file_sha256", self.fnlpq_file_sha256.as_str()),
-            ("artifact_raw_sha256", self.artifact_raw_sha256.as_str()),
+            ("fnlpq_framed_sha256", self.fnlpq_framed_sha256.as_str()),
             ("license_bundle_sha256", self.license_bundle_sha256.as_str()),
         ] {
             if !is_lower_sha256(value) {
@@ -1509,10 +1509,10 @@ impl ConversionReceipt {
                 });
             }
         }
-        if self.fnlpq_file_sha256 == self.artifact_raw_sha256 {
+        if self.fnlpq_file_sha256 == self.fnlpq_framed_sha256 {
             return Err(ConverterError::ReceiptField {
-                field: "artifact_raw_sha256",
-                detail: "must remain distinct from the domain-framed fnlpq_file_sha256".to_owned(),
+                field: "fnlpq_framed_sha256",
+                detail: "must remain distinct from the raw fnlpq_file_sha256".to_owned(),
             });
         }
         if !is_lower_git_commit(&self.converter_commit) {

@@ -194,7 +194,7 @@ fn wrong_order_and_edited_receipt_fields_reject_before_exposure() {
 fn conversion_receipt_must_bind_the_actual_artifact_before_publication() {
     for (label, receipt_payload, field) in [
         ("wrong-length", b"long".as_slice(), "output_len"),
-        ("same-length", b"bad".as_slice(), "artifact_raw_sha256"),
+        ("same-length", b"bad".as_slice(), "fnlpq_file_sha256"),
     ] {
         let fixture = package_fixture(label, b"abc");
         fs::write(&fixture.conversion_receipt, release_conversion::canonical_receipt(receipt_payload)).unwrap();
@@ -235,7 +235,7 @@ fn verifier_rejects_internally_checksummed_receipt_from_a_different_conversion()
     let dir = &fixture.staging_dir;
     replace_packaged_conversion(dir, &release_conversion::canonical_receipt(b"xyz"));
     let error = verify_model_package(dir).unwrap_err().to_string();
-    assert!(error.contains("artifact_raw_sha256"), "{error}");
+    assert!(error.contains("fnlpq_file_sha256"), "{error}");
 }
 
 #[test]
@@ -246,18 +246,18 @@ fn packaging_and_reverification_bind_the_physical_identity_even_when_raw_hash_ma
     let mut conversion = ConversionReceipt::parse_canonical_json(
         &release_conversion::canonical_receipt(b"abc"),
     ).unwrap();
-    conversion.fnlpq_file_sha256 = "0".repeat(64);
+    conversion.fnlpq_framed_sha256 = "0".repeat(64);
     let wrong = conversion.canonical_json().unwrap();
     fs::write(&fixture.conversion_receipt, &wrong).unwrap();
     let error = package_model(&fixture.request()).unwrap_err().to_string();
-    assert!(error.contains("fnlpq_file_sha256"), "{error}");
+    assert!(error.contains("fnlpq_framed_sha256"), "{error}");
     assert!(!fixture.staging_dir.join("MODEL_ASSET_RECEIPT.json").exists());
 
     let existing = package_fixture("staged-wrong-framed-digest", b"abc");
     package_model(&existing.request()).unwrap();
     replace_packaged_conversion(&existing.staging_dir, &wrong);
     let error = verify_model_package(&existing.staging_dir).unwrap_err().to_string();
-    assert!(error.contains("fnlpq_file_sha256"), "{error}");
+    assert!(error.contains("fnlpq_framed_sha256"), "{error}");
 }
 
 #[test]

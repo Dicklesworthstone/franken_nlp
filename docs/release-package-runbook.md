@@ -5,7 +5,7 @@ This runbook packages one immutable Generic `.fnlpq` artifact for a draft GitHub
 ## Preconditions
 
 - The converter output is a finished, independently verified Generic `.fnlpq` file.
-- Supply the canonical receipt sidecar emitted by the converter. Packaging checks `output_len`, the raw `artifact_raw_sha256` checksum, and the candidate converter's domain-framed `fnlpq_file_sha256` against the bytes it splits. Standalone verification recomputes both identities over the ordered part stream. The package receipt uses `fnlpq_file_sha256` for the raw transport checksum.
+- Supply the converter's canonical `fnlp-conversion-receipt-v4` sidecar. Both receipts use `fnlpq_file_sha256` for ordinary SHA-256 of the entire artifact. The conversion receipt also records `fnlpq_framed_sha256`, the separate candidate identity framed with `fnlpq-file-v1`. Packaging and standalone verification check both hashes and the exact length over the ordered byte stream. Older conversion receipts are rejected because v3 used the file checksum field for the framed value. Retain the old sidecar separately and rerun the original conversion to verify the existing bytes and issue a new receipt. This receipt revision leaves the candidate container layout unchanged.
 - The three staged texts must reproduce the converter’s embedded license-bundle digest. The license directory contains exactly `APACHE-2.0.txt`, `ATTRIBUTION.txt`, and `MODIFICATION_NOTICE.txt`.
 - The output staging directory does not exist. Packaging creates it once; a failed staging directory is retained for inspection and is never reused.
 

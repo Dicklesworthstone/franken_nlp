@@ -105,6 +105,6 @@ fn open_bound_artifact(path: &Path, receipt: &ConversionReceipt) -> Result<Fnlpq
     if file.read(&mut buffer[..1]).map_err(|e| mismatch("artifact", e))? != 0 {
         return Err(mismatch("artifact", "trailing bytes after expected length"));
     }
-    hashes.verify(receipt)?;
+    super::verify_file_digests(hashes.finish(), receipt)?;
     FnlpqRangeReader::from_file_with_checkpoint(file, || None).map_err(|e| mismatch("artifact", e))
 }

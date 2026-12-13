@@ -167,7 +167,7 @@ fn receipt_requires_every_identity_and_serializes_canonically() {
         measured_disk_bytes: 20,
         output_len: 20,
         fnlpq_file_sha256: "c".repeat(64),
-        artifact_raw_sha256: "e".repeat(64),
+        fnlpq_framed_sha256: "e".repeat(64),
         license_bundle_sha256: "d".repeat(64),
     };
 
@@ -294,14 +294,14 @@ fn receipt_requires_every_identity_and_serializes_canonically() {
     );
 
     let collapsed_file_digests = ConversionReceipt {
-        artifact_raw_sha256: receipt.fnlpq_file_sha256.clone(),
+        fnlpq_framed_sha256: receipt.fnlpq_file_sha256.clone(),
         ..receipt.clone()
     };
     assert_eq!(
         collapsed_file_digests.canonical_json(),
         Err(ConverterError::ReceiptField {
-            field: "artifact_raw_sha256",
-            detail: "must remain distinct from the domain-framed fnlpq_file_sha256".to_owned(),
+            field: "fnlpq_framed_sha256",
+            detail: "must remain distinct from the raw fnlpq_file_sha256".to_owned(),
         })
     );
 
@@ -341,7 +341,7 @@ fn receipt_parser_rejects_duplicate_missing_and_wrongly_typed_schema_fields() {
         measured_disk_bytes: 20,
         output_len: 20,
         fnlpq_file_sha256: "c".repeat(64),
-        artifact_raw_sha256: "e".repeat(64),
+        fnlpq_framed_sha256: "e".repeat(64),
         license_bundle_sha256: "d".repeat(64),
     };
     let canonical = receipt
@@ -359,19 +359,25 @@ fn receipt_parser_rejects_duplicate_missing_and_wrongly_typed_schema_fields() {
         Err(ConverterError::ReceiptJson(_))
     ));
 
-    let mut missing_artifact_raw_sha256 =
-        serde_json::from_str::<serde_json::Value>(&canonical).expect("canonical receipt is JSON");
-    missing_artifact_raw_sha256
-        .as_object_mut()
-        .expect("receipt root is an object")
-        .remove("artifact_raw_sha256");
-    let missing_artifact_raw_sha256 =
-        franken_nlp::canonjson::canonical_string(&missing_artifact_raw_sha256)
-            .expect("missing-field hostile receipt stays canonical JSON");
+    // V3 called the framed value fnlpq_file_sha256. Reject the old shape
+    // under either schema, and reject v3 even with otherwise valid new fields.
+    let mut legacy = serde_json::to_value(&receipt).unwrap();
+    legacy["receipt_schema"] = "fnlp-conversion-receipt-v3".into();
     assert!(matches!(
-        ConversionReceipt::parse_canonical_json(&missing_artifact_raw_sha256),
-        Err(ConverterError::ReceiptParse { .. })
+        ConversionReceipt::parse_canonical_json(&franken_nlp::canonjson::canonical_string(&legacy).unwrap()),
+        Err(ConverterError::ReceiptField { field: "receipt_schema", .. })
     ));
+    legacy.as_object_mut().unwrap().remove("fnlpq_framed_sha256");
+    legacy["artifact_raw_sha256"] = receipt.fnlpq_file_sha256.clone().into();
+    legacy["fnlpq_file_sha256"] = receipt.fnlpq_framed_sha256.clone().into();
+    for schema in ["fnlp-conversion-receipt-v3", CONVERSION_RECEIPT_SCHEMA] {
+        legacy["receipt_schema"] = schema.into();
+        let encoded = franken_nlp::canonjson::canonical_string(&legacy).unwrap();
+        assert!(matches!(
+            ConversionReceipt::parse_canonical_json(&encoded),
+            Err(ConverterError::ReceiptParse { .. })
+        ));
+    }
 
     let mut unpinned_recipe =
         serde_json::from_str::<serde_json::Value>(&canonical).expect("canonical receipt is JSON");
@@ -398,7 +404,7 @@ fn receipt_parser_rejects_duplicate_missing_and_wrongly_typed_schema_fields() {
         .as_object_mut()
         .expect("receipt root is an object")
         .insert(
-            "artifact_raw_sha256".to_owned(),
+            "fnlpq_file_sha256".to_owned(),
             serde_json::Value::from("not-a-sha256"),
         );
     let malformed_raw_sha256 = franken_nlp::canonjson::canonical_string(&malformed_raw_sha256)
@@ -406,7 +412,7 @@ fn receipt_parser_rejects_duplicate_missing_and_wrongly_typed_schema_fields() {
     assert!(matches!(
         ConversionReceipt::parse_canonical_json(&malformed_raw_sha256),
         Err(ConverterError::ReceiptField {
-            field: "artifact_raw_sha256",
+            field: "fnlpq_file_sha256",
             ..
         })
     ));
@@ -451,7 +457,7 @@ fn receipt_parser_requires_the_complete_pinned_schema_and_identities() {
         measured_disk_bytes: 20,
         output_len: 20,
         fnlpq_file_sha256: "c".repeat(64),
-        artifact_raw_sha256: "e".repeat(64),
+        fnlpq_framed_sha256: "e".repeat(64),
         license_bundle_sha256: "d".repeat(64),
     };
     let canonical = receipt
@@ -478,7 +484,7 @@ fn receipt_parser_requires_the_complete_pinned_schema_and_identities() {
         "measured_disk_bytes",
         "output_len",
         "fnlpq_file_sha256",
-        "artifact_raw_sha256",
+        "fnlpq_framed_sha256",
         "license_bundle_sha256",
     ];
     for field in expected_fields {

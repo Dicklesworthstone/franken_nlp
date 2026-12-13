@@ -53,7 +53,7 @@ pub mod digest_domain {
     pub const LICENSE_BUNDLE: &str = "fnlpq-license-bundle-v1";
     /// Identity of a complete packing-set declaration.
     pub const PACKING_SET: &str = "fnlpq-packing-set-v1";
-    /// Identity of the serialized v1 file.
+    /// Tag for the candidate's separate `fnlpq_framed_sha256` identity.
     pub const FILE: &str = "fnlpq-file-v1";
 }
 
@@ -351,6 +351,42 @@ pub struct FnlpqStreamingInput {
     pub license_bundle_sha256: [u8; 32],
 }
 
+/// Distinct whole-file identities. Neither is stored inside the envelope.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FnlpqFileDigests {
+    /// Ordinary SHA-256 of the exact bytes, also used by release manifests.
+    pub fnlpq_file_sha256: [u8; 32],
+    /// Candidate physical identity `D("fnlpq-file-v1", exact_file_bytes)`.
+    pub fnlpq_framed_sha256: [u8; 32],
+}
+
+/// Hash the same complete byte stream for the writer, reader and release
+/// verifier. Callers verify the exact declared length before using the result.
+pub(crate) struct ArtifactHashers {
+    raw: Sha256,
+    framed: Sha256,
+}
+
+impl ArtifactHashers {
+    pub(crate) fn new(file_len: u64) -> Self {
+        let mut framed = framed_stream_hasher(digest_domain::FILE, 1);
+        framed_stream_field_prefix(&mut framed, file_len);
+        Self { raw: Sha256::new(), framed }
+    }
+
+    pub(crate) fn update(&mut self, data: &[u8]) {
+        self.raw.update(data);
+        self.framed.update(data);
+    }
+
+    pub(crate) fn finish(self) -> FnlpqFileDigests {
+        FnlpqFileDigests {
+            fnlpq_file_sha256: self.raw.finalize().into(),
+            fnlpq_framed_sha256: self.framed.finalize().into(),
+        }
+    }
+}
+
 /// A fully serialized canonical artifact and its computed identities.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WrittenFnlpq {
@@ -362,8 +398,10 @@ pub struct WrittenFnlpq {
     pub header_sha256: [u8; 32],
     /// Ordered directory records for diagnostics and receipts.
     pub sections: Vec<WrittenSection>,
-    /// `D("fnlpq-file-v1", exact_file_bytes)`.
+    /// Ordinary SHA-256 of the exact serialized bytes.
     pub fnlpq_file_sha256: [u8; 32],
+    /// `D("fnlpq-file-v1", exact_file_bytes)`.
+    pub fnlpq_framed_sha256: [u8; 32],
     /// `D("fnlpq-packing-set-v1", ...)` represented in the header.
     pub packing_set_sha256: [u8; 32],
     /// `D("fnlpq-license-bundle-v1", license_bytes)` represented in the header.
@@ -381,8 +419,10 @@ pub struct StreamedFnlpq {
     pub sections: Vec<WrittenSection>,
     /// Exact final artifact byte length.
     pub file_len: u64,
-    /// `D("fnlpq-file-v1", exact_file_bytes)`.
+    /// Ordinary SHA-256 of the exact serialized bytes.
     pub fnlpq_file_sha256: [u8; 32],
+    /// `D("fnlpq-file-v1", exact_file_bytes)`.
+    pub fnlpq_framed_sha256: [u8; 32],
     /// `D("fnlpq-packing-set-v1", ...)` represented in the header.
     pub packing_set_sha256: [u8; 32],
     /// `D("fnlpq-license-bundle-v1", license_bytes)` represented in the header.
@@ -1231,13 +1271,15 @@ pub fn write(input: &FnlpqWriterInput) -> Result<WrittenFnlpq, FnlpqWriteError> 
         bytes[start..end].copy_from_slice(&section.bytes);
     }
 
-    let fnlpq_file_sha256 = framed_sha256(digest_domain::FILE, &[&bytes])?;
+    let fnlpq_file_sha256 = Sha256::digest(&bytes).into();
+    let fnlpq_framed_sha256 = framed_sha256(digest_domain::FILE, &[&bytes])?;
     Ok(WrittenFnlpq {
         bytes,
         header_bytes,
         header_sha256,
         sections: written_sections,
         fnlpq_file_sha256,
+        fnlpq_framed_sha256,
         packing_set_sha256,
         license_bundle_sha256,
     })
@@ -1387,8 +1429,7 @@ where
             header_sha256,
         },
     );
-    let mut file_hasher = framed_stream_hasher(digest_domain::FILE, 1);
-    framed_stream_field_prefix(&mut file_hasher, file_len);
+    let mut file_hasher = ArtifactHashers::new(file_len);
     let mut position = 0_u64;
     write_stream_bytes(output, &mut file_hasher, &prelude_bytes)?;
     position = position
@@ -1455,12 +1496,14 @@ where
         operation: "flush streaming fnlpq output",
         detail: error.to_string(),
     })?;
+    let digests = file_hasher.finish();
     Ok(StreamedFnlpq {
         header_bytes,
         header_sha256,
         sections: written_sections,
         file_len,
-        fnlpq_file_sha256: file_hasher.finalize().into(),
+        fnlpq_file_sha256: digests.fnlpq_file_sha256,
+        fnlpq_framed_sha256: digests.fnlpq_framed_sha256,
         packing_set_sha256,
         license_bundle_sha256: input.license_bundle_sha256,
     })
@@ -1514,7 +1557,7 @@ pub(crate) fn framed_stream_field_prefix(hasher: &mut Sha256, field_len: u64) {
 
 fn write_stream_bytes<W: Write>(
     output: &mut W,
-    file_hasher: &mut Sha256,
+    file_hasher: &mut ArtifactHashers,
     bytes: &[u8],
 ) -> Result<(), FnlpqWriteError> {
     output
@@ -1529,7 +1572,7 @@ fn write_stream_bytes<W: Write>(
 
 fn write_stream_zeroes<W: Write>(
     output: &mut W,
-    file_hasher: &mut Sha256,
+    file_hasher: &mut ArtifactHashers,
     mut bytes: u64,
 ) -> Result<(), FnlpqWriteError> {
     const ZEROES: [u8; 4096] = [0; 4096];
@@ -1543,7 +1586,7 @@ fn write_stream_zeroes<W: Write>(
 
 struct StreamingSectionWriter<'a, W: Write> {
     output: &'a mut W,
-    file_hasher: &'a mut Sha256,
+    file_hasher: &'a mut ArtifactHashers,
     section: &'a StreamingSection,
     section_hasher: Sha256,
     license_bundle_hasher: Option<Sha256>,
@@ -1552,7 +1595,7 @@ struct StreamingSectionWriter<'a, W: Write> {
 }
 
 impl<'a, W: Write> StreamingSectionWriter<'a, W> {
-    fn new(output: &'a mut W, file_hasher: &'a mut Sha256, section: &'a StreamingSection) -> Self {
+    fn new(output: &'a mut W, file_hasher: &'a mut ArtifactHashers, section: &'a StreamingSection) -> Self {
         let mut section_hasher = framed_stream_hasher(digest_domain::SECTION, 2);
         framed_stream_field_prefix(&mut section_hasher, section.name.len() as u64);
         section_hasher.update(section.name.as_bytes());

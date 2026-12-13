@@ -1,6 +1,6 @@
 use franken_nlp::artifact::format::{
     ArchTarget, CanonicalDtype, FnlpqWriterInput, PackingSetInput, SectionKind, SectionPayload,
-    SectionRange, TensorInput, framed_sha256, logical_model_sha256, logical_tensor_sha256,
+    SectionRange, TensorInput, logical_model_sha256, logical_tensor_sha256,
     source_root_sha256, write,
 };
 use franken_nlp::artifact::packing::{
@@ -102,7 +102,7 @@ fn cache_address_is_bound_to_a_closed_target_table_pair() {
 }
 
 #[test]
-fn cache_key_raw_sha_and_fnlpq_file_identity_remain_distinct() {
+fn cache_address_and_derived_checksum_bind_their_respective_raw_files() {
     let generic_bytes = generic_root(23);
     let derived = derive_native_packing(
         generic_bytes.clone(),
@@ -118,13 +118,12 @@ fn cache_key_raw_sha_and_fnlpq_file_identity_remain_distinct() {
     );
     assert_eq!(
         derived.fnlpq_file_sha256,
-        hex(&framed_sha256("fnlpq-file-v1", &[&derived.bytes])
-            .expect("derived bytes admit the frozen domain frame")),
-        "the .fnlpq physical identity uses the format's domain frame"
+        hex(&Sha256::digest(&derived.bytes)),
+        "the derived file checksum matches ordinary SHA-256"
     );
     assert_ne!(
         derived.address.whole_artifact_sha256, derived.fnlpq_file_sha256,
-        "raw Generic-root addressing and framed derived-file identity are distinct fields"
+        "deriving a native packing changes the physical file"
     );
 }
 

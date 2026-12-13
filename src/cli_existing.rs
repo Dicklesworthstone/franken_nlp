@@ -1253,7 +1253,7 @@ fn run_streaming_convert(
             request.output.display(),
         );
         emit_convert_robot_stage(request, "recovery", "START");
-        let (written, artifact_raw_sha256) = match replay_conversion_artifact(
+        let written = match replay_conversion_artifact(
             &mut existing,
             &plan.input,
             |section, sink| {
@@ -1290,7 +1290,6 @@ fn run_streaming_convert(
             prepared,
             &plan,
             &written,
-            &artifact_raw_sha256,
         ) {
             Ok(value) => value,
             Err(error) => return emit_streaming_refusal(request, "receipt", error),
@@ -1307,7 +1306,6 @@ fn run_streaming_convert(
             None,
             prepared,
             &written,
-            &artifact_raw_sha256,
             &receipt,
         );
     }
@@ -1371,12 +1369,10 @@ fn run_streaming_convert(
     if let Err(error) = verify_reloaded_conversion(&reloaded, prepared, &plan, &written) {
         return emit_streaming_refusal(request, "reload-staging", error);
     }
+    if let Err(error) = verify_staged_file_digests(&reloaded, &written) {
+        return emit_streaming_refusal(request, "digest-staging", error);
+    }
     drop(reloaded);
-
-    let artifact_raw_sha256 = match raw_sha256_file(staging_guard.path()) {
-        Ok(value) => value,
-        Err(error) => return emit_streaming_refusal(request, "digest-staging", error),
-    };
     if let Err(error) = publish_explicit_conversion_stage(staging_guard.path(), &request.output) {
         return emit_streaming_refusal(request, "publish-explicit-output", error);
     }
@@ -1389,7 +1385,6 @@ fn run_streaming_convert(
         prepared,
         &plan,
         &written,
-        &artifact_raw_sha256,
     ) {
         Ok(value) => value,
         Err(error) => return emit_streaming_refusal(request, "receipt", error),
@@ -1409,7 +1404,6 @@ fn run_streaming_convert(
         Some(&staging_path),
         prepared,
         &written,
-        &artifact_raw_sha256,
         &receipt,
     )
 }
@@ -1575,7 +1569,6 @@ fn check_conversion_file(file: &fs::File, path: &Path, expected_len: u64) -> Res
 struct ConversionReplay<'a> {
     file: &'a mut fs::File,
     scratch: [u8; 64 * 1024],
-    sha256: Sha256,
     compared: u64,
 }
 
@@ -1586,12 +1579,11 @@ impl<'a> ConversionReplay<'a> {
         Ok(Self {
             file,
             scratch: [0; 64 * 1024],
-            sha256: Sha256::new(),
             compared: 0,
         })
     }
 
-    fn finish(self, expected_len: u64) -> Result<String, String> {
+    fn finish(self, expected_len: u64) -> Result<(), String> {
         let actual_len = self.file.metadata()
             .map_err(|error| format!("inspect replayed conversion file: {error}"))?.len();
         let mut extra = [0_u8; 1];
@@ -1603,7 +1595,7 @@ impl<'a> ConversionReplay<'a> {
                 self.compared,
             ));
         }
-        Ok(hex_lower(&self.sha256.finalize()))
+        Ok(())
     }
 }
 
@@ -1618,7 +1610,6 @@ impl Write for ConversionReplay<'_> {
                     format!("existing conversion artifact differs near byte {}", self.compared),
                 ));
             }
-            self.sha256.update(expected);
             self.compared = self.compared.checked_add(expected.len() as u64)
                 .ok_or_else(|| io::Error::other("conversion replay byte count overflow"))?;
         }
@@ -1634,12 +1625,14 @@ fn replay_conversion_artifact(
     file: &mut fs::File,
     input: &FnlpqStreamingInput,
     emit_section: impl FnMut(&StreamingSection, &mut dyn Write) -> Result<(), FnlpqWriteError>,
-) -> Result<(StreamedFnlpq, String), String> {
+) -> Result<StreamedFnlpq, String> {
     let mut replay = ConversionReplay::new(file)?;
     let written = write_streaming(input, &mut replay, emit_section)
         .map_err(|error| format!("replay canonical conversion: {error}"))?;
-    let raw_sha256 = replay.finish(written.file_len)?;
-    Ok((written, raw_sha256))
+    // The writer hashes only bytes accepted by this exact comparison. The
+    // EOF check excludes a longer file with an otherwise perfect prefix.
+    replay.finish(written.file_len)?;
+    Ok(written)
 }
 
 /// Derive a deterministic sibling staging name.  It is deliberately distinct
@@ -1763,7 +1756,6 @@ fn write_conversion_receipt_sidecar(
     prepared: &PreparedConversionInput,
     plan: &StreamingEnvelopePlan,
     written: &StreamedFnlpq,
-    artifact_raw_sha256: &str,
 ) -> Result<WrittenConversionReceipt, String> {
     let preflight = prepared
         .preflight(written.file_len, DEFAULT_PANEL_BYTES, 0, 0, 0)
@@ -1797,7 +1789,7 @@ fn write_conversion_receipt_sidecar(
         measured_disk_bytes: written.file_len,
         output_len: written.file_len,
         fnlpq_file_sha256: hex_lower(&written.fnlpq_file_sha256),
-        artifact_raw_sha256: artifact_raw_sha256.to_owned(),
+        fnlpq_framed_sha256: hex_lower(&written.fnlpq_framed_sha256),
         license_bundle_sha256: hex_lower(&written.license_bundle_sha256),
     };
     write_canonical_receipt_sidecar(&request.output, &receipt)
@@ -1882,30 +1874,20 @@ fn write_canonical_receipt_sidecar(
     })
 }
 
-/// Compute an authority-distinct raw SHA-256 without materializing the staged
-/// artifact.  The framed file identity remains writer-owned.
-fn raw_sha256_file(path: &Path) -> Result<String, String> {
-    let mut file = fs::File::open(path).map_err(|error| {
-        format!(
-            "open staged artifact for raw digest {}: {error}",
-            path.display()
-        )
-    })?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 1024 * 1024];
-    loop {
-        let read = file.read(&mut buffer).map_err(|error| {
-            format!(
-                "read staged artifact for raw digest {}: {error}",
-                path.display()
-            )
-        })?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
+/// Recompute both emitted digests on the checked handle before publishing.
+fn verify_staged_file_digests(
+    reloaded: &FnlpqRangeReader,
+    written: &StreamedFnlpq,
+) -> Result<(), String> {
+    let observed = reloaded.file_digests_with_checkpoint(|| None)
+        .map_err(|error| format!("hash reloaded artifact: {error}"))?;
+    if observed.fnlpq_file_sha256 != written.fnlpq_file_sha256 {
+        return Err("reloaded fnlpq_file_sha256 differs from emitted bytes".to_owned());
     }
-    Ok(hex_lower(&hasher.finalize()))
+    if observed.fnlpq_framed_sha256 != written.fnlpq_framed_sha256 {
+        return Err("reloaded fnlpq_framed_sha256 differs from emitted bytes".to_owned());
+    }
+    Ok(())
 }
 
 /// Report a real explicit-output conversion without conflating it with cache
@@ -1916,11 +1898,10 @@ fn emit_converted_unqualified(
     staging_output: Option<&Path>,
     prepared: &PreparedConversionInput,
     written: &StreamedFnlpq,
-    artifact_raw_sha256: &str,
     receipt: &WrittenConversionReceipt,
 ) -> ExitCode {
     eprintln!(
-        "CONVERT RESULT=PASS stage=explicit-output destination={} staging-artifact={} artifact-reused={} receipt={} staging-receipt={} receipt-reused={} receipt-sha256={} source-root-sha256={} census-sha256={} tensors={} fnlpq-file-sha256={} artifact-raw-sha256={} artifact-bytes={} staging-bytes={} license-bundle-sha256={} reload=PASS status=converted-not-qualified cache-activation=NOT-ATTEMPTED",
+        "CONVERT RESULT=PASS stage=explicit-output destination={} staging-artifact={} artifact-reused={} receipt={} staging-receipt={} receipt-reused={} receipt-sha256={} source-root-sha256={} census-sha256={} tensors={} fnlpq-file-sha256={} fnlpq-framed-sha256={} artifact-bytes={} staging-bytes={} license-bundle-sha256={} reload=PASS status=converted-not-qualified cache-activation=NOT-ATTEMPTED",
         destination.display(),
         staging_output.map_or_else(|| "none".to_owned(), |path| path.display().to_string()),
         staging_output.is_none(),
@@ -1932,7 +1913,7 @@ fn emit_converted_unqualified(
         prepared.census_sha256(),
         prepared.tensor_count(),
         hex_lower(&written.fnlpq_file_sha256),
-        artifact_raw_sha256,
+        hex_lower(&written.fnlpq_framed_sha256),
         written.file_len,
         if staging_output.is_some() { written.file_len } else { 0 },
         hex_lower(&written.license_bundle_sha256),
@@ -2968,7 +2949,7 @@ mod tests {
             measured_disk_bytes: 20,
             output_len: 20,
             fnlpq_file_sha256: "c".repeat(64),
-            artifact_raw_sha256: "e".repeat(64),
+            fnlpq_framed_sha256: "e".repeat(64),
             license_bundle_sha256: "d".repeat(64),
         }
     }
@@ -3067,7 +3048,7 @@ mod tests {
         fs::write(&output, &artifact.bytes).expect("seed completed artifact");
         let mut existing = inspect_conversion_destinations(&output)
             .expect("existing artifact is inspectable").expect("artifact retained");
-        let (replayed, raw_sha256) = replay_conversion_artifact(
+        let replayed = replay_conversion_artifact(
             &mut existing, &streaming, |section, sink| {
                 let bytes = &input.sections.iter().find(|item| item.name == section.name)
                     .expect("fixture section exists").bytes;
@@ -3079,11 +3060,19 @@ mod tests {
         ).expect("canonical replay succeeds");
         assert_eq!(replayed.file_len, artifact.bytes.len() as u64);
         assert_eq!(replayed.fnlpq_file_sha256, artifact.fnlpq_file_sha256);
-        assert_eq!(raw_sha256, hex_lower(&Sha256::digest(&artifact.bytes)));
+        assert_eq!(replayed.fnlpq_framed_sha256, artifact.fnlpq_framed_sha256);
+        assert_eq!(replayed.fnlpq_file_sha256.as_slice(), &Sha256::digest(&artifact.bytes)[..]);
         let reloaded = FnlpqRangeReader::from_file_with_checkpoint(
             existing.try_clone().expect("clone held artifact"), || None,
         ).expect("replayed artifact reloads through checked reader");
         assert_eq!(reloaded.recipe_id(), streaming.recipe_id);
+        super::verify_staged_file_digests(&reloaded, &replayed).unwrap();
+        let mut wrong = replayed.clone();
+        wrong.fnlpq_file_sha256[0] ^= 1;
+        assert!(super::verify_staged_file_digests(&reloaded, &wrong).is_err());
+        let mut wrong = replayed.clone();
+        wrong.fnlpq_framed_sha256[0] ^= 1;
+        assert!(super::verify_staged_file_digests(&reloaded, &wrong).is_err());
         assert!(reloaded.select_packing(ArchTarget::Generic).is_ok());
         drop(reloaded);
         check_conversion_file(&existing, &output, replayed.file_len)
@@ -3134,7 +3123,7 @@ mod tests {
         let receipt_path = conversion_receipt_path(&output).expect("receipt path");
         fs::create_dir(&receipt_path).expect("block sidecar publication");
         let mut receipt = conversion_receipt_fixture();
-        receipt.artifact_raw_sha256 = hex_lower(&Sha256::digest(&artifact));
+        receipt.fnlpq_file_sha256 = hex_lower(&Sha256::digest(&artifact));
         assert!(write_canonical_receipt_sidecar(&output, &receipt).is_err());
         assert_eq!(fs::read(&output).expect("artifact survives receipt refusal"), artifact);
         fs::rename(&receipt_path, directory.join("caller-moved-obstruction"))
@@ -3143,8 +3132,7 @@ mod tests {
             .expect("rerun inspects output").expect("rerun retains artifact");
         let mut replay = ConversionReplay::new(&mut file).expect("rerun starts comparison");
         replay.write_all(&artifact).expect("rerun compares canonical bytes");
-        assert_eq!(replay.finish(artifact.len() as u64).expect("rerun verifies EOF"),
-            receipt.artifact_raw_sha256);
+        replay.finish(artifact.len() as u64).expect("rerun verifies EOF");
         check_conversion_file(&file, &output, artifact.len() as u64).expect("artifact path unchanged");
         let written = write_canonical_receipt_sidecar(&output, &receipt)
             .expect("rerun completes missing receipt");
@@ -3171,7 +3159,7 @@ mod tests {
         let mut changed_commit = receipt.clone();
         changed_commit.converter_commit = "f".repeat(40);
         let mut changed_digest = receipt.clone();
-        changed_digest.artifact_raw_sha256 = "0".repeat(64);
+        changed_digest.fnlpq_file_sha256 = "0".repeat(64);
         for different in [changed_commit, changed_digest] {
             assert!(write_canonical_receipt_sidecar(&output, &different).is_err());
             assert_eq!(fs::read(&written.destination).expect("receipt after refusal"), canonical);

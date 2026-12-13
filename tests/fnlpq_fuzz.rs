@@ -476,6 +476,40 @@ fn refresh_fixture_physical_identities(bytes: &mut [u8]) -> serde_json::Value {
 }
 
 #[test]
+fn checked_file_digests_and_section_cursors_preserve_exact_boundaries() {
+    use franken_nlp::native_engine::decode::DecodeCancellationKind;
+
+    let bytes = golden_bytes();
+    let owned = FnlpqArtifact::from_bytes(bytes.clone()).unwrap();
+    with_range_artifact(&bytes, |result| {
+        let reader = result.unwrap();
+        let mut polls = 0;
+        let interrupted = reader.file_digests_with_checkpoint(|| {
+            polls += 1;
+            (polls == 3).then_some(DecodeCancellationKind::Deadline)
+        });
+        assert_eq!(interrupted, Err(FnlpqReadError::Cancelled(DecodeCancellationKind::Deadline)));
+        assert_eq!(reader.file_digests_with_checkpoint(|| None).unwrap(), owned.file_digests());
+        for section in reader.sections().iter().rev() {
+            let mut cursor = reader.open_section(section.ordinal).unwrap();
+            let expected = owned.section_bytes(section.ordinal).unwrap();
+            assert_eq!(cursor.remaining(), expected.len() as u64);
+            let mut scratch = [0; 7];
+            for chunk in expected.chunks(scratch.len()) {
+                let count = cursor.read_chunk(&mut scratch).unwrap();
+                assert_eq!(&scratch[..count], chunk);
+            }
+            assert_eq!(cursor.remaining(), 0);
+            assert_eq!(cursor.read_chunk(&mut scratch).unwrap(), 0);
+        }
+        for invalid in [reader.sections().len() as u64, 1_u64 << 32, u64::MAX] {
+            assert!(reader.open_section(invalid).is_err());
+        }
+        assert_eq!(reader.file_digests_with_checkpoint(|| None).unwrap(), owned.file_digests());
+    });
+}
+
+#[test]
 fn range_open_matches_owned_semantic_identity_and_packing_selection() {
     for seed in [1, 2, 0x6d2f_5a83_1b94_c0de] {
         let bytes = generated_valid_artifact(seed);

@@ -381,6 +381,21 @@ fn streaming_writer_matches_the_materialized_v1_oracle_byte_for_byte() {
     assert_eq!(streamed.sections, materialized.sections);
     assert_eq!(streamed.file_len as usize, materialized.bytes.len());
     assert_eq!(streamed.fnlpq_file_sha256, materialized.fnlpq_file_sha256);
+    assert_eq!(streamed.fnlpq_framed_sha256, materialized.fnlpq_framed_sha256);
+    let raw: [u8; 32] = Sha256::digest(&streamed_bytes).into();
+    // Independent framing oracle includes alignment gaps and the complete
+    // metadata, with a single field regardless of write fragmentation.
+    let mut framed = Sha256::new();
+    framed.update(b"fnlpq-file-v1\0");
+    framed.update(1_u64.to_le_bytes());
+    framed.update((streamed_bytes.len() as u64).to_le_bytes());
+    framed.update(&streamed_bytes);
+    let framed: [u8; 32] = framed.finalize().into();
+    assert_eq!(streamed.fnlpq_file_sha256, raw);
+    assert_eq!(streamed.fnlpq_framed_sha256, framed);
+    let checked = FnlpqArtifact::from_bytes(streamed_bytes).unwrap().file_digests();
+    assert_eq!(checked.fnlpq_file_sha256, raw);
+    assert_eq!(checked.fnlpq_framed_sha256, framed);
     assert_eq!(streamed.packing_set_sha256, materialized.packing_set_sha256);
     assert_eq!(
         streamed.license_bundle_sha256,
