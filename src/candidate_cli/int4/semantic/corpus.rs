@@ -51,7 +51,7 @@ struct StreamArgs {
     max_total_mask_node_visits: Option<u64>,
 }
 pub(in crate::candidate_cli::int4) fn definition() -> clap::Command {
-    StreamArgs::augment_args(super::definition().name("extract-semantic-batch")
+    StreamArgs::augment_args(prefill::definition(super::one_off_definition()).name("extract-semantic-batch")
         .about("Extract and review ordered documents with one fixed schema and resident INT4 model")
         .long_about(concat!(
             "Process bounded ordered {id,text} NDJSON and exact {\"flush\":true} controls using one resident model, schema compiler, judge and vocabulary. ",
@@ -61,7 +61,7 @@ pub(in crate::candidate_cli::int4) fn definition() -> clap::Command {
             "One complete document's five native ceilings come from semantic-options.max_model_work; --max-mask-node-visits caps that document's extraction masks. The six --max-total-* work flags independently cap the entire stream, defaulting to one document's allowance. They never multiply with --max-requests or renew at records, fields, failures or flushes. Failed admitted documents retain their conservative full-attempt debit. ",
             "--compute-threads 2..64 keeps one numerical team through every extraction and review, with terminal completion after physical join. Compact safe-bpe-v1 gives each document one tokenizer ledger shared by its exact schema/source and every review prompt. All compiler, transport, native, combined-output and team memory is admitted before schema/population/model IO; only the bounded fixed options file is read first. ",
             "Weights may be source-converted or loaded from an independently pinned snapshot. Optional snapshot saving follows fixed-schema and policy admission; individual source-bound plans are checked later. ",
-            "Earlier complete records remain valid after a later error. Require run_complete AND exit 0 for whole-run success. This is an experimental, uncalibrated same-model diagnostic, not independent proof or automatic acceptance. No field repair, truncation, sampling, prefill, cohorts, selected-row projection, retry, durable resume, thinking or tools. Blocking IO observes cancellation cooperatively."))
+            "Earlier complete records remain valid after a later error. Require run_complete AND exit 0 for whole-run success. This is an experimental, uncalibrated same-model diagnostic. No field repair, truncation, sampling, cohorts, retry, durable resume, thinking or tools. Blocking IO observes cancellation cooperatively."))
         .mut_arg("input", |arg| arg.help("Ordered NDJSON file or '-' for stdin; one exact UTF-8 document per record"))
         .mut_arg("max_input_bytes", |arg| arg.help("Maximum decoded UTF-8 source bytes per document"))
         .mut_arg("max_checkpoints", |arg| arg.help("One cooperative checkpoint allowance for the complete stream"))
@@ -79,7 +79,7 @@ struct BatchLimits {
 }
 impl BatchArgs {
     pub(in crate::candidate_cli::int4) fn from_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
-        Ok(Self { semantic: SemanticArgs::from_matches(matches)?, stream: StreamArgs::from_arg_matches(matches)? })
+        Ok(Self { semantic: SemanticArgs::from_matches_with_prefill(matches)?, stream: StreamArgs::from_arg_matches(matches)? })
     }
     fn validate(&self, args: &Int4Args) -> Result<Int4Limits, CandidateError> {
         let s = self.stream;
@@ -92,7 +92,7 @@ impl BatchArgs {
                 .contains(&Some(0)) {
             return Err(CandidateError::Arguments);
         }
-        self.semantic.validate_full_projection(args)
+        self.semantic.validate_with_prefill(args)
     }
 
     /// The fixed options supply the complete combined-result and per-document
@@ -113,6 +113,7 @@ impl BatchArgs {
             },
         };
         let native = Int4SemanticExtractionBatchLimits {
+            selected_rows: self.semantic.extraction.selected_rows()?, prefill: common.prefill,
             max_model_work: work,
             masks: ExtractionMaskBudget { per_mask: self.semantic.extraction.masks(),
                 max_visits_per_item: self.semantic.extraction.mask_visits(),
@@ -137,7 +138,7 @@ impl BatchArgs {
 
     fn load_defaults(&self, schema: String, task: TaskBudget, options: &Int4SemanticOptions)
         -> Result<ExtractionBatchArgs, CandidateError> {
-        let defaults = self.semantic.extraction.shared_defaults(schema, task)?;
+        let defaults = self.semantic.extraction.shared_defaults_with_projection(schema, task)?;
         // Declaration-only validation permits verbatim annotations without
         // inventing a source. Actual membership is checked per real document.
         let declaration = JsonValidationSchema::compile(&defaults.schema, self.semantic.extraction.compiler())

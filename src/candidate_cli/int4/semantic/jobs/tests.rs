@@ -252,10 +252,36 @@ fn retained_input_and_tail_repair_require_the_matching_explicit_operation() {
 }
 
 #[test]
-fn unsupported_generation_projection_and_batch_controls_are_not_inherited() {
+fn selected_grammar_and_prefill_survive_start_and_resume_without_changing_lifetime_limits() {
+    let options = options();
+    for mode in ["start", "resume"] {
+        let (cmd, args) = command(mode, true, &["--compute-threads", "4", "--prefill-rows", "3",
+            "--max-selected-rows", "64", "--input-encoding", "safe-bpe-v1"]);
+        let initial = cmd.args.validate(&args).unwrap();
+        let job = lifetime(&cmd.args, &args, &options);
+        let admitted = cmd.args.lifetime_limits(&args, initial, &options, job).unwrap();
+        assert_eq!(admitted.native.selected_rows.unwrap().max_rows_per_step, 64);
+        assert_eq!(admitted.native.prefill.unwrap().max_batch_rows, 3);
+        let schema = r#"{"type":"object","properties":{"amount":{"type":"integer"}},"required":["amount"],"additionalProperties":false}"#;
+        let defaults = cmd.args.defaults(schema.to_owned(), admitted.task, &options).unwrap();
+        assert_eq!(defaults.schema, schema);
+        assert_eq!(defaults.budget, admitted.task);
+        assert_eq!(admitted.common.compute,
+            args.compute.admit_with_prefill(args.group_width, admitted.native.prefill).unwrap());
+        assert_eq!(admitted.native.max_model_work, job.max_work.int4_model_work());
+        assert_eq!(admitted.native.masks.max_visits_per_run, job.max_work.mask_node_visits);
+        for extra in [["--prefill-rows", "0"], ["--prefill-rows", "65"],
+            ["--max-selected-rows", "0"], ["--max-selected-rows", "166145"]] {
+            let (bad, args) = command(mode, false, &extra);
+            assert_eq!(bad.execute_owned(args, NoRead, &mut NoWrite).unwrap_err().exit, ErrorCode::Usage);
+        }
+    }
+}
+
+#[test]
+fn unsupported_generation_and_batch_controls_are_not_inherited() {
     for flags in [
-        &["--seed", PIN][..], &["--logprobs"][..], &["--prefill-rows", "1"][..],
-        &["--max-selected-rows", "32"][..], &["--cohort-documents", "2"][..],
+        &["--seed", PIN][..], &["--logprobs"][..], &["--cohort-documents", "2"][..],
         &["--defaults", "private-defaults"][..], &["--think"][..],
         &["--max-output-bytes", "65536"][..], &["--min-new-tokens", "0"][..],
         &["--max-total-forward-positions", "99999"][..],

@@ -13,8 +13,9 @@ use crate::{
         BatchRequestContext, BatchWork},
     execution_identity::ExecutionIdentity,
     grammar::mask::MaskWorkLimits,
-    native_engine::{constrained_int4, decode::DecodeStepControl,
-        strict_int4::{Int4MemoryRequirement, Int4Work, StrictInt4Engine, STRICT_INT4_PROFILE}},
+    native_engine::{constrained_int4::{self, sparse::Int4JsonSparseLimits}, decode::DecodeStepControl,
+        strict_int4::{Int4MemoryRequirement, Int4Work, StrictInt4Engine, STRICT_INT4_PROFILE,
+            prefill::Int4PrefillLimits}},
     tasks::{ir::TaskBudget, judge::{grouped_int4::Int4JudgePlanner, JudgeLimits},
         extract::{ExtractionVocabulary, semantic::{SemanticLimits,
             grouped_int4::{Int4SemanticEncoding, Int4SemanticError, Int4SemanticExtractionRun,
@@ -33,9 +34,16 @@ pub mod int8;
 pub struct Int4SemanticExtractionBatchLimits {
     pub max_model_work: Int4Work,
     pub masks: ExtractionMaskBudget,
+    /// Fixed complete-legal-set ceiling for extraction only. Review heads
+    /// always compute full-vocabulary denominators.
+    pub selected_rows: Option<Int4JsonSparseLimits>,
+    /// One resident prompt workspace across extraction and all field reviews.
+    pub prefill: Option<Int4PrefillLimits>,
 }
 impl Int4SemanticExtractionBatchLimits {
     pub fn validate(self) -> Result<(), BatchFault> {
+        if let Some(rows) = self.selected_rows { rows.validate().map_err(|_| BatchCode::InvalidLimits)?; }
+        if let Some(prefill) = self.prefill { prefill.validate().map_err(|_| BatchCode::InvalidLimits)?; }
         let masks = self.masks;
         if !nonzero(self.max_model_work) || masks.per_mask.max_trie_node_visits == 0
             || masks.per_mask.checkpoint_interval_nodes == 0 || masks.max_visits_per_item == 0
@@ -69,7 +77,7 @@ impl Int4SemanticExtractionBatchPlanner {
         -> Result<Self, BatchFault> {
         options.validate().map_err(|_| BatchCode::InvalidLimits)?;
         limits.validate_item(options.max_model_work)?;
-        if extraction.selected_rows().is_some() || extraction.group_width() != judge.group_width()
+        if extraction.selected_rows() != limits.selected_rows || extraction.group_width() != judge.group_width()
             || extraction.document_encoding() != judge.document_encoding()
             || extraction.base_execution_identity().task_spec != "extract-v1"
             || judge.execution_identity().task_spec != "judge-v1" {
@@ -114,6 +122,7 @@ impl Int4SemanticExtractionBatchPlanner {
 pub struct Int4SemanticExtractionAdmission<'a> {
     pub identity: &'a ExecutionIdentity,
     pub judge_identity: &'a ExecutionIdentity,
+    pub selected_rows: Option<Int4JsonSparseLimits>,
     pub group_width: usize,
     pub model_work: Int4Work,
     pub extraction_reserved_work: Int4Work,
@@ -142,6 +151,7 @@ pub struct PreparedInt4SemanticBatchExtraction {
 }
 impl PreparedInt4SemanticBatchExtraction {
     pub fn execution_identity(&self) -> &ExecutionIdentity { self.plan.execution_identity() }
+    pub fn selected_rows(&self) -> Option<Int4JsonSparseLimits> { self.plan.extraction_selected_rows() }
     pub fn model_work(&self) -> Int4Work { self.plan.max_model_work() }
     pub fn max_result_bytes(&self) -> u64 { self.plan.max_result_bytes() }
 }
@@ -170,7 +180,8 @@ impl<'e, 'w, 'v, A: Int4SemanticExtractionBatchAdmission> NativeInt4SemanticExtr
             constrained_int4::check_model(identity, engine.model_identity()).map_err(|_| BatchCode::Admission)?;
         }
         let run = RunState::new(compiler.limits);
-        Ok(Self { compiler, driver: NativeDriver { engine, vocabulary }, admission, run })
+        let prefill = compiler.limits.prefill;
+        Ok(Self { compiler, driver: NativeDriver { engine, vocabulary, prefill }, admission, run })
     }
     pub fn reserved_model_work(&self) -> Int4Work { self.run.reserved }
     pub fn reserved_mask_visits(&self) -> u64 { self.run.masks }
@@ -272,6 +283,7 @@ trait Plan {
 }
 struct Completion {
     width: usize, extraction: Int4Work, ceiling: Int4Work,
+    extraction_execution: &'static str,
     encoding: UntrustedEncoding, initial_work: SafeBpeWork,
 }
 impl Plan for PreparedInt4SemanticExtraction {
@@ -279,6 +291,7 @@ impl Plan for PreparedInt4SemanticExtraction {
     type Completion = Completion;
     fn admission(&self, kv: u64, masks: ExtractionMaskBudget) -> Int4SemanticExtractionAdmission<'_> {
         Int4SemanticExtractionAdmission { identity: self.execution_identity(), judge_identity: self.judge_identity(),
+            selected_rows: self.extraction_selected_rows(),
             group_width: self.group_width(), model_work: self.max_model_work(),
             extraction_reserved_work: self.extraction_reserved_work(), mask_node_visits: masks.max_visits_per_item,
             mask_limits: masks.per_mask, kv_reservation_bytes: kv, max_result_bytes: self.max_result_bytes(),
@@ -287,7 +300,11 @@ impl Plan for PreparedInt4SemanticExtraction {
             source_bytes: self.source_bytes(), input_encoding: self.input_encoding() }
     }
     fn completion(&self) -> Completion {
+        use crate::tasks::extract::grouped_int4::{INT4_EXTRACT_VERSION, INT4_SPARSE_EXTRACT_VERSION};
         Completion { width: self.group_width(), extraction: self.extraction_reserved_work(), ceiling: self.max_model_work(),
+            extraction_execution: if self.extraction_selected_rows().is_some() {
+                INT4_SPARSE_EXTRACT_VERSION
+            } else { INT4_EXTRACT_VERSION },
             encoding: self.input_encoding().clone(), initial_work: self.input_encoding_work().unwrap_or_default() }
     }
     fn verify_completion(expected: Completion, run: &Int4SemanticExtractionRun, masks: u64)
@@ -298,6 +315,7 @@ impl Plan for PreparedInt4SemanticExtraction {
         let reserved = expected.extraction.checked_add(run.semantic_model_work).map_err(|_| invalid())?;
         let actual = run.extraction.model_work.checked_add(run.semantic_model_work).map_err(|_| invalid())?;
         if run.schema_version != 1 || run.execution != INT4_SEMANTIC_EXECUTION
+            || run.extraction.schema_version != 1 || run.extraction.execution != expected.extraction_execution
             || run.numerics_profile != STRICT_INT4_PROFILE || run.group_width != expected.width
             || run.extraction.group_width != expected.width || !fits(run.extraction.model_work, expected.extraction)
             || run.extraction_reserved_work != expected.extraction || run.reserved_model_work != reserved
@@ -318,14 +336,19 @@ trait Driver<P: Plan> {
     fn execute<C: DecodeStepControl>(&mut self, prepared: P, masks: ExtractionMaskBudget, control: &mut C)
         -> Result<P::Output, BatchItemFailure>;
 }
-struct NativeDriver<'e, 'w, 'v> { engine: &'e mut StrictInt4Engine<'w>, vocabulary: &'v ExtractionVocabulary }
+struct NativeDriver<'e, 'w, 'v> {
+    engine: &'e mut StrictInt4Engine<'w>,
+    vocabulary: &'v ExtractionVocabulary,
+    prefill: Option<Int4PrefillLimits>,
+}
 impl Driver<PreparedInt4SemanticExtraction> for NativeDriver<'_, '_, '_> {
     fn clean(&self) -> bool { clean(self.engine) }
     fn capacity(&self) -> usize { self.engine.kv_cache().capacity_positions() }
     fn group_width(&self) -> usize { self.engine.model_identity().group_width() }
     fn execute<C: DecodeStepControl>(&mut self, prepared: PreparedInt4SemanticExtraction,
         masks: ExtractionMaskBudget, control: &mut C) -> Result<Int4SemanticExtractionRun, BatchItemFailure> {
-        prepared.execute_with_control(self.engine, self.vocabulary, masks.per_mask, masks.max_visits_per_item, control)
+        prepared.execute_retained_with_control(self.engine, self.vocabulary, masks.per_mask,
+            masks.max_visits_per_item, self.prefill, control)
             .map_err(execution_failure)
     }
 }
@@ -333,7 +356,8 @@ fn preflight<P: Plan, D: Driver<P>>(plan: &P, driver: &D, limits: Int4SemanticEx
     -> Result<u64, BatchItemFailure> {
     if !driver.clean() { return Err(BatchItemFailure::fatal(BatchCode::InvalidExecution)); }
     let facts = plan.admission(0, limits.masks);
-    if facts.group_width != driver.group_width() || facts.identity.task_spec != "extract-v1"
+    if facts.group_width != driver.group_width() || facts.selected_rows != limits.selected_rows
+        || facts.identity.task_spec != "extract-v1"
         || facts.judge_identity.task_spec != "judge-v1" || !nonzero(facts.model_work)
         || !nonzero(facts.extraction_reserved_work) || !fits(facts.extraction_reserved_work, facts.model_work)
         || !fits(facts.model_work, limits.max_model_work) || facts.source_bytes == 0 || facts.max_result_bytes == 0

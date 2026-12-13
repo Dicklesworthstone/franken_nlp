@@ -44,14 +44,15 @@ fn full_peak_matches_both_stage_owners_and_the_selected_load_and_execution_paths
             }.requirements_with_encoding(args.group_width, limits.task, options.specification.judge_budget,
                 options.limits, judge_limits(&options), job.max_input_bytes_per_item,
                 &command.args.semantic.input_encoding.policy().unwrap()).unwrap();
-            assert_eq!(quote.preparation_bytes, semantic.preparation_bytes);
-            assert_eq!(quote.input_bytes, ordinary - host.preparation_reserve_bytes + semantic.preparation_bytes);
+            let recipe_buffers = 2 * crate::jobs::runner::extract::grouped_int4::semantic::SEMANTIC_EXTRACTION_JOB_RECIPE_BYTES as u64;
+            assert_eq!(quote.preparation_bytes, semantic.preparation_bytes + recipe_buffers);
+            assert_eq!(quote.input_bytes, ordinary - host.preparation_reserve_bytes + quote.preparation_bytes);
             assert_eq!(quote.output_reservation_bytes, semantic.output_bytes);
             assert_eq!(quote.workspace_bytes, semantic.native_workspace_bytes);
             assert_eq!(quote.native, semantic.native);
             assert_eq!(quote.team_workspace_bytes, limits.common.compute.workspace_bytes);
             assert_eq!(quote.total_bytes().unwrap(), semantic.total_bytes().unwrap()
-                + ordinary - host.preparation_reserve_bytes + quote.team_workspace_bytes);
+                + ordinary - host.preparation_reserve_bytes + quote.team_workspace_bytes + recipe_buffers);
             assert_eq!(host.native.context_tokens, args.context_tokens);
             assert_eq!(host.native.run.max_elapsed, remaining);
             assert_eq!(host.native.run.max_checkpoints, args.max_checkpoints);
@@ -266,6 +267,7 @@ fn metadata_envelope_keeps_correlated_scope_and_progress_without_private_inputs(
         integer_kernel: initial.kernel.kind().id(),
         snapshot: Some(SnapshotRecord::new("loaded", initial.snapshot_need)),
         compute_schedule: None, input_encoding: None, output: &report,
+        prefill_rows: None, max_selected_rows: None,
     };
     let mut bytes = Vec::new();
     publish_report(&response, &mut bytes, &|| Ok(Duration::from_secs(1)), &CancellationToken::default()).unwrap();

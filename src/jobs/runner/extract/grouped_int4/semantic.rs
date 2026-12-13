@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 use serde::{Serialize, Serializer};
-use super::{CompilerRecipe, shared_document};
+use super::{CompilerRecipe, SelectedRowsRecipe, shared_document};
 use crate::{
     batch::{BatchCode, BatchDocument, BatchFault, BatchItemFailure, BatchProcessor,
         BatchRequestContext, BatchWork,
@@ -95,6 +95,10 @@ struct WorkRecipe {
 #[derive(Serialize)]
 struct Settings<'a> {
     extraction: &'a ExtractionBatchArgs,
+    /// Omission preserves existing full-head job commitments. Both versions
+    /// and the refusal ceiling affect what an attempt may produce.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selected_rows: Option<SelectedRowsRecipe>,
     compiler: CompilerRecipe,
     source: SourceRuntimeLimits,
     options: &'a Int4SemanticOptions,
@@ -108,10 +112,17 @@ impl<'a> From<&'a Int4SemanticExtractionJobConfig> for Settings<'a> {
         // scorer and native work fields into the immutable recipe.
         let CompileLimits { max_schema_bytes, max_string_bytes, max_array_items,
             max_output_bytes, max_states, max_transitions, max_mask_bytes } = config.compiler_limits;
-        let Int4SemanticExtractionBatchLimits { max_model_work, masks } = config.work;
+        // Prompt row capacity, like thread count, is physical scheduling.
+        // It is admitted anew without changing the lifetime debit on resume.
+        let Int4SemanticExtractionBatchLimits { max_model_work, masks, selected_rows, prefill: _ } = config.work;
         let ExtractionMaskBudget { per_mask, max_visits_per_item, max_visits_per_run } = masks;
         let MaskWorkLimits { max_trie_node_visits, checkpoint_interval_nodes } = per_mask;
-        Self { extraction: &config.extraction, compiler: CompilerRecipe { max_schema_bytes,
+        let selected_rows = selected_rows.map(|limits| SelectedRowsRecipe {
+            execution: super::INT4_SPARSE_EXTRACT_VERSION,
+            native_execution: super::INT4_SPARSE_JSON_EXECUTION,
+            max_rows_per_step: limits.max_rows_per_step,
+        });
+        Self { extraction: &config.extraction, selected_rows, compiler: CompilerRecipe { max_schema_bytes,
             max_string_bytes, max_array_items, max_output_bytes, max_states, max_transitions, max_mask_bytes },
             source: config.source_limits, options: &config.options,
             judge_planning: config.judge_planning.into(), input_encoding: &config.encoding,
@@ -184,6 +195,10 @@ impl Int4SemanticExtractionJobPlanner {
         let extraction = Int4ExtractionBatchPlanner::for_model(model, config.extraction.budget,
             config.compiler_limits, config.source_limits, Some(config.extraction.clone()))?
             .with_document_encoding(config.encoding.clone())?;
+        let extraction = match config.work.selected_rows {
+            Some(rows) => extraction.with_selected_rows(rows)?,
+            None => extraction,
+        };
         let judge = Arc::new(Int4JudgePlanner::for_model(model, config.options.specification.judge_budget,
             config.judge_planning).and_then(|planner| planner.with_document_encoding(config.encoding.clone()))
             .map_err(|_| BatchCode::Admission)?);
@@ -267,6 +282,7 @@ impl<A: Int4SemanticExtractionBatchAdmission> DurableBatchProcessor for Int4Sema
         self.native.verify_prepared(prepared)?;
         let config = &self.recipe.config;
         if prepared.model_work() != config.options.max_model_work
+            || prepared.selected_rows() != config.work.selected_rows
             || prepared.max_result_bytes() != config.options.limits.max_output_bytes {
             return Err(BatchItemFailure::fatal(BatchCode::InvalidExecution));
         }

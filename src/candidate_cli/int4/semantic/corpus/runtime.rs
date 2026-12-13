@@ -73,6 +73,8 @@ pub(super) fn execute<R: Read + Send + 'static, W: Write + Send + 'static>(
         candidate_format: INT4_SOURCE_FORMAT, quant_recipe: &recipe, group_width: args.group_width,
         integer_kernel: common.kernel.kind().id(), snapshot,
         compute_schedule: compute::Schedule::for_threads(common.compute.threads),
+        prefill_rows: common.prefill.map(|p| p.max_batch_rows),
+        max_selected_rows: limits.native.selected_rows.map(|s| s.max_rows_per_step),
         input_encoding: input_encoding::reported_policy(&encoding),
     };
     let writer = CandidateWriter::new(output, &provenance, limits.transport.max_output_line_bytes,
@@ -222,6 +224,10 @@ struct Provenance<'a> {
     snapshot: Option<SnapshotRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
     compute_schedule: Option<compute::Schedule>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prefill_rows: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_selected_rows: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     input_encoding: Option<&'a UntrustedEncoding>,
 }

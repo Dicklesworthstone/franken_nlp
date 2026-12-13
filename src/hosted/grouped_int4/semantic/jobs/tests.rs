@@ -42,6 +42,7 @@ fn fixture() -> (Int4SemanticExtractionJobConfig, JobLimits, JobHostLimits) {
         max_model_work: maximum(),
     };
     let work = Int4SemanticExtractionBatchLimits { max_model_work: maximum().checked_add(maximum()).unwrap(),
+        selected_rows: None, prefill: None,
         masks: ExtractionMaskBudget { per_mask: MaskWorkLimits {
             max_trie_node_visits: 1000, checkpoint_interval_nodes: 16 },
             max_visits_per_item: 32_000, max_visits_per_run: 128_000 } };
@@ -223,6 +224,7 @@ fn dynamic_source_and_combined_review_cannot_exceed_the_admitted_job_owner() {
     let required = quote(&config, job, host, JobInputMemory::RetainedRecord, None).unwrap();
     let extraction = identity("extract-v1"); let judge = identity("judge-v1");
     let make = || Int4SemanticExtractionAdmission {
+        selected_rows: config.work.selected_rows,
         identity: &extraction, judge_identity: &judge, group_width: WIDTH,
         model_work: config.options.max_model_work,
         extraction_reserved_work: planned_work(WIDTH, 64, 8).unwrap(),
@@ -250,6 +252,9 @@ fn dynamic_source_and_combined_review_cannot_exceed_the_admitted_job_owner() {
         }
         assert!(check_request(WIDTH, &config, host, job, required, &request).is_err(), "axis {axis}");
     }
+    let mut forged = make();
+    forged.selected_rows = Some(constrained_int4::sparse::Int4JsonSparseLimits { max_rows_per_step: 8 });
+    assert!(check_request(WIDTH, &config, host, job, required, &forged).is_err());
     let short = Int4SemanticJobRequirements { preparation_bytes: required.preparation_bytes - 1, ..required };
     assert!(check_request(WIDTH, &config, host, job, short, &make()).is_err());
 }

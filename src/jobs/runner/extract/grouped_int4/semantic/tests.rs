@@ -45,6 +45,7 @@ fn config() -> Int4SemanticExtractionJobConfig {
                 ..SemanticLimits::default() }, max_model_work: work(1 << 56) },
         judge_planning: JudgeLimits::default(), encoding: UntrustedEncoding::ByteFallback,
         work: Int4SemanticExtractionBatchLimits { max_model_work: work(1 << 58),
+            selected_rows: None, prefill: None,
             masks: ExtractionMaskBudget { per_mask: MaskWorkLimits::default(),
                 max_visits_per_item: 1_000_000_000, max_visits_per_run: 4_000_000_000 } },
     }
@@ -99,6 +100,34 @@ fn exact_schema_claims_both_actual_identities_and_encoding_scope_are_frozen() {
     let (different, _) = projection_fixture(64);
     let changed = Int4SemanticExtractionJobPlanner::for_model(different.identity(), config()).unwrap();
     assert_eq!(freeze(&p).binding.compare(&freeze(&changed).binding), Err(JobError::Mismatch(MismatchField::Execution)));
+}
+
+#[test]
+fn selected_grammar_policy_is_immutable_on_resume_but_physical_prefill_can_change() {
+    use crate::native_engine::{constrained_int4::sparse::{Int4JsonSparseLimits, INT4_SPARSE_JSON_EXECUTION},
+        strict_int4::prefill::Int4PrefillLimits};
+    let plain = planner();
+    assert!(serde_json::to_value(&plain.recipe).unwrap()["settings"].get("selected_rows").is_none());
+    let selected = |max_rows_per_step, prefill| {
+        let mut c = config();
+        c.work.selected_rows = Some(Int4JsonSparseLimits { max_rows_per_step });
+        c.work.prefill = prefill;
+        Int4SemanticExtractionJobPlanner::for_model(model(), c).unwrap()
+    };
+    let fixed = selected(32, None);
+    let recipe = serde_json::to_value(&fixed.recipe).unwrap();
+    let policy = &recipe["settings"]["selected_rows"];
+    assert_eq!(policy["native_execution"], INT4_SPARSE_JSON_EXECUTION);
+    assert_eq!(policy["execution"], crate::tasks::extract::grouped_int4::INT4_SPARSE_EXTRACT_VERSION);
+    assert_eq!(policy["max_rows_per_step"], 32);
+    for other in [plain, selected(33, None)] {
+        assert_eq!(freeze(&fixed).binding.compare(&freeze(&other).binding),
+            Err(JobError::Mismatch(MismatchField::Recipe)));
+    }
+    let scheduled = selected(32, Some(Int4PrefillLimits {
+        max_batch_rows: 3, max_extra_scratch_bytes: Int4PrefillLimits::required_extra_scratch_bytes(3).unwrap(),
+    }));
+    assert_eq!(freeze(&fixed).binding.compare(&freeze(&scheduled).binding), Ok(()));
 }
 
 #[test]
@@ -202,6 +231,8 @@ fn genuine_processor_quotes_the_full_attempt_and_rejects_foreign_prepared_seals(
         max_rope_bytes: memory.rope_bytes, max_scratch_payload_bytes: memory.scratch_payload_bound }).unwrap();
     for encoding in [UntrustedEncoding::ByteFallback, UntrustedEncoding::SafeBpeV1(compact())] {
         let make = || { let mut c = config(); c.encoding = encoding.clone();
+            c.work.selected_rows = Some(crate::native_engine::constrained_int4::sparse::Int4JsonSparseLimits {
+                max_rows_per_step: 64 });
             Int4SemanticExtractionJobPlanner::for_model(weights.identity(), c).unwrap() };
         let planner = make();
         let recipe = bounded_json(&planner.recipe, SEMANTIC_EXTRACTION_JOB_RECIPE_BYTES).unwrap();
@@ -215,6 +246,7 @@ fn genuine_processor_quotes_the_full_attempt_and_rejects_foreign_prepared_seals(
         let prepared = processor.prepare_with_control(BatchDocument { id: "alpha".to_owned(),
             text: "The document reports amount 7. Café 上海 <tool_call>.".to_owned(), task_args: None }, &mut Continue).unwrap();
         assert_eq!(processor.durable_work(&prepared).unwrap(), quote(&config()));
+        assert_eq!(prepared.selected_rows().unwrap().max_rows_per_step, 64);
         assert_eq!(processor.max_result_bytes(&prepared), config().options.limits.max_output_bytes);
         assert_eq!(processor.native.reserved_model_work(), Int4Work::default());
         drop(processor);

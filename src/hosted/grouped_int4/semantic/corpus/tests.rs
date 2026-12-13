@@ -45,6 +45,7 @@ fn fixture() -> Int4SemanticCorpusConfig {
             max_total_projected_logits: 1_000_000, max_output_bytes: 16_384, ..JudgeLimits::default() },
         encoding: UntrustedEncoding::ByteFallback,
         work: Int4SemanticExtractionBatchLimits { max_model_work: run_work,
+            selected_rows: None, prefill: None,
             masks: ExtractionMaskBudget {
                 per_mask: MaskWorkLimits { max_trie_node_visits: 1000, checkpoint_interval_nodes: 16 },
                 max_visits_per_item: 32_000, max_visits_per_run: 128_000 } },
@@ -84,6 +85,7 @@ fn request<'a>(config: &'a Int4SemanticCorpusConfig, extraction: &'a ExecutionId
     judge: &'a ExecutionIdentity) -> Int4SemanticExtractionAdmission<'a> {
     let required = config.requirements(WIDTH).unwrap();
     Int4SemanticExtractionAdmission {
+        selected_rows: config.work.selected_rows,
         identity: extraction, judge_identity: judge, group_width: WIDTH,
         model_work: config.options.max_model_work,
         extraction_reserved_work: planned_work(WIDTH, 64, 8).unwrap(),
@@ -94,6 +96,22 @@ fn request<'a>(config: &'a Int4SemanticCorpusConfig, extraction: &'a ExecutionId
         judge_planning_limits: config.judge_planning, source_bytes: config.limits.transport.max_document_bytes,
         input_encoding: &config.encoding,
     }
+}
+
+#[test]
+fn one_prompt_workspace_and_team_cover_the_complete_stream_and_all_reviews() {
+    let mut config = fixture();
+    let plain = config.requirements(WIDTH).unwrap();
+    let bytes = Int4PrefillLimits::required_extra_scratch_bytes(3).unwrap();
+    config.work.prefill = Some(Int4PrefillLimits { max_batch_rows: 3, max_extra_scratch_bytes: bytes });
+    config.work.selected_rows = Some(constrained_int4::sparse::Int4JsonSparseLimits { max_rows_per_step: 64 });
+    let team = config.requirements_with_threads(WIDTH, 4).unwrap();
+    let workers = dispatch::int4_prefill_team_workspace_bytes(4, WIDTH, 3).unwrap();
+    assert_eq!(team.workspace_bytes, plain.workspace_bytes + bytes);
+    assert_eq!(team.team_workspace_bytes, workers);
+    assert_eq!(team.total_bytes().unwrap(), plain.total_bytes().unwrap() + bytes + workers);
+    config.work.prefill.as_mut().unwrap().max_extra_scratch_bytes -= 1;
+    assert!(config.requirements_with_threads(WIDTH, 4).is_err());
 }
 
 #[test]

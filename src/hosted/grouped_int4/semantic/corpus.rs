@@ -99,13 +99,14 @@ pub fn int4_semantic_corpus_requirements(width: usize, extraction: TaskBudget,
         return Err(HostedError::Limits("semantic corpus document and run ceilings"));
     }
     let transport = limits.reservation_bytes()?;
-    let required = semantic_host(work, limits).requirements_with_encoding(width, extraction,
+    let required = semantic_host(work, limits).requirements_with_schedule(width, extraction,
         options.specification.judge_budget, options.limits, judge_planning,
-        limits.transport.max_document_bytes, encoding)?;
+        limits.transport.max_document_bytes, encoding, work.prefill)?;
     let staging = transport.checked_sub(limits.preparation_reserve_bytes)
         .ok_or(HostedError::Limits("semantic corpus shared preparation arithmetic"))?;
     let team_workspace_bytes = compute_threads.map(|threads|
-        int4_task_team_workspace_bytes(threads, width)).transpose()?.unwrap_or(0);
+        dispatch::int4_prefill_team_workspace_bytes(threads, width,
+            work.prefill.map_or(1, |p| p.max_batch_rows))).transpose()?.unwrap_or(0);
     let quote = Int4SemanticCorpusRequirements {
         native: required.native, workspace_bytes: required.native_workspace_bytes,
         preparation_bytes: required.preparation_bytes,
@@ -133,7 +134,7 @@ pub(super) fn validate_judge_planning(limits: JudgeLimits) -> Result<(), HostedE
 }
 
 struct ResidentAssets {
-    _judge: Arc<Int4JudgePlanner>,
+    _compiler: Arc<Int4SemanticExtractionBatchPlanner>,
     _vocabulary: Arc<ExtractionVocabulary>,
 }
 struct StreamInput<R, W> {
@@ -206,6 +207,7 @@ impl NlpEngine {
         }
         if !Arc::ptr_eq(self.resources(), model.resources()) { return Err(HostedError::ResourceDomain); }
         let required = config.requirements_for_schedule(model.model_identity().group_width(), threads)?;
+        let prompt_rows = config.work.prefill.map_or(1, |p| p.max_batch_rows);
         let lease = self.resources().acquire_lease();
         let input = Pending::reserve(&lease, MemoryClass::JobBuffers, required.input_bytes)?;
         let kv = Pending::reserve(&lease, MemoryClass::KvPages, required.native.kv_bytes)?;
@@ -228,8 +230,8 @@ impl NlpEngine {
                 drop(model); drop(owners);
                 result
             }),
-            Some(width) => dispatch::run_int4_team_with_finalize(self, run, cancellation,
-                model, width, kernel, move |weights, control, team| {
+            Some(width) => dispatch::run_int4_prefill_team_with_finalize(self, run, cancellation,
+                model, width, kernel, prompt_rows, move |weights, control, team| {
                     Ok(take_execution(&queued)?.run(weights, kernel, Some(team), control))
                 }, move |pending, control| {
                     let result = pending.publish(control);
@@ -257,6 +259,10 @@ impl<R: BufRead, W: Write> StreamExecution<R, W> {
                 Some(config.extraction.clone()))
                 .and_then(|planner| planner.with_document_encoding(config.encoding.clone()))
                 .map_err(HostedError::BatchSetup)?;
+            let extraction = match config.work.selected_rows {
+                Some(rows) => extraction.with_selected_rows(rows).map_err(HostedError::BatchSetup)?,
+                None => extraction,
+            };
             let judge = Arc::new(Int4JudgePlanner::for_model(weights.identity(),
                 config.options.specification.judge_budget, config.judge_planning)
                 .and_then(|planner| planner.with_document_encoding(config.encoding.clone()))
@@ -265,9 +271,9 @@ impl<R: BufRead, W: Write> StreamExecution<R, W> {
                 .map_err(|_| HostedError::ModelIdentity)?;
             let vocabulary = Arc::new(ExtractionVocabulary::pinned(controls.template_controls())
                 .map_err(|error| semantic_error(error.into()))?);
-            input.resident = Some(ResidentAssets { _judge: Arc::clone(&judge), _vocabulary: Arc::clone(&vocabulary) });
-            let planner = Int4SemanticExtractionBatchPlanner::new(extraction, judge,
-                config.options.clone(), config.work).map_err(HostedError::BatchSetup)?;
+            let planner = Arc::new(Int4SemanticExtractionBatchPlanner::new(extraction, judge,
+                config.options.clone(), config.work).map_err(HostedError::BatchSetup)?);
+            input.resident = Some(ResidentAssets { _compiler: Arc::clone(&planner), _vocabulary: Arc::clone(&vocabulary) });
             checkpoint(control)?;
             let mut engine = StrictInt4Engine::new(weights, config.limits.native.context_tokens,
                 Int4MemoryBudget { max_kv_bytes: required.native.kv_bytes,
@@ -279,7 +285,7 @@ impl<R: BufRead, W: Write> StreamExecution<R, W> {
             }
             let admission = SemanticAdmission { model: weights.identity(), config, required, owners: &owners };
             let result = {
-                let mut processor = NativeInt4SemanticExtractionBatch::new(planner, &mut engine,
+                let mut processor = NativeInt4SemanticExtractionBatch::new_shared(planner, &mut engine,
                     &vocabulary, admission).map_err(HostedError::BatchSetup)?;
                 stream::deferred::run_ndjson_deferred(&mut input.reader, &mut input.writer,
                     &mut processor, config.limits.transport, control).map_err(HostedError::Batch)
@@ -327,6 +333,7 @@ fn check_request(width: usize, config: &Int4SemanticCorpusConfig,
         constrained_int4::check_profile(identity, width).map_err(|_| fail())?;
     }
     if request.identity.task_spec != "extract-v1" || request.judge_identity.task_spec != "judge-v1"
+        || request.selected_rows != config.work.selected_rows
         || request.group_width != width || request.model_work != config.options.max_model_work
         || !fits(request.model_work, config.work.max_model_work)
         || !nonzero(request.extraction_reserved_work)
@@ -346,9 +353,10 @@ fn check_request(width: usize, config: &Int4SemanticCorpusConfig,
     if request.max_result_bytes != config.options.limits.max_output_bytes {
         return Err(BatchItemFailure::fatal(BatchCode::OutputLineLimit));
     }
-    let actual = semantic_host(config.work, config.limits).requirements_with_encoding(width,
+    let actual = semantic_host(config.work, config.limits).requirements_with_schedule(width,
         request.extraction_budget, request.judge_budget, request.semantic_limits,
-        request.judge_planning_limits, request.source_bytes, request.input_encoding).map_err(|_| fail())?;
+        request.judge_planning_limits, request.source_bytes, request.input_encoding, config.work.prefill)
+        .map_err(|_| fail())?;
     if actual.native != required.native || actual.native_workspace_bytes != required.workspace_bytes
         || actual.preparation_bytes > required.preparation_bytes
         || actual.output_bytes > required.output_reservation_bytes {

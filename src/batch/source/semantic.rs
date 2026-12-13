@@ -29,8 +29,24 @@ use crate::{
     tokenizer::untrusted::{SafeBpeWork, UntrustedEncoding},
 };
 
-/// The same six nonrenewable invocation ceilings as semantic extraction.
-pub use crate::batch::extract::semantic::Int4SemanticExtractionBatchLimits as Int4SemanticSourceBatchLimits;
+/// The same six nonrenewable work ceilings as semantic extraction. Summary
+/// and QA use their own prefill schedule and never inherit an extraction head.
+#[derive(Clone, Copy, Debug)]
+pub struct Int4SemanticSourceBatchLimits {
+    pub max_model_work: Int4Work,
+    pub masks: ExtractionMaskBudget,
+}
+impl Int4SemanticSourceBatchLimits {
+    fn ceilings(self) -> crate::batch::extract::semantic::Int4SemanticExtractionBatchLimits {
+        crate::batch::extract::semantic::Int4SemanticExtractionBatchLimits {
+            max_model_work: self.max_model_work, masks: self.masks, selected_rows: None, prefill: None,
+        }
+    }
+    pub fn validate(self) -> Result<(), BatchFault> { self.ceilings().validate() }
+    pub fn validate_item(self, item: Int4Work) -> Result<(), BatchFault> {
+        self.ceilings().validate_item(item)
+    }
+}
 
 /// Fixed public task settings; private record arguments cannot replace these.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

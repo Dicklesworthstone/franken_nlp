@@ -161,6 +161,8 @@ fn invalid_stream_paths_and_limits_refuse_before_options_population_or_output_io
         &["--max-total-attention-pairs", "0"][..], &["--max-total-dot-products", "0"][..],
         &["--max-total-multiply-accumulates", "0"][..], &["--max-total-mask-node-visits", "0"][..],
         &["--compute-threads", "0"][..], &["--compute-threads", "65"][..],
+        &["--prefill-rows", "0"][..], &["--prefill-rows", "65"][..],
+        &["--max-selected-rows", "0"][..], &["--max-selected-rows", "166145"][..],
         &["--max-mask-node-visits", "1"][..], &["--preparation-mib", "1"][..],
     ] {
         let (args, batch) = command(flags, false);
@@ -174,10 +176,29 @@ fn invalid_stream_paths_and_limits_refuse_before_options_population_or_output_io
 }
 
 #[test]
-fn generation_projection_and_cohort_controls_are_never_silently_accepted() {
+fn selected_projection_and_prompt_scheduling_preserve_stream_work() {
+    let options = options();
+    for threads in ["1", "4"] {
+        let (args, batch) = command(&["--prefill-rows", "3", "--max-selected-rows", "64",
+            "--input-encoding", "safe-bpe-v1", "--compute-threads", threads], true);
+        let limits = batch.policy_limits(&args, batch.validate(&args).unwrap(), &options).unwrap();
+        assert_eq!(limits.native.max_model_work, options.max_model_work);
+        assert_eq!(limits.native.selected_rows.unwrap().max_rows_per_step, 64);
+        assert_eq!(limits.native.prefill.unwrap().max_batch_rows, 3);
+        let schema = r#"{"type":"object","properties":{"amount":{"type":"integer"}},"required":["amount"],"additionalProperties":false}"#;
+        let defaults = batch.load_defaults(schema.to_owned(), limits.task, &options).unwrap();
+        assert_eq!(defaults.schema, schema);
+        assert_eq!(defaults.budget, limits.task);
+        assert_eq!(limits.common.compute,
+            args.compute.admit_with_prefill(args.group_width, limits.native.prefill).unwrap());
+        assert_eq!(limits.native.masks.max_visits_per_run, batch.semantic.extraction.mask_visits());
+    }
+}
+
+#[test]
+fn generation_and_cohort_controls_are_never_silently_accepted() {
     for flags in [
-        &["--seed", PIN][..], &["--logprobs"][..], &["--prefill-rows", "1"][..],
-        &["--max-selected-rows", "32"][..], &["--cohort-documents", "2"][..],
+        &["--seed", PIN][..], &["--logprobs"][..], &["--cohort-documents", "2"][..],
         &["--defaults", "private-defaults"][..], &["--think"][..],
     ] {
         let mut words = vec!["candidate", "source-int4", "extract-semantic-batch",

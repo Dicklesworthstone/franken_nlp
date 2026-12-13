@@ -62,9 +62,9 @@ pub fn int4_semantic_job_requirements(width: usize, extraction: TaskBudget,
     if options.limits.max_output_bytes > job.max_result_bytes as u64 {
         return Err(HostedError::Limits("semantic job complete stored-result envelope").into());
     }
-    let semantic = semantic_host(limits, work).requirements_with_encoding(width, extraction,
+    let semantic = semantic_host(limits, work).requirements_with_schedule(width, extraction,
         options.specification.judge_budget, options.limits, judge_planning,
-        job.max_input_bytes_per_item, encoding)?;
+        job.max_input_bytes_per_item, encoding, work.prefill)?;
     // Replace the shared base preparation charge, retaining every independent
     // population, journal, IO and serialization owner from the ordinary job.
     let staging = job_buffers.checked_sub(limits.preparation_reserve_bytes)
@@ -76,7 +76,8 @@ pub fn int4_semantic_job_requirements(width: usize, extraction: TaskBudget,
         input_bytes: sum(&[staging, preparation_bytes])?,
         output_reservation_bytes: semantic.output_bytes,
         team_workspace_bytes: compute_threads.map(|threads|
-            int4_task_team_workspace_bytes(threads, width)).transpose()?.unwrap_or(0),
+            dispatch::int4_prefill_team_workspace_bytes(threads, width,
+                work.prefill.map_or(1, |p| p.max_batch_rows))).transpose()?.unwrap_or(0),
     };
     required.total_bytes()?;
     Ok(required)
@@ -186,6 +187,7 @@ impl NlpEngine {
         let required = int4_semantic_job_requirements(model.model_identity().group_width(),
             config.extraction.budget, &config.options, config.judge_planning, &config.encoding,
             config.work, limits, request.limits, request.mode.input_memory(), threads)?;
+        let prompt_rows = config.work.prefill.map_or(1, |p| p.max_batch_rows);
         let lease = self.resources().acquire_lease();
         let input = Pending::reserve(&lease, MemoryClass::JobBuffers, required.input_bytes)?;
         let kv = Pending::reserve(&lease, MemoryClass::KvPages, required.native.kv_bytes)?;
@@ -205,8 +207,8 @@ impl NlpEngine {
             None => dispatch::run(self, limits.native.run, cancellation, move |control| {
                 take_execution(&queued)?.run(&model.inner.loaded.value, kernel, None, control).finish(control)
             }),
-            Some(width) => dispatch::run_int4_team_with_finalize(self, limits.native.run, cancellation,
-                model, width, kernel, move |weights, control, team|
+            Some(width) => dispatch::run_int4_prefill_team_with_finalize(self, limits.native.run, cancellation,
+                model, width, kernel, prompt_rows, move |weights, control, team|
                     Ok(take_execution(&queued)?.run(weights, kernel, Some(team), control)),
                 |pending, control| pending.finish(control)),
         };
@@ -301,6 +303,7 @@ fn check_request(width: usize, config: &Int4SemanticExtractionJobConfig,
         constrained_int4::check_profile(identity, width).map_err(|_| fail())?;
     }
     if request.identity.task_spec != "extract-v1" || request.judge_identity.task_spec != "judge-v1"
+        || request.selected_rows != config.work.selected_rows
         || request.group_width != width || request.model_work != config.options.max_model_work
         || !fits(request.model_work, config.work.max_model_work)
         || request.extraction_reserved_work.forward_positions == 0
@@ -325,9 +328,10 @@ fn check_request(width: usize, config: &Int4SemanticExtractionJobConfig,
         || request.max_result_bytes > job.max_result_bytes as u64 {
         return Err(BatchItemFailure::fatal(BatchCode::OutputLineLimit));
     }
-    let actual = semantic_host(limits, config.work).requirements_with_encoding(width,
+    let actual = semantic_host(limits, config.work).requirements_with_schedule(width,
         request.extraction_budget, request.judge_budget, request.semantic_limits,
-        request.judge_planning_limits, request.source_bytes, request.input_encoding).map_err(|_| fail())?;
+        request.judge_planning_limits, request.source_bytes, request.input_encoding, config.work.prefill)
+        .map_err(|_| fail())?;
     if actual.native != required.native || actual.native_workspace_bytes != required.workspace_bytes
         || preparation_with_recipe(actual.preparation_bytes).map_err(|_| fail())? > required.preparation_bytes
         || actual.output_bytes > required.output_reservation_bytes {

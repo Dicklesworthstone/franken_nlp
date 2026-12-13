@@ -169,11 +169,26 @@ Default resume refuses an uncommitted result tail or staging artifact. Only
 the original contract and authorized frames happens first. The flag is absent
 from start. Repair never refunds a spent attempt or changes committed results.
 
-Physical numerical thread width may change between admitted invocations:
-omitted `--compute-threads` or `--compute-threads 1` uses serial execution;
-`2..64` uses one persistent team across extraction and all reviews. The thread
-width does not change the semantic recipe or renew work. Prefill, selected-row
-projection, cohorts and automatic retries are not exposed on this command.
+### Prompt scheduling and legal-row projection
+
+Both `extract-semantic-batch` and `extract-semantic-job start|resume` accept
+`--prefill-rows 1..64` and `--max-selected-rows 1..166144` independently.
+For example, add `--prefill-rows 4 --compute-threads 4 --max-selected-rows 256`
+to run each prompt in groups of up to four tokens and project up to 256 legal
+token rows per extraction step.
+
+The defaults use sequential prefill, one compute thread and the full vocabulary.
+`--compute-threads 2..64` uses one persistent team across extraction and all
+reviews. The host reserves prompt and worker storage once at the selected row
+capacity. Both physical widths may change on resume without renewing any work.
+
+Repeat the exact `--max-selected-rows` value on resume. The job authenticates
+the extraction and native projection versions and the ceiling before any tail
+repair. Every legal token, including EOS when the grammar accepts it, counts
+toward the ceiling. Exceeding it fails the attempt without pruning, retry or
+partial success. All field reviews still score the full vocabulary. The
+combined work reservation remains in force even if extraction uses fewer rows.
+No model parity, accuracy or speed improvement is implied.
 
 `--input-encoding safe-bpe-v1` uses one bounded tokenizer ledger per complete
 document attempt, shared by extraction schema/source encoding and every review

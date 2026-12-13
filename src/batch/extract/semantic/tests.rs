@@ -13,7 +13,8 @@ fn work(value: u64) -> Int4Work {
         projections: ProjectionWork { dot_products: value, multiply_accumulates: value } }
 }
 fn limits() -> Int4SemanticExtractionBatchLimits {
-    Int4SemanticExtractionBatchLimits { max_model_work: work(40), masks: ExtractionMaskBudget {
+    Int4SemanticExtractionBatchLimits { selected_rows: None, prefill: None,
+        max_model_work: work(40), masks: ExtractionMaskBudget {
         per_mask: MaskWorkLimits { max_trie_node_visits: 16, checkpoint_interval_nodes: 1 },
         max_visits_per_item: 3, max_visits_per_run: 6 } }
 }
@@ -66,6 +67,7 @@ impl Plan for FixturePlan {
     type Completion = u64;
     fn admission(&self, kv: u64, masks: ExtractionMaskBudget) -> Int4SemanticExtractionAdmission<'_> {
         Int4SemanticExtractionAdmission { identity: &self.extraction, judge_identity: &self.judge,
+            selected_rows: None,
             group_width: 32, model_work: work(20), extraction_reserved_work: work(5),
             mask_node_visits: masks.max_visits_per_item, mask_limits: masks.per_mask,
             kv_reservation_bytes: kv, max_result_bytes: 1 << 20, extraction_budget: budget(),
@@ -166,6 +168,7 @@ fn every_native_and_mask_axis_is_checked_and_overflow_is_atomic() {
         assert!(state.failed);
     }
     let mut state = RunState::new(Int4SemanticExtractionBatchLimits {
+        selected_rows: None, prefill: None,
         max_model_work: work(u64::MAX), masks: ExtractionMaskBudget {
             max_visits_per_run: u64::MAX, ..limits().masks } });
     state.reserved = work(u64::MAX - 1);

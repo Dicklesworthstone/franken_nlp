@@ -23,7 +23,7 @@ pub(super) fn fixture() -> (SemanticArgs, Int4Args, Int4Limits, Int4SemanticOpti
     let command = command(&[]);
     let Int4Task::Semantic(semantic) = command.task else { panic!("wrong semantic task"); };
     let args = command.args;
-    let common = semantic.validate(&args).unwrap();
+    let common = semantic.validate_with_prefill(&args).unwrap();
     let options = Int4SemanticOptions {
         specification: SemanticVerificationSpec {
             schema_version: 1, experimental_opt_in: true, revision: "amount-check-v1".to_owned(),
@@ -64,7 +64,7 @@ fn semantic_selection_is_explicit_and_both_model_inputs_share_it() {
     let CandidateCommand::SourceInt4(command) = CandidateCommand::from_matches(&matches).unwrap()
         else { panic!("wrong snapshot route"); };
     let Int4Task::Semantic(semantic) = command.task else { panic!("wrong semantic task"); };
-    assert!(semantic.validate(&command.args).unwrap().snapshot_pin.is_some());
+    assert!(semantic.validate_with_prefill(&command.args).unwrap().snapshot_pin.is_some());
     assert!(crate::candidate_cli::definition().try_get_matches_from([
         "candidate", "source-int4", "extract", "--source-dir", "source", "--source-manifest", "manifest",
         "--memory-mib", "8192", "--schema", "schema.json", "--semantic-options", "semantic.json",
@@ -95,7 +95,7 @@ fn compact_semantic_policy_has_separate_aggregate_limits_and_supports_both_model
             max_pair_checks: SafeBpeLimits::MAX_PAIR_CHECKS, max_pair_bytes: SafeBpeLimits::MAX_PAIR_BYTES });
         assert!(limits.max_output_tokens > command.args.context_tokens);
         assert_eq!(semantic.input_encoding.workspace_bytes().unwrap(), limits.requirements().unwrap().workspace_bytes);
-        let common = semantic.validate(&command.args).unwrap();
+        let common = semantic.validate_with_prefill(&command.args).unwrap();
         let admitted = semantic.admit_options(&command.args, common, &options).unwrap();
         assert_eq!(admitted.snapshot_pin.is_some(), snapshot);
         assert_eq!(admitted.native, byte_common.native);
@@ -107,7 +107,7 @@ fn compact_semantic_policy_has_separate_aggregate_limits_and_supports_both_model
     let Int4Task::Semantic(semantic) = command.task else { panic!("wrong semantic route"); };
     assert_eq!(semantic.input_encoding.policy().unwrap(), UntrustedEncoding::SafeBpeV1(SafeBpeLimits {
         max_input_bytes: 4096, max_output_tokens: 2048, max_pair_checks: 7777, max_pair_bytes: 65536 }));
-    assert!(semantic.validate(&command.args).is_ok());
+    assert!(semantic.validate_with_prefill(&command.args).is_ok());
 }
 
 #[test]
@@ -123,7 +123,7 @@ fn compact_semantic_preparation_defaults_preserve_explicit_overrides_and_refuse_
     let command = command(&["--input-encoding", "safe-bpe-v1", "--preparation-mib", "1536"]);
     assert_eq!(command.args.preparation_mib, 1536);
     let Int4Task::Semantic(semantic) = command.task else { panic!("wrong semantic route"); };
-    assert!(semantic.validate(&command.args).is_ok());
+    assert!(semantic.validate_with_prefill(&command.args).is_ok());
 }
 
 #[test]
@@ -252,7 +252,7 @@ fn persistent_workers_are_explicit_and_do_not_change_semantic_budgets() {
         let command = command(&["--compute-threads", width, "--input-encoding", encoding]);
         let Int4Task::Semantic(semantic) = command.task else { panic!("wrong semantic route"); };
         let args = command.args;
-        let common = semantic.validate(&args).unwrap();
+        let common = semantic.validate_with_prefill(&args).unwrap();
         let admitted = semantic.admit_options(&args, common, &options).unwrap();
         assert_eq!(admitted.compute.threads, width.parse::<usize>().unwrap());
         assert_eq!(admitted.compute, common.compute);
@@ -307,8 +307,6 @@ fn bounded_prompts_compose_with_selected_rows_compact_encoding_workers_and_model
             assert!(args.input_encoding.is_default());
             assert_eq!(matches!(semantic.input_encoding.policy().unwrap(), UntrustedEncoding::SafeBpeV1(_)),
                 encoding == "safe-bpe-v1");
-            assert_eq!(semantic.validate(&args).err(), Some(CandidateError::Arguments));
-            assert_eq!(semantic.validate_full_projection(&args).err(), Some(CandidateError::Arguments));
         } }
     } }
     let parsed = command(&["--prefill-rows", "3", "--compute-threads", "2"]);
@@ -318,7 +316,7 @@ fn bounded_prompts_compose_with_selected_rows_compact_encoding_workers_and_model
 }
 
 #[test]
-fn invalid_prompt_rows_refuse_before_io_and_population_parsers_remain_strict() {
+fn invalid_prompt_rows_refuse_before_io_and_single_context_population_parsers_accept_bounded_rows() {
     for rows in [0, 65, usize::MAX] {
         let mut output = Vec::new();
         assert_eq!(command(&["--prefill-rows", &rows.to_string(), "--compute-threads", "2"])
@@ -329,11 +327,10 @@ fn invalid_prompt_rows_refuse_before_io_and_population_parsers_remain_strict() {
     let local = matches.subcommand_matches("source-int4").unwrap()
         .subcommand_matches("extract-semantic").unwrap();
     assert!(SemanticArgs::from_matches_with_prefill(local).is_ok());
-    assert!(SemanticArgs::from_matches(local).is_err());
     let mut population = argv(&["--prefill-rows", "3"]);
     population[2] = "extract-semantic-batch".to_owned();
     let matches = crate::candidate_cli::definition().try_get_matches_from(population).unwrap();
-    assert!(CandidateCommand::from_matches(&matches).is_err());
+    assert!(CandidateCommand::from_matches(&matches).is_ok());
     for operation in ["start", "resume"] {
         let matches = crate::candidate_cli::definition().try_get_matches_from([
             "candidate", "source-int4", "extract-semantic-job", operation,
@@ -342,7 +339,7 @@ fn invalid_prompt_rows_refuse_before_io_and_population_parsers_remain_strict() {
             "--job-dir", "private/job", "--key-file", "private/key", "--limits", "private-limits",
             "--job-id", "0123456789abcdef0123456789abcdef", "--store-results", "--prefill-rows", "3",
         ]).unwrap();
-        assert!(CandidateCommand::from_matches(&matches).is_err());
+        assert!(CandidateCommand::from_matches(&matches).is_ok());
     }
 }
 
@@ -362,7 +359,7 @@ fn selected_semantic_extraction_is_explicit_and_composes_with_encoding_workers_a
                     command.args.expected_model_sha256 = Some("ab".repeat(32));
                 }
                 let Int4Task::Semantic(semantic) = command.task else { panic!("wrong semantic route"); };
-                let common = semantic.validate(&command.args).unwrap();
+                let common = semantic.validate_with_prefill(&command.args).unwrap();
                 let admitted = semantic.admit_options(&command.args, common, &options).unwrap();
                 assert_eq!(semantic.extraction.selected_rows().unwrap().unwrap().max_rows_per_step, 64);
                 assert_eq!(admitted.compute.threads, threads.parse::<usize>().unwrap());
@@ -376,7 +373,6 @@ fn selected_semantic_extraction_is_explicit_and_composes_with_encoding_workers_a
                     reference.extraction.masks().checkpoint_interval_nodes);
                 assert_eq!(admitted.max_prompt_tokens + command.args.max_new_tokens - 1, command.args.context_tokens);
                 assert_eq!(admitted.native, reference_limits.native);
-                assert_eq!(semantic.validate_full_projection(&command.args).err(), Some(CandidateError::Arguments));
             }
         }
     }
@@ -392,10 +388,9 @@ fn invalid_selected_semantic_ceiling_refuses_before_source_io_and_population_rou
         assert!(output.is_empty());
     }
     assert!(one_off_definition().get_arguments().any(|arg| arg.get_long() == Some("max-selected-rows")));
-    for definition in [definition(), corpus::definition()] {
-        assert!(!definition.get_arguments().any(|arg| arg.get_long() == Some("max-selected-rows")));
-    }
+    assert!(!definition().get_arguments().any(|arg| arg.get_long() == Some("max-selected-rows")));
+    assert!(corpus::definition().get_arguments().any(|arg| arg.get_long() == Some("max-selected-rows")));
     for operation in jobs::definition().get_subcommands() {
-        assert!(!operation.get_arguments().any(|arg| arg.get_long() == Some("max-selected-rows")));
+        assert!(operation.get_arguments().any(|arg| arg.get_long() == Some("max-selected-rows")));
     }
 }

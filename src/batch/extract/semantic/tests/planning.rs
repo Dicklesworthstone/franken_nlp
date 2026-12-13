@@ -30,7 +30,7 @@ fn options() -> Int4SemanticOptions {
         judge_budget: task() }, limits: SemanticLimits::default(), max_model_work: work(u64::MAX / 4) }
 }
 fn run_limits() -> Int4SemanticExtractionBatchLimits {
-    Int4SemanticExtractionBatchLimits { max_model_work: work(u64::MAX),
+    Int4SemanticExtractionBatchLimits { max_model_work: work(u64::MAX), selected_rows: None, prefill: None,
         masks: ExtractionMaskBudget { per_mask: MaskWorkLimits::default(),
             max_visits_per_item: 1_000_000_000, max_visits_per_run: 4_000_000_000 } }
 }
@@ -84,6 +84,42 @@ fn fixed_schema_rule_defaults_and_projection_policy_refuse_before_any_document()
     let selected = extraction(Some(defaults()), byte.clone()).with_selected_rows(
         crate::native_engine::constrained_int4::sparse::Int4JsonSparseLimits { max_rows_per_step: 8 }).unwrap();
     assert!(Int4SemanticExtractionBatchPlanner::new(selected, judge(byte), options(), run_limits()).is_err());
+}
+
+#[test]
+fn selected_extraction_binds_the_row_ceiling_without_discounting_the_review_or_the_attempt() {
+    let byte = UntrustedEncoding::ByteFallback;
+    let source = "The document reports amount 7.";
+    let reference = factory(byte.clone()).prepare(document(source), &mut Control::default()).unwrap();
+    let mut limits = run_limits();
+    limits.prefill = Some(Int4PrefillLimits { max_batch_rows: 4,
+        max_extra_scratch_bytes: Int4PrefillLimits::required_extra_scratch_bytes(4).unwrap() });
+    let mut last = reference.execution_identity().clone();
+    for max_rows_per_step in [8, 9] {
+        let rows = Int4JsonSparseLimits { max_rows_per_step };
+        limits.selected_rows = Some(rows);
+        let make = || extraction(Some(defaults()), byte.clone());
+        assert!(Int4SemanticExtractionBatchPlanner::new(make(), judge(byte.clone()), options(), limits).is_err());
+        let compiler = Int4SemanticExtractionBatchPlanner::new(make().with_selected_rows(rows).unwrap(),
+            judge(byte.clone()), options(), limits).unwrap();
+        let plan = compiler.prepare(document(source), &mut Control::default()).unwrap();
+        assert_eq!(plan.extraction_selected_rows(), Some(rows));
+        assert_ne!(plan.execution_identity().decision_policy_digest, last.decision_policy_digest);
+        last = plan.execution_identity().clone();
+        assert_eq!(plan.judge_identity(), reference.judge_identity());
+        assert_eq!(plan.max_model_work(), reference.max_model_work());
+        let work = plan.extraction_reserved_work();
+        let full = reference.extraction_reserved_work();
+        assert_eq!(work.forward_positions, full.forward_positions);
+        assert_eq!(work.attention_pairs, full.attention_pairs);
+        assert_eq!(work.projected_logits, max_rows_per_step as u64 * task().max_output_tokens as u64);
+        assert!(work.projected_logits < full.projected_logits);
+    }
+    limits.prefill.as_mut().unwrap().max_extra_scratch_bytes -= 1;
+    assert!(limits.validate().is_err());
+    limits.prefill = None;
+    limits.selected_rows = Some(Int4JsonSparseLimits { max_rows_per_step: 0 });
+    assert!(limits.validate().is_err());
 }
 
 #[test]

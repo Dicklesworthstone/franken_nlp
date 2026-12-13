@@ -56,7 +56,7 @@ fn compact_declared_source_quote_admits_one_encoder_and_one_team_workspace() {
     let parsed = super::super::tests::command(&["--input-encoding", "safe-bpe-v1", "--compute-threads", "2"]);
     let Int4Task::Semantic(command) = parsed.task else { panic!("wrong semantic route"); };
     let args = parsed.args;
-    let common = command.admit_options(&args, command.validate(&args).unwrap(), &options).unwrap();
+    let common = command.admit_options(&args, command.validate_with_prefill(&args).unwrap(), &options).unwrap();
     let budget = command.extraction.budget(&args, common);
     let policy = command.input_encoding.policy().unwrap();
     let host = host_limits(&args, &command, common, Duration::from_secs(1));
@@ -186,7 +186,7 @@ fn semantic_team_memory_is_one_workspace_at_the_complete_execution_peak() {
         let matches = compute::definition(clap::Command::new("team"))
             .try_get_matches_from(["team", "--compute-threads", width]).unwrap();
         args.compute = compute::Args::from_matches(&matches).unwrap();
-        let common = command.admit_options(&args, command.validate(&args).unwrap(), &options).unwrap();
+        let common = command.admit_options(&args, command.validate_with_prefill(&args).unwrap(), &options).unwrap();
         let quote = host_limits(&args, &command, common, Duration::from_secs(1))
             .requirements(args.group_width, command.extraction.budget(&args, common),
                 options.specification.judge_budget, options.limits, judge_limits(&options), 100).unwrap();

@@ -30,7 +30,7 @@ struct JobArgs {
 
 pub(in crate::candidate_cli::int4) fn definition() -> clap::Command {
     let operation = |name: &'static str, about: &'static str| {
-        StorageArgs::augment_args(super::definition().name(name).about(about)
+        StorageArgs::augment_args(prefill::definition(super::one_off_definition()).name(name).about(about)
             .long_about(concat!(
                 "Retain and resume bounded schema extraction followed by complete, explicitly configured same-model field review. ",
                 "Each private committed result contains the unchanged independently validated extraction and every configured field's entailed/contradicted/unsupported/not_checked diagnostics. A failed review commits no partial extraction. ",
@@ -42,7 +42,8 @@ pub(in crate::candidate_cli::int4) fn definition() -> clap::Command {
                 "Serial compute is the default; --compute-threads 2..64 keeps one admitted numerical team across extraction and review. Physical team width may change on resume without renewing lifetime work. ",
                 "The host admits complete semantic preparation, input ownership, native memory, combined output, journal and serializer storage before opening the population or job. The CLI checks the full peak before key/schema/population/model IO after bounded options and limits reads. ",
                 "Stdout is completion metadata only. --materialize publishes verified materialized.ndjson after every item commits. Failure after durable acknowledgement never implies rollback. ",
-                "This remains an experimental, uncalibrated same-model diagnostic; it does not repair fields or authorize acceptance. No automatic retry, selected-row projection, prefill, cohorts, thinking or tools. ",
+                "Repeat the identical --max-selected-rows value on resume. Physical --prefill-rows capacity can change without refunding work. ",
+                "This remains an experimental, uncalibrated same-model diagnostic. No automatic retry, repair, cohorts, thinking or tools. ",
                 "Requires metadata-store and asupersync-runtime on Linux x86-64/AArch64. Source conversion and independently pinned snapshots share the native implementation."))
             .after_help(job_cli::INPUT_RETENTION_HELP)
             .mut_arg("input", |arg| arg.help("COMPLETE original NDJSON population; omit with --use-retained-input; '-' reads stdin"))
@@ -80,7 +81,7 @@ impl JobArgs {
             || s.journal_memory_mib == 0 || s.serialization_memory_mib == 0 {
             return Err(Failure::usage("semantic_job_storage_options"));
         }
-        let common = self.semantic.validate_full_projection(args)?;
+        let common = self.semantic.validate_with_prefill(args)?;
         for mib in [s.journal_memory_mib, s.serialization_memory_mib] {
             if mib.checked_mul(MIB).is_none_or(|bytes| bytes > common.memory_bytes) {
                 return Err(Failure::usage("semantic_job_memory_options"));
@@ -98,6 +99,7 @@ impl JobArgs {
             return Err(Failure::usage("semantic_job_input_or_combined_result_limit"));
         }
         let native = Int4SemanticExtractionBatchLimits {
+            selected_rows: self.semantic.extraction.selected_rows()?, prefill: common.prefill,
             max_model_work: job.max_work.int4_model_work(),
             masks: ExtractionMaskBudget { per_mask: self.semantic.extraction.masks(),
                 max_visits_per_item: self.semantic.extraction.mask_visits(),
@@ -120,7 +122,7 @@ impl JobArgs {
 
     fn defaults(&self, schema: String, task: TaskBudget, options: &Int4SemanticOptions)
         -> Result<ExtractionBatchArgs, Failure> {
-        let defaults = self.semantic.extraction.shared_defaults(schema, task)?;
+        let defaults = self.semantic.extraction.shared_defaults_with_projection(schema, task)?;
         let declaration = JsonValidationSchema::compile(&defaults.schema, self.semantic.extraction.compiler())
             .map_err(|_| CandidateError::Planning)?;
         if declaration.requires_verbatim_source()
@@ -142,7 +144,7 @@ impl JobCommand {
             "resume" => RunMode::Resume { discard_uncommitted: matches.get_flag("discard_uncommitted_tail") },
             _ => return Err(clap::Error::raw(clap::error::ErrorKind::InvalidSubcommand, "semantic job operation refused")),
         };
-        let args = JobArgs { semantic: SemanticArgs::from_matches(matches)?,
+        let args = JobArgs { semantic: SemanticArgs::from_matches_with_prefill(matches)?,
             storage: StorageArgs::from_arg_matches(matches)? };
         let mut common = Int4Args::from_arg_matches(matches)?;
         common.compute = compute::Args::from_matches(matches)?;

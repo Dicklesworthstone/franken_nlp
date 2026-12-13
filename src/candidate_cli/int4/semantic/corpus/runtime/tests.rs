@@ -167,6 +167,7 @@ fn provenance_keeps_the_diagnostic_scope_without_private_schema_claims_or_paths(
         source_root_sha256: &digest, model_content_sha256: &digest,
         candidate_format: INT4_SOURCE_FORMAT, quant_recipe: "fixture-recipe", group_width: 128,
         integer_kernel: "s_scalar_i32", snapshot: None, compute_schedule: None, input_encoding: None,
+        prefill_rows: None, max_selected_rows: None,
     };
     let value = serde_json::to_value(&provenance).unwrap();
     for key in ["schema", "semantic_options", "specification", "claims", "document", "source_dir",
