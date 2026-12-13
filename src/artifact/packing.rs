@@ -7,6 +7,8 @@
 //! payload: it establishes cache identity and byte-differential recovery
 //! before a measured ISA kernel promotes a different tile table.
 
+pub mod streaming;
+
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};

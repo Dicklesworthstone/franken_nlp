@@ -5,6 +5,7 @@ use clap::FromArgMatches;
 use crate::{error::ErrorCode, redaction_cli::RedactCommand};
 
 mod selftest;
+mod derive;
 mod schema_validate;
 mod recipe;
 mod existing {

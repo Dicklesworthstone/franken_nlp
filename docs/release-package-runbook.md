@@ -25,6 +25,30 @@ fnlp release verify-model-package \
 
 The package must contain only the ordered `.part00`, `.part01`, … files, `MODEL_ASSET_RECEIPT.json`, `SHA256SUMS`, `RECONSTRUCTION.txt`, `CONVERSION_RECEIPT.json`, and the three license-bundle files. Every non-final part is exactly 1,957,046,720 bytes. The verifier rehashes every member, rejects renamed/reordered/tampered parts, and computes the individual part and reconstructed artifact hashes from the same read of each part.
 
+## Derive and recheck a local native candidate
+
+On Linux x86-64 and AArch64, keep the verified Generic file immutable and use a
+new output path in an owner-only directory (mode 0700). The explicit output
+profile requires procfs, hard links and file and directory sync. For example,
+
+```sh
+mkdir -m 700 native-check
+fnlp models derive --generic generic.fnlpq --arch x86-avx2 --output native-check/avx2.fnlpq
+fnlp models derive --generic generic.fnlpq --arch x86-avx2 --verify native-check/avx2.fnlpq
+```
+
+Choose `x86-avx2`, `x86-vnni256`, `x86-vnni512`, `aarch64-sdot` or
+`aarch64-i8mm`. The v1 table preserves row order. Each derived file retains
+the Generic sections and adds one copy of the tensor payloads, scales and row
+sums. Allow roughly twice the Generic size in additional disk space. Export
+streams bounded chunks into a private stage, checks the envelope, then compares
+every byte with a fresh derivation before publishing without replacement.
+Use `--verify` to repeat the comparison without writing anything. Both modes
+report the source checksum, content address and raw output checksum on stderr.
+These checks establish equivalence to the supplied source. They do not
+authenticate its publisher, qualify an ISA kernel or activate a managed cache.
+Only the Generic artifact is packaged for distribution.
+
 ## Generate the manifest consumed by pull
 
 After local verification, write the canonical manifest to a new file outside the package directory. The verifier checks the directory inventory exactly. The release tag and artifact ID in this example must match the proposed release.

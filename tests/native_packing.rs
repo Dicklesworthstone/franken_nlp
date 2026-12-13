@@ -1,7 +1,7 @@
 use franken_nlp::artifact::format::{
     ArchTarget, CanonicalDtype, FnlpqWriterInput, PackingSetInput, SectionKind, SectionPayload,
-    SectionRange, TensorInput, logical_model_sha256, logical_tensor_sha256,
-    source_root_sha256, write,
+    SectionRange, TensorInput, logical_model_sha256, logical_tensor_sha256, source_root_sha256,
+    write,
 };
 use franken_nlp::artifact::packing::{
     NativeCacheAddress, NativePackingTarget, PackingError, TILE_TABLE_VERSION_V1,
@@ -226,6 +226,132 @@ fn closed_cli_target_spellings_do_not_accept_envelope_aliases() {
         NativePackingTarget::parse("x86-vnni-256"),
         Err(PackingError::UnsupportedTarget { .. })
     ));
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn private_fixture(case: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
+    let start = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let path = std::env::temp_dir().join(format!(
+        "fnlp-packing-{case}-{}-{}",
+        std::process::id(),
+        start.as_nanos()
+    ));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&path)
+        .unwrap();
+    path
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn streaming_derivation_matches_owned_all_targets_and_rejects_substitution() {
+    use franken_nlp::artifact::packing::streaming::NativeDerivation;
+    use std::fs::{self, File};
+    let root = private_fixture("stream");
+    let path = root.join("generic.fnlpq");
+    let generic = generic_root(701);
+    fs::write(&path, &generic).unwrap();
+    let open = || File::open(&path).unwrap();
+    for target in NativePackingTarget::ALL {
+        let plan = NativeDerivation::prepare(open(), target).unwrap();
+        let owned = derive_native_packing(generic.clone(), target, TILE_TABLE_VERSION_V1).unwrap();
+        assert_eq!(plan.address(), &owned.address);
+        let output = root.join(target.cli_name());
+        let emitted = plan
+            .write_to(&mut File::create_new(&output).unwrap())
+            .unwrap();
+        assert_eq!(fs::read(&output).unwrap(), owned.bytes);
+        assert_eq!(plan.verify(File::open(&output).unwrap()).unwrap(), emitted);
+        assert!(NativeDerivation::prepare(File::open(&output).unwrap(), target).is_err());
+        let wrong = NativeDerivation::prepare(
+            open(),
+            if target == NativePackingTarget::X86Avx2 {
+                NativePackingTarget::Aarch64Sdot
+            } else {
+                NativePackingTarget::X86Avx2
+            },
+        )
+        .unwrap();
+        assert!(wrong.verify(File::open(&output).unwrap()).is_err());
+        let mut damaged = owned.bytes;
+        *damaged.last_mut().unwrap() ^= 1;
+        fs::write(&output, damaged).unwrap();
+        assert!(plan.verify(File::open(&output).unwrap()).is_err());
+        fs::remove_file(output).unwrap();
+    }
+    let plan = NativeDerivation::prepare(open(), NativePackingTarget::X86Avx2).unwrap();
+    let mut changed = generic;
+    *changed.last_mut().unwrap() ^= 1;
+    fs::write(&path, changed).unwrap();
+    assert!(plan.write_to(&mut std::io::sink()).is_err());
+    assert!(NativeDerivation::prepare(open(), NativePackingTarget::X86Avx2).is_err());
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(root).unwrap();
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn derive_cli_exports_once_rechecks_and_never_replaces_files_or_links() {
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+        process::Command,
+    };
+    let root = private_fixture("cli");
+    let source = root.join("generic.fnlpq");
+    let output = root.join("native.fnlpq");
+    let link = root.join("link");
+    fs::write(&source, generic_root(702)).unwrap();
+    let run = |flag: &str, path: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_fnlp"))
+            .args(["models", "derive", "--generic"])
+            .arg(&source)
+            .args(["--arch", "x86-avx2", flag])
+            .arg(path)
+            .output()
+            .unwrap()
+    };
+    let result = run("--output", &output);
+    assert!(
+        result.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let contents = fs::read(&output).unwrap();
+    let digest = hex(&Sha256::digest(&contents));
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains(&format!("fnlpq-file-sha256={digest}"))
+    );
+    assert_eq!(
+        fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(run("--verify", &output).status.success());
+    assert_eq!(run("--output", &output).status.code(), Some(9));
+    symlink(&output, &link).unwrap();
+    assert!(!run("--output", &link).status.success());
+    assert!(!run("--verify", &link).status.success());
+    assert_eq!(fs::read(&output).unwrap(), contents);
+    fs::write(&source, generic_root(703)).unwrap();
+    assert_eq!(run("--verify", &output).status.code(), Some(7));
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 3);
+    for path in [link, output, source] {
+        fs::remove_file(path).unwrap();
+    }
+    fs::remove_dir(root).unwrap();
 }
 
 fn generic_root(seed: u64) -> Vec<u8> {

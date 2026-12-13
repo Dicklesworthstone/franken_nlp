@@ -163,6 +163,14 @@ mod platform {
     pub(crate) struct StagedOutput { destination: Destination, name: OsString, file: File }
     impl StagedOutput {
         fn path(&self) -> PathBuf { fd_path(&self.destination.parent).join(&self.name) }
+        /// Reopen our own synchronized stage for a read-only differential.
+        /// The writer stays private and there is no new lookup of the output path.
+        pub(crate) fn open_for_verification(&self) -> Result<File, LocalIoError> {
+            self.check_stage()?;
+            let file = io(File::open(fd_path(&self.file)))?;
+            if !same_file(&file, &self.file)? { return Err(LocalIoError::UnsafeFile); }
+            Ok(file)
+        }
         fn check_stage(&self) -> Result<(), LocalIoError> {
             let held = io(self.file.metadata())?;
             let named = io(fs::symlink_metadata(self.path()))?;

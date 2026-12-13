@@ -143,7 +143,7 @@ enum ModelsSubcommand {
     DownloadParts(ModelsDownloadPartsCommand),
     /// Reconstruct a verified Generic artifact from explicit local release parts.
     Reconstruct(ModelsReconstructCommand),
-    /// Derive one target-specific native cache from an immutable Generic root.
+    /// Derive or verify one target-specific file from an immutable Generic root.
     Derive(ModelsDeriveCommand),
 }
 
@@ -291,9 +291,15 @@ struct ModelsDeriveCommand {
     /// Closed native packing target.
     #[arg(long)]
     arch: String,
-    /// Owner-controlled model root that owns the content-addressed native cache.
-    #[arg(long)]
-    model_dir: PathBuf,
+    /// Explicit candidate file in a private 0700 directory. Never overwrites or activates.
+    #[arg(long, conflicts_with_all = ["model_dir", "verify"])]
+    output: Option<PathBuf>,
+    /// Recheck an existing derived file against the complete Generic root, read-only.
+    #[arg(long, conflicts_with = "model_dir")]
+    verify: Option<PathBuf>,
+    /// Managed cache activation (reserved until model-root transactions are qualified).
+    #[arg(long, required_unless_present_any = ["output", "verify"])]
+    model_dir: Option<PathBuf>,
     /// Immutable target tile-table revision.
     #[arg(long, default_value = TILE_TABLE_VERSION_V1)]
     tile_table_version: String,
@@ -980,6 +986,13 @@ fn run_models_derive(command: ModelsDeriveCommand) -> ExitCode {
             return ErrorCode::Usage.as_process_exit();
         }
     };
+    let Some(model_dir) = command.model_dir else {
+        if command.tile_table_version != TILE_TABLE_VERSION_V1 {
+            eprintln!("MODELS_DERIVE RESULT=FAIL stage=tile-table reason=unsupported-layout");
+            return ErrorCode::Usage.as_process_exit();
+        }
+        return super::derive::run(&command.generic, target, command.output, command.verify);
+    };
     // `open_ratified_model_root` is platform-surface-gated to always return
     // `Err` (see docs/PLATFORM_SURFACES.md and src/artifact/fs_tx.rs), so the
     // `if let Err` pattern is structurally irrefutable. We need `error` inside
@@ -987,11 +1000,11 @@ fn run_models_derive(command: ModelsDeriveCommand) -> ExitCode {
     // pattern variable into the else-block, so we silence the lint with an
     // explicit `#[allow]` rather than rewrite the divergence handler.
     #[allow(irrefutable_let_patterns)]
-    if let Err(error) = open_ratified_model_root(&command.model_dir) {
+    if let Err(error) = open_ratified_model_root(&model_dir) {
         eprintln!(
             "MODELS_DERIVE RESULT=REFUSED stage=model-root generic={} model_dir={} arch={} tile_table_version={} reason={error}",
             command.generic.display(),
-            command.model_dir.display(),
+            model_dir.display(),
             target.cli_name(),
             command.tile_table_version,
         );
@@ -1005,7 +1018,7 @@ fn run_models_derive(command: ModelsDeriveCommand) -> ExitCode {
     eprintln!(
         "MODELS_DERIVE RESULT=REFUSED stage=cache-transaction generic={} model_dir={} arch={} tile_table_version={} reason=ratified-native-cache-create-new-stage-unavailable",
         command.generic.display(),
-        command.model_dir.display(),
+        model_dir.display(),
         target.cli_name(),
         command.tile_table_version,
     );
