@@ -17,7 +17,7 @@ use super::format::{
     ArchTarget, CanonicalDtype, FnlpqWriterInput, PackingSetInput, SectionKind, SectionPayload,
     SectionRange, TensorInput, framed_sha256, validate_authority_identifier, write,
 };
-use super::reader::{CheckedMapping, FnlpqArtifact, FnlpqReadError};
+use super::reader::{CheckedMapping, CheckedPackingSet, FnlpqArtifact, FnlpqReadError};
 
 /// The initial deterministic native payload table.  It preserves logical row
 /// order; measured target kernels must introduce a new version rather than
@@ -282,14 +282,17 @@ pub fn derive_native_packing(
         tile_table_version.to_owned(),
     )?;
     let logical = logical_tensors(&generic)?;
-    let logical_copy_bytes = logical_tensor_bytes(&logical)?;
     let native_payload = encode_native_payload(&logical, target, &packing_id, tile_table_version)?;
+    let native_packing_set_bytes =
+        u64::try_from(native_payload.len()).map_err(|_| PackingError::Arithmetic {
+            invariant: "native packing payload bytes",
+        })?;
     let mut sections = copy_sections(&generic)?;
     let native_section_name = format!("native-{}", target.cli_name());
     sections.push(SectionPayload::new(
         native_section_name.clone(),
         SectionKind::NativePackingPayload,
-        native_payload.clone(),
+        native_payload,
         NATIVE_PAYLOAD_ALIGNMENT,
     ));
     let tensors = copy_tensor_inputs(&generic)?;
@@ -340,10 +343,6 @@ pub fn derive_native_packing(
         u64::try_from(written.bytes.len()).map_err(|_| PackingError::Arithmetic {
             invariant: "derived artifact bytes",
         })?;
-    let native_packing_set_bytes =
-        u64::try_from(native_payload.len()).map_err(|_| PackingError::Arithmetic {
-            invariant: "native packing payload bytes",
-        })?;
     let header_bytes =
         u64::try_from(written.header_bytes.len()).map_err(|_| PackingError::Arithmetic {
             invariant: "derived header bytes",
@@ -354,8 +353,8 @@ pub fn derive_native_packing(
             .ok_or(PackingError::Arithmetic {
                 invariant: "derived retained footprint",
             })?;
-    // `write` retains the checked Generic root, decoded logical copies, the
-    // native payload, its input section copies, its canonical section copies,
+    // `write` retains the checked Generic root, borrowed logical views, the
+    // input sections (including the native payload), canonical section copies,
     // and the resulting envelope/header at peak.  The accounting deliberately
     // excludes allocator bookkeeping, which cannot be made architecture
     // independent here.
@@ -367,8 +366,6 @@ pub fn derive_native_packing(
     let writer_peak_payload_bytes = checked_sum(
         &[
             generic_root_bytes,
-            logical_copy_bytes,
-            native_packing_set_bytes,
             copied_sections,
             copied_sections,
             derived_file_bytes,
@@ -379,8 +376,6 @@ pub fn derive_native_packing(
     let verification_peak_payload_bytes = checked_sum(
         &[
             generic_root_bytes,
-            logical_copy_bytes,
-            native_packing_set_bytes,
             derived_file_bytes,
             derived_file_bytes,
             header_bytes,
@@ -415,7 +410,9 @@ pub fn require_native_packing(
     generic_path: impl AsRef<Path>,
 ) -> Result<(), PackingError> {
     match artifact.select_packing(target.arch_target()) {
-        Ok(_) => Ok(()),
+        // The checked envelope authenticates opaque native section bytes, not
+        // their interpretation. Dispatch only understands the v1 tile table.
+        Ok(installed) => verify_native_section(artifact, installed, target, TILE_TABLE_VERSION_V1),
         Err(_) => Err(PackingError::MissingDerivation {
             command: format!(
                 "fnlp models derive --generic {} --arch {}",
@@ -447,24 +444,54 @@ pub fn verify_derived_packing(
             detail: "derived packing_set_sha256 did not change".to_owned(),
         });
     }
-    let generic_tensors = logical_tensors(generic)?;
-    let derived_tensors = logical_tensors(derived)?;
-    compare_logical_tensors(&generic_tensors, &derived_tensors)?;
-    let packing_id = target.packing_id(tile_table_version)?;
-    let native_sections = derived
+    // Logical identity intentionally omits provenance, recipe and notices.
+    // Derivation must retain them too, including bytes outside tensor ranges.
+    if generic.model_id() != derived.model_id()
+        || generic.revision() != derived.revision()
+        || generic.source_root_sha256() != derived.source_root_sha256()
+        || generic.recipe_id() != derived.recipe_id()
+        || generic.license_bundle_sha256() != derived.license_bundle_sha256()
+        || generic.tensors() != derived.tensors()
+    {
+        return Err(PackingError::GenericRoot {
+            detail: "derived metadata differs from Generic root".to_owned(),
+        });
+    }
+    let native_count = derived
         .sections()
         .iter()
         .filter(|section| section.kind == SectionKind::NativePackingPayload)
-        .collect::<Vec<_>>();
-    if native_sections.len() != 1 {
+        .count();
+    if native_count != 1 {
         return Err(PackingError::NativePayload {
             detail: format!(
-                "derived cache must contain exactly one native section, found {}",
-                native_sections.len()
+                "derived cache must contain exactly one native section, found {native_count}"
             ),
         });
     }
-    let native_section = native_sections[0];
+    for section in generic.sections() {
+        let retained = derived
+            .sections()
+            .get(section.ordinal as usize)
+            .ok_or_else(|| PackingError::GenericRoot {
+                detail: format!("missing retained section {}", section.name),
+            })?;
+        if retained.kind != section.kind
+            || retained.name != section.name
+            || retained.alignment != section.alignment
+            || generic.section_bytes(section.ordinal) != derived.section_bytes(section.ordinal)
+        {
+            return Err(PackingError::GenericRoot {
+                detail: format!("derived cache changed Generic section {}", section.name),
+            });
+        }
+    }
+    let native_section = derived
+        .sections()
+        .last()
+        .ok_or_else(|| PackingError::NativePayload {
+            detail: "missing native payload".to_owned(),
+        })?;
     if native_section.name != format!("native-{}", target.cli_name()) {
         return Err(PackingError::NativePayload {
             detail: format!(
@@ -482,6 +509,16 @@ pub fn verify_derived_packing(
                 target.cli_name()
             ),
         })?;
+    verify_native_section(derived, installed, target, tile_table_version)
+}
+
+fn verify_native_section(
+    artifact: &FnlpqArtifact,
+    installed: &CheckedPackingSet,
+    target: NativePackingTarget,
+    tile_table_version: &str,
+) -> Result<(), PackingError> {
+    let packing_id = target.packing_id(tile_table_version)?;
     if installed.id != packing_id {
         return Err(PackingError::NativePayload {
             detail: format!(
@@ -490,51 +527,47 @@ pub fn verify_derived_packing(
             ),
         });
     }
-    if installed.representations.len() != 1
-        || installed.representations[0].section_ordinal != native_section.ordinal
+    let [representation] = installed.representations.as_slice() else {
+        return Err(PackingError::NativePayload {
+            detail: "expected a single native representation".to_owned(),
+        });
+    };
+    let native_section = artifact
+        .sections()
+        .get(representation.section_ordinal as usize)
+        .ok_or_else(|| PackingError::NativePayload {
+            detail: "missing native payload".to_owned(),
+        })?;
+    if native_section.kind != SectionKind::NativePackingPayload
+        || native_section.alignment != NATIVE_PAYLOAD_ALIGNMENT
+        || native_section.name != format!("native-{}", target.cli_name())
     {
         return Err(PackingError::NativePayload {
-            detail: format!(
-                "installed packing {} must bind exactly native section ordinal {}",
-                installed.id, native_section.ordinal
-            ),
+            detail: format!("invalid native section for packing {}", installed.id),
         });
     }
-    let bytes = derived
+    let bytes = artifact
         .section_bytes(native_section.ordinal)
         .ok_or_else(|| PackingError::NativePayload {
             detail: "checked native section bytes became unavailable".to_owned(),
         })?;
-    let native = decode_native_payload(bytes)?;
-    if native.target != target
-        || native.packing_id != packing_id
-        || native.tile_table_version != tile_table_version
-    {
-        return Err(PackingError::NativePayload {
-            detail: "target, packing id, or tile table version disagrees with derivation request"
-                .to_owned(),
-        });
-    }
-    compare_logical_tensors(&generic_tensors, &native.tensors)
+    verify_native_payload(
+        bytes,
+        &logical_tensors(artifact)?,
+        target,
+        &packing_id,
+        tile_table_version,
+    )
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct LogicalTensorBytes {
-    name: String,
-    canonical_dtype: String,
-    shape: Vec<u32>,
-    quantization: String,
-    data: Vec<u8>,
-    scale: Vec<u8>,
-    row_sum: Vec<u8>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct NativePayload {
-    target: NativePackingTarget,
-    packing_id: String,
-    tile_table_version: String,
-    tensors: Vec<LogicalTensorBytes>,
+struct LogicalTensorBytes<'a> {
+    name: &'a str,
+    canonical_dtype: &'a str,
+    shape: &'a [u32],
+    quantization: &'a str,
+    data: &'a [u8],
+    scale: &'a [u8],
+    row_sum: &'a [u8],
 }
 
 fn ensure_generic_root(artifact: &FnlpqArtifact) -> Result<(), PackingError> {
@@ -612,37 +645,22 @@ fn mapping_range(
     ))
 }
 
-fn logical_tensors(artifact: &FnlpqArtifact) -> Result<Vec<LogicalTensorBytes>, PackingError> {
+fn logical_tensors(artifact: &FnlpqArtifact) -> Result<Vec<LogicalTensorBytes<'_>>, PackingError> {
     artifact
         .tensors()
         .iter()
         .map(|tensor| {
             Ok(LogicalTensorBytes {
-                name: tensor.name.clone(),
-                canonical_dtype: tensor.canonical_dtype.clone(),
-                shape: tensor.shape.clone(),
-                quantization: tensor.quantization.clone(),
-                data: mapping_bytes(artifact, &tensor.data)?.to_vec(),
-                scale: mapping_bytes(artifact, &tensor.scale)?.to_vec(),
-                row_sum: mapping_bytes(artifact, &tensor.row_sum)?.to_vec(),
+                name: &tensor.name,
+                canonical_dtype: &tensor.canonical_dtype,
+                shape: &tensor.shape,
+                quantization: &tensor.quantization,
+                data: mapping_bytes(artifact, &tensor.data)?,
+                scale: mapping_bytes(artifact, &tensor.scale)?,
+                row_sum: mapping_bytes(artifact, &tensor.row_sum)?,
             })
         })
         .collect()
-}
-
-fn logical_tensor_bytes(tensors: &[LogicalTensorBytes]) -> Result<u64, PackingError> {
-    let mut total = 0_u64;
-    for tensor in tensors {
-        for bytes in [&tensor.data, &tensor.scale, &tensor.row_sum] {
-            let len = u64::try_from(bytes.len()).map_err(|_| PackingError::Arithmetic {
-                invariant: "logical tensor copy bytes",
-            })?;
-            total = total.checked_add(len).ok_or(PackingError::Arithmetic {
-                invariant: "logical tensor copy bytes",
-            })?;
-        }
-    }
-    Ok(total)
 }
 
 fn section_for_mapping<'a>(
@@ -687,7 +705,7 @@ fn mapping_bytes<'a>(
 }
 
 fn encode_native_payload(
-    tensors: &[LogicalTensorBytes],
+    tensors: &[LogicalTensorBytes<'_>],
     target: NativePackingTarget,
     packing_id: &str,
     tile_table_version: &str,
@@ -716,127 +734,81 @@ fn encode_native_payload(
             invariant: "native tensor rank",
         })?;
         bytes.extend_from_slice(&rank.to_le_bytes());
-        for dimension in &tensor.shape {
+        for dimension in tensor.shape {
             bytes.extend_from_slice(&dimension.to_le_bytes());
         }
         push_bytes(&mut bytes, tensor.quantization.as_bytes())?;
-        push_bytes(&mut bytes, &tensor.data)?;
-        push_bytes(&mut bytes, &tensor.scale)?;
-        push_bytes(&mut bytes, &tensor.row_sum)?;
+        push_bytes(&mut bytes, tensor.data)?;
+        push_bytes(&mut bytes, tensor.scale)?;
+        push_bytes(&mut bytes, tensor.row_sum)?;
     }
     Ok(bytes)
 }
 
-fn decode_native_payload(bytes: &[u8]) -> Result<NativePayload, PackingError> {
+// Only the checked Generic declarations determine iteration counts. In
+// particular, neither an authority string nor a length/count in the opaque
+// native section may size an allocation, including diagnostics on failure.
+fn verify_native_payload(
+    bytes: &[u8],
+    tensors: &[LogicalTensorBytes<'_>],
+    target: NativePackingTarget,
+    packing_id: &str,
+    tile_table_version: &str,
+) -> Result<(), PackingError> {
     let mut cursor = PayloadCursor::new(bytes);
     if cursor.read_exact(NATIVE_PAYLOAD_MAGIC.len(), "magic")? != NATIVE_PAYLOAD_MAGIC.as_slice() {
         return Err(PackingError::NativePayload {
             detail: "bad native payload magic".to_owned(),
         });
     }
-    let target = NativePackingTarget::parse(cursor.read_authority("target")?)?;
-    let packing_id = cursor.read_authority("packing id")?.to_owned();
-    let tile_table_version = cursor.read_authority("tile table version")?.to_owned();
-    let expected_id = target.packing_id(&tile_table_version)?;
-    if packing_id != expected_id {
+    if cursor.read_bytes("target")? != target.cli_name().as_bytes()
+        || cursor.read_bytes("packing id")? != packing_id.as_bytes()
+        || cursor.read_bytes("tile table version")? != tile_table_version.as_bytes()
+    {
         return Err(PackingError::NativePayload {
-            detail: "native payload packing id does not bind target/tile-table version".to_owned(),
+            detail: "native payload target, packing id or tile table differs".to_owned(),
         });
     }
-    let count = usize::try_from(cursor.read_u32("tensor count")?).map_err(|_| {
-        PackingError::Arithmetic {
-            invariant: "native tensor count to usize",
-        }
-    })?;
-    let mut tensors = Vec::with_capacity(count);
-    for _ in 0..count {
-        let name = cursor.read_authority("tensor name")?.to_owned();
-        let canonical_dtype = cursor.read_authority("canonical dtype")?.to_owned();
-        let rank = usize::try_from(cursor.read_u32("tensor rank")?).map_err(|_| {
-            PackingError::Arithmetic {
-                invariant: "native tensor rank to usize",
-            }
-        })?;
-        if !(1..=8).contains(&rank) {
-            return Err(PackingError::NativePayload {
-                detail: format!("tensor {name} rank {rank} is outside 1..=8"),
-            });
-        }
-        let mut shape = Vec::with_capacity(rank);
-        for _ in 0..rank {
-            let dimension = cursor.read_u32("tensor shape dimension")?;
-            if dimension == 0 {
-                return Err(PackingError::NativePayload {
-                    detail: format!("tensor {name} has a zero shape dimension"),
-                });
-            }
-            shape.push(dimension);
-        }
-        let quantization = cursor.read_authority("quantization")?.to_owned();
-        let data = cursor.read_bytes("data")?.to_vec();
-        let scale = cursor.read_bytes("scale")?.to_vec();
-        let row_sum = cursor.read_bytes("row sum")?.to_vec();
-        tensors.push(LogicalTensorBytes {
-            name,
-            canonical_dtype,
-            shape,
-            quantization,
-            data,
-            scale,
-            row_sum,
+    let count = cursor.read_u32("tensor count")?;
+    if count as usize != tensors.len() {
+        return Err(PackingError::NativePayload {
+            detail: format!("expected {} tensors, found {count}", tensors.len()),
         });
+    }
+    for tensor in tensors {
+        let mismatch = |component| PackingError::LogicalMismatch {
+            tensor: tensor.name.to_owned(),
+            component,
+        };
+        if cursor.read_bytes("name")? != tensor.name.as_bytes() {
+            return Err(mismatch("name"));
+        }
+        if cursor.read_bytes("canonical_dtype")? != tensor.canonical_dtype.as_bytes() {
+            return Err(mismatch("canonical_dtype"));
+        }
+        if cursor.read_u32("tensor rank")? as usize != tensor.shape.len() {
+            return Err(mismatch("shape"));
+        }
+        for &dimension in tensor.shape {
+            if cursor.read_u32("tensor shape dimension")? != dimension {
+                return Err(mismatch("shape"));
+            }
+        }
+        for (field, expected) in [
+            ("quantization", tensor.quantization.as_bytes()),
+            ("data", tensor.data),
+            ("scale", tensor.scale),
+            ("row_sum", tensor.row_sum),
+        ] {
+            if cursor.read_bytes(field)? != expected {
+                return Err(mismatch(field));
+            }
+        }
     }
     if cursor.remaining() != 0 {
         return Err(PackingError::NativePayload {
             detail: format!("{} trailing native payload bytes", cursor.remaining()),
         });
-    }
-    Ok(NativePayload {
-        target,
-        packing_id,
-        tile_table_version,
-        tensors,
-    })
-}
-
-fn compare_logical_tensors(
-    expected: &[LogicalTensorBytes],
-    actual: &[LogicalTensorBytes],
-) -> Result<(), PackingError> {
-    if expected.len() != actual.len() {
-        return Err(PackingError::GenericRoot {
-            detail: format!(
-                "logical tensor count differs: expected={} actual={}",
-                expected.len(),
-                actual.len()
-            ),
-        });
-    }
-    for (expected, actual) in expected.iter().zip(actual) {
-        if expected.name != actual.name {
-            return Err(PackingError::LogicalMismatch {
-                tensor: expected.name.clone(),
-                component: "name",
-            });
-        }
-        for (component, matches) in [
-            (
-                "canonical_dtype",
-                expected.canonical_dtype == actual.canonical_dtype,
-            ),
-            ("shape", expected.shape == actual.shape),
-            ("quantization", expected.quantization == actual.quantization),
-            ("data", expected.data == actual.data),
-            ("scale", expected.scale == actual.scale),
-            ("row_sum", expected.row_sum == actual.row_sum),
-        ] {
-            if !matches {
-                return Err(PackingError::LogicalMismatch {
-                    tensor: expected.name.clone(),
-                    component,
-                });
-            }
-        }
     }
     Ok(())
 }
@@ -938,14 +910,73 @@ impl<'a> PayloadCursor<'a> {
         })?;
         self.read_exact(len, field)
     }
+}
 
-    fn read_authority(&mut self, field: &str) -> Result<&'a str, PackingError> {
-        let bytes = self.read_bytes(field)?;
-        let value = std::str::from_utf8(bytes).map_err(|_| PackingError::NativePayload {
-            detail: format!("{field} is not UTF-8"),
-        })?;
-        validate_authority_identifier("native payload authority", value)
-            .map_err(PackingError::Format)?;
-        Ok(value)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TARGET: NativePackingTarget = NativePackingTarget::X86Vnni256;
+    const ID: &str = "x86-vnni256-tile-table-v1";
+    const TENSORS: &[LogicalTensorBytes<'static>] = &[
+        LogicalTensorBytes {
+            name: "a",
+            canonical_dtype: "bf16",
+            shape: &[2],
+            quantization: "bf16-verbatim-v1",
+            data: &[0, 0, 0x80, 0x3f],
+            scale: &[],
+            row_sum: &[],
+        },
+        LogicalTensorBytes {
+            name: "b",
+            canonical_dtype: "bf16",
+            shape: &[1, 2],
+            quantization: "portable-quant-v1",
+            data: &[0x01, 0x02],
+            scale: &[0, 0, 0, 0x3f],
+            row_sum: &[3, 0, 0, 0],
+        },
+    ];
+
+    fn verify(bytes: &[u8]) -> Result<(), PackingError> {
+        verify_native_payload(bytes, TENSORS, TARGET, ID, TILE_TABLE_VERSION_V1)
+    }
+
+    #[test]
+    fn forged_native_count_and_lengths_do_not_control_allocation() {
+        let bytes = encode_native_payload(TENSORS, TARGET, ID, TILE_TABLE_VERSION_V1).unwrap();
+        let count_at = NATIVE_PAYLOAD_MAGIC.len()
+            + 3 * 8
+            + TARGET.cli_name().len()
+            + ID.len()
+            + TILE_TABLE_VERSION_V1.len();
+        for count in [0, 1, 3, u32::MAX] {
+            let mut forged = bytes.clone();
+            forged[count_at..count_at + 4].copy_from_slice(&count.to_le_bytes());
+            assert!(matches!(
+                verify(&forged),
+                Err(PackingError::NativePayload { .. })
+            ));
+        }
+        for offset in [NATIVE_PAYLOAD_MAGIC.len(), count_at + 4, bytes.len() - 12] {
+            let mut forged = bytes.clone();
+            forged[offset..offset + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+            assert!(verify(&forged).is_err());
+        }
+    }
+
+    #[test]
+    fn native_comparison_checks_each_byte_all_prefixes_and_trailing_input() {
+        let mut bytes = encode_native_payload(TENSORS, TARGET, ID, TILE_TABLE_VERSION_V1).unwrap();
+        verify(&bytes).unwrap();
+        for index in 0..bytes.len() {
+            assert!(verify(&bytes[..index]).is_err(), "accepted prefix {index}");
+            bytes[index] ^= 1;
+            assert!(verify(&bytes).is_err(), "accepted mutation at {index}");
+            bytes[index] ^= 1;
+        }
+        bytes.push(0);
+        assert!(verify(&bytes).is_err());
     }
 }
