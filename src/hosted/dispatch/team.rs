@@ -127,7 +127,7 @@ where T: Send + 'static,
     // guarded result only after physical join, as before.
     run_int4_team_then(engine, limits, cancellation, model, width, kernel, 1, (),
         move |weights, _, control, team| work(weights, control, team),
-        |value, _, _| Ok(value))
+        |value, _, _, _| Ok(value))
 }
 
 /// Keep the same sealed team across bounded layer-major prefill and decode.
@@ -155,7 +155,7 @@ where S: Send + 'static, T: Send + 'static,
     F: FnOnce(&Int4ModelWeights, &mut S, &mut RunControl, &mut dyn Int4ProjectionExecutor)
         -> Result<T, HostedError> + Send + 'static {
     run_int4_team_then(engine, limits, cancellation, model, width, kernel, max_batch_rows,
-        state, work, |value, _, _| Ok(value))
+        state, work, |value, _, _, _| Ok(value))
 }
 
 /// Publish a terminal result after the team joins, inside the same tracked
@@ -186,7 +186,24 @@ where T: Send + 'static, U: Send + 'static,
     G: FnOnce(T, &mut RunControl) -> Result<U, HostedError> + Send + 'static {
     run_int4_team_then(engine, limits, cancellation, model, width, kernel, max_batch_rows, (),
         move |weights, _, control, team| work(weights, control, team),
-        move |value, cx, shared| finalize_after_join(cx, shared, value, finalize))
+        move |value, _, cx, shared| finalize_after_join(cx, shared, value, finalize))
+}
+
+/// Retain the stream and its reservations through every physical child exit,
+/// then publish with the same controller and still-owned input/output state.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::hosted) fn run_int4_prefill_team_with_state_and_finalize<S, T, U, F, G>(
+    engine: &NlpEngine, limits: RunLimits, cancellation: CancellationToken,
+    model: ResidentInt4, width: usize, kernel: PackedInt4Kernel, max_batch_rows: usize,
+    state: S, work: F, finalize: G) -> Result<U, HostedError>
+where S: Send + 'static, T: Send + 'static, U: Send + 'static,
+    F: FnOnce(&Int4ModelWeights, &mut S, &mut RunControl, &mut dyn Int4ProjectionExecutor)
+        -> Result<T, HostedError> + Send + 'static,
+    G: FnOnce(T, &mut S, &mut RunControl) -> Result<U, HostedError> + Send + 'static {
+    run_int4_team_then(engine, limits, cancellation, model, width, kernel, max_batch_rows,
+        state, work, move |value, state, cx, shared| {
+            finalize_after_join(cx, shared, value, |value, control| finalize(value, state, control))
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -196,7 +213,7 @@ fn run_int4_team_then<S, T, U, F, G>(engine: &NlpEngine, limits: RunLimits,
 where S: Send + 'static, T: Send + 'static, U: Send + 'static,
     F: FnOnce(&Int4ModelWeights, &mut S, &mut RunControl, &mut dyn Int4ProjectionExecutor)
         -> Result<T, HostedError> + Send + 'static,
-    G: FnOnce(T, &Cx, &Arc<RunShared>) -> Result<U, HostedError> + Send + 'static {
+    G: FnOnce(T, &mut S, &Cx, &Arc<RunShared>) -> Result<U, HostedError> + Send + 'static {
     preflight_int4_team(engine, limits, width)?;
     if !Arc::ptr_eq(engine.resources(), model.resources()) { return Err(HostedError::ResourceDomain); }
     let shared = RunShared::new(limits, cancellation)?;
@@ -210,7 +227,7 @@ where S: Send + 'static, T: Send + 'static, U: Send + 'static,
         let mut workspace = workspace;
         let weights = model.weights();
         let physical = run_scope_with_state(&blocking_cx, weights, &mut workspace.value, width, kernel,
-            Arc::clone(&shared), state, work, |value| finalize(value, &blocking_cx, &shared));
+            Arc::clone(&shared), state, work, |value, state| finalize(value, state, &blocking_cx, &shared));
         drop(workspace);
         drop(model);
         drop(lease);
@@ -227,9 +244,10 @@ fn run_scope_with_state<S, T, U, F, G>(blocking_cx: &Cx, weights: &Int4ModelWeig
     shared: Arc<RunShared>, mut state: S, work: F, finalize: G) -> Result<U, HostedError>
 where F: FnOnce(&Int4ModelWeights, &mut S, &mut RunControl, &mut dyn Int4ProjectionExecutor)
         -> Result<T, HostedError>,
-    G: FnOnce(T) -> Result<U, HostedError> {
+    G: FnOnce(T, &mut S) -> Result<U, HostedError> {
     let outcome = run_scope(blocking_cx, weights, workspace, width, kernel, shared,
-        |weights, control, team| work(weights, &mut state, control, team)).and_then(finalize);
+        |weights, control, team| work(weights, &mut state, control, team))
+        .and_then(|value| finalize(value, &mut state));
     drop(state);
     outcome
 }

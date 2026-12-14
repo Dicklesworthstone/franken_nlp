@@ -25,6 +25,16 @@ struct StreamInput<R, W> {
     writer: W,
 }
 
+/// Retain IO and peak native claims outside scoped work on every exit.
+/// Workers join before this aggregate drops on cancellation, error or unwind.
+/// Successful finalization borrows its still-owned output after that join.
+struct CohortStream<I> {
+    input: Charged<I>,
+    _kv: Pending,
+    _workspace: Pending,
+    lease: EngineLease,
+}
+
 /// Both structured stream hosts retain the complete charged IO aggregate
 /// across worker join. The staged footer drops before that aggregate's charge
 /// on cancellation or unwind; successful publication consumes it exactly once.

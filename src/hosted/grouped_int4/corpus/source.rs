@@ -260,7 +260,7 @@ impl NlpEngine {
         -> Result<Int4SourceCohortBatchResult, HostedError>
     where R: BufRead + Send + 'static, W: Write + Send + 'static {
         self.batch_int4_source_cohorts_for_schedule(model, planner, vocabulary, config, limits,
-            max_documents, kernel, None, reader, writer, cancellation)
+            max_documents, kernel, None, None, reader, writer, cancellation)
     }
 
     /// Explicit packed prompt/feedback execution for the same source-task
@@ -275,18 +275,51 @@ impl NlpEngine {
         -> Result<Int4SourceCohortBatchResult, HostedError>
     where R: BufRead + Send + 'static, W: Write + Send + 'static {
         self.batch_int4_source_cohorts_for_schedule(model, planner, vocabulary, config, limits,
-            max_documents, kernel, Some(prefill), reader, writer, cancellation)
+            max_documents, kernel, Some(prefill), None, reader, writer, cancellation)
+    }
+
+    /// Share one fixed numerical team across every NER, keyphrase, summary or
+    /// passage-answer cohort. Independent evidence and task finalizers remain
+    /// per record. All workers join before the final completion frame is sent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn batch_int4_source_cohorts_with_threads<R, W>(&self, model: &ResidentInt4,
+        planner: Arc<SourceTaskPlanner>, vocabulary: Arc<ExtractionVocabulary>,
+        config: Int4SourceCorpusConfig, limits: CorpusLimits, max_documents: usize,
+        kernel: PackedInt4Kernel, compute_threads: usize,
+        reader: R, writer: W, cancellation: CancellationToken)
+        -> Result<Int4SourceCohortBatchResult, HostedError>
+    where R: BufRead + Send + 'static, W: Write + Send + 'static {
+        self.batch_int4_source_cohorts_for_schedule(model, planner, vocabulary, config, limits,
+            max_documents, kernel, None, Some(compute_threads), reader, writer, cancellation)
+    }
+
+    /// Retain one worker capacity across ragged documents and packed prompt
+    /// rows. The larger row requirement is admitted before source IO, while
+    /// document budgets and whole-stream work/mask debits retain their scope.
+    #[allow(clippy::too_many_arguments)]
+    pub fn batch_int4_source_cohorts_packed_with_threads<R, W>(&self, model: &ResidentInt4,
+        planner: Arc<SourceTaskPlanner>, vocabulary: Arc<ExtractionVocabulary>,
+        config: Int4SourceCorpusConfig, limits: CorpusLimits, max_documents: usize,
+        kernel: PackedInt4Kernel, compute_threads: usize, prefill: Int4PrefillLimits,
+        reader: R, writer: W, cancellation: CancellationToken)
+        -> Result<Int4SourceCohortBatchResult, HostedError>
+    where R: BufRead + Send + 'static, W: Write + Send + 'static {
+        self.batch_int4_source_cohorts_for_schedule(model, planner, vocabulary, config, limits,
+            max_documents, kernel, Some(prefill), Some(compute_threads), reader, writer, cancellation)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn batch_int4_source_cohorts_for_schedule<R, W>(&self, model: &ResidentInt4,
         planner: Arc<SourceTaskPlanner>, vocabulary: Arc<ExtractionVocabulary>,
         config: Int4SourceCorpusConfig, limits: CorpusLimits, max_documents: usize,
-        kernel: PackedInt4Kernel, prefill: Option<Int4PrefillLimits>,
+        kernel: PackedInt4Kernel, prefill: Option<Int4PrefillLimits>, compute_threads: Option<usize>,
         reader: R, writer: W, cancellation: CancellationToken)
         -> Result<Int4SourceCohortBatchResult, HostedError>
     where R: BufRead + Send + 'static, W: Write + Send + 'static {
-        dispatch::preflight(self, limits.native.run)?;
+        match compute_threads {
+            Some(width) => dispatch::preflight_int4_team(self, limits.native.run, width)?,
+            None => dispatch::preflight(self, limits.native.run)?,
+        }
         if !Arc::ptr_eq(self.resources(), model.resources()) { return Err(HostedError::ResourceDomain); }
         let width = model.model_identity().group_width();
         let memory = Int4SourceCohortMemoryLimits {
@@ -297,6 +330,7 @@ impl NlpEngine {
         };
         let required = memory.requirements_for_execution_with_document_encoding(width, config.native_work, limits.transport,
             config.selected_rows, prefill, planner.document_encoding()).map_err(HostedError::BatchSetup)?;
+        let team_rows = cohort::check_team_workspace(required, compute_threads, width, max_documents, prefill)?;
         // TaskBudget belongs to one document. The aggregate native allocation
         // must never be mistaken for authority to widen that document's KV.
         let row_kv = Int4MemoryRequirement::for_context(limits.native.context_tokens, width)
@@ -317,7 +351,8 @@ impl NlpEngine {
             max_result_bytes: required.max_result_bytes,
         };
         let model = model.clone();
-        dispatch::run(self, limits.native.run, cancellation, move |control| {
+        match compute_threads {
+        None => dispatch::run(self, limits.native.run, cancellation, move |control| {
             let mut input = input;
             let native_guards = (kv, workspace);
             checkpoint(control)?;
@@ -345,7 +380,43 @@ impl NlpEngine {
             let cohorts = processor.cohort_stats();
             drop(processor); drop(vocabulary); drop(planner); drop(input); drop(native_guards); drop(lease);
             result.map(|summary| Int4SourceCohortBatchResult { summary, cohorts })
-        })
+        }),
+        Some(threads) => dispatch::run_int4_prefill_team_with_state_and_finalize(self, limits.native.run,
+            cancellation, model, threads, kernel, team_rows,
+            CohortStream { input, _kv: kv, _workspace: workspace, lease },
+            move |weights, state, control, team| {
+                checkpoint(control)?;
+                let input = &mut state.input.value;
+                let (planner, vocabulary, config) = input.preparation.take().ok_or(HostedError::CompletionMissing)?;
+                let task_spec = config.identity.task_spec.clone();
+                let compiler = Int4SourceBatchPlanner::new_with_document_encoding(&planner,
+                    config.identity, config.task_ceiling, config.planning, config.defaults, width)
+                    .map_err(HostedError::BatchSetup)?;
+                let compiler = match config.selected_rows {
+                    Some(limits) => compiler.with_selected_rows(limits).map_err(HostedError::BatchSetup)?,
+                    None => compiler,
+                };
+                let admission = SourceCohortAdmission { lease: &state.lease, model: weights.identity(),
+                    context_limit: limits.native.context_tokens, masks: config.native_work.masks,
+                    output_bytes: limits.transport.max_output_line_bytes as u64, task_spec: &task_spec,
+                    selected_rows: config.selected_rows };
+                let mut processor = match prefill {
+                    Some(prefill) => NativeInt4SourceCohortBatch::new_packed_with_document_encoding(compiler,
+                        weights, &vocabulary, admission, config.native_work, native, kernel, prefill),
+                    None => NativeInt4SourceCohortBatch::new_with_document_encoding(compiler,
+                        weights, &vocabulary, admission, config.native_work, native, kernel),
+                }.map_err(HostedError::BatchSetup)?
+                    .with_projection_executor(team).map_err(HostedError::BatchSetup)?;
+                let completion = stream::deferred::run_grouped_ndjson_deferred(&mut input.reader, &mut input.writer,
+                    &mut processor, limits.transport, stream::grouped::GroupLimits { max_records: max_documents }, control)
+                    .map_err(HostedError::Batch)?;
+                let cohorts = processor.cohort_stats();
+                Ok((completion, cohorts))
+            }, |(completion, cohorts), state, control| {
+                let summary = completion.publish(&mut state.input.value.writer, control).map_err(HostedError::Batch)?;
+                Ok(Int4SourceCohortBatchResult { summary, cohorts })
+            }),
+        }
     }
 }
 

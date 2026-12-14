@@ -3,7 +3,7 @@ use super::*;
 use crate::native_engine::strict_int4::prefill::Int4PrefillLimits;
 use crate::batch::{grouped::{self, GroupLimits}, extract::grouped_int4::{
     Int4ExtractionCohortBatchLimits, Int4ExtractionCohortBatchStats, NativeInt4ExtractionCohortBatch,
-    memory::Int4ExtractionCohortMemoryLimits,
+    memory::{Int4ExtractionCohortMemoryLimits, Int4ExtractionCohortMemoryRequirement},
 }};
 
 /// Complete semantic results remain in their existing ordered NDJSON records.
@@ -29,7 +29,7 @@ impl NlpEngine {
         -> Result<Int4ExtractionCohortBatchResult, HostedError>
     where R: BufRead + Send + 'static, W: Write + Send + 'static {
         self.batch_int4_extract_cohorts_for_schedule(model, planner, vocabulary, native_work, limits,
-            max_documents, kernel, None, reader, writer, cancellation)
+            max_documents, kernel, None, None, reader, writer, cancellation)
     }
 
     /// Run the same ordered corpus with bounded packed prompt/feedback passes.
@@ -44,18 +44,51 @@ impl NlpEngine {
         -> Result<Int4ExtractionCohortBatchResult, HostedError>
     where R: BufRead + Send + 'static, W: Write + Send + 'static {
         self.batch_int4_extract_cohorts_for_schedule(model, planner, vocabulary, native_work, limits,
-            max_documents, kernel, Some(prefill), reader, writer, cancellation)
+            max_documents, kernel, Some(prefill), None, reader, writer, cancellation)
+    }
+
+    /// Keep one numerical team across all document windows and flush epochs.
+    /// Worker row capacity covers every live document. Terminal success is
+    /// published only after physical join under the original invocation budget.
+    #[allow(clippy::too_many_arguments)]
+    pub fn batch_int4_extract_cohorts_with_threads<R, W>(&self, model: &ResidentInt4,
+        planner: Int4ExtractionBatchPlanner, vocabulary: Arc<ExtractionVocabulary>,
+        native_work: Int4ExtractionBatchLimits, limits: CorpusLimits, max_documents: usize,
+        kernel: PackedInt4Kernel, compute_threads: usize,
+        reader: R, writer: W, cancellation: CancellationToken)
+        -> Result<Int4ExtractionCohortBatchResult, HostedError>
+    where R: BufRead + Send + 'static, W: Write + Send + 'static {
+        self.batch_int4_extract_cohorts_for_schedule(model, planner, vocabulary, native_work, limits,
+            max_documents, kernel, None, Some(compute_threads), reader, writer, cancellation)
+    }
+
+    /// Combine independent documents, packed prompt rows and a fixed CPU team.
+    /// Every worker admits the larger document/prompt row capacity once, while
+    /// each document preserves its exact grammar, causal KV and work ceilings.
+    #[allow(clippy::too_many_arguments)]
+    pub fn batch_int4_extract_cohorts_packed_with_threads<R, W>(&self, model: &ResidentInt4,
+        planner: Int4ExtractionBatchPlanner, vocabulary: Arc<ExtractionVocabulary>,
+        native_work: Int4ExtractionBatchLimits, limits: CorpusLimits, max_documents: usize,
+        kernel: PackedInt4Kernel, compute_threads: usize, prefill: Int4PrefillLimits,
+        reader: R, writer: W, cancellation: CancellationToken)
+        -> Result<Int4ExtractionCohortBatchResult, HostedError>
+    where R: BufRead + Send + 'static, W: Write + Send + 'static {
+        self.batch_int4_extract_cohorts_for_schedule(model, planner, vocabulary, native_work, limits,
+            max_documents, kernel, Some(prefill), Some(compute_threads), reader, writer, cancellation)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn batch_int4_extract_cohorts_for_schedule<R, W>(&self, model: &ResidentInt4,
         planner: Int4ExtractionBatchPlanner, vocabulary: Arc<ExtractionVocabulary>,
         native_work: Int4ExtractionBatchLimits, limits: CorpusLimits, max_documents: usize,
-        kernel: PackedInt4Kernel, prefill: Option<Int4PrefillLimits>,
+        kernel: PackedInt4Kernel, prefill: Option<Int4PrefillLimits>, compute_threads: Option<usize>,
         reader: R, writer: W, cancellation: CancellationToken)
         -> Result<Int4ExtractionCohortBatchResult, HostedError>
     where R: BufRead + Send + 'static, W: Write + Send + 'static {
-        dispatch::preflight(self, limits.native.run)?;
+        match compute_threads {
+            Some(width) => dispatch::preflight_int4_team(self, limits.native.run, width)?,
+            None => dispatch::preflight(self, limits.native.run)?,
+        }
         if !Arc::ptr_eq(self.resources(), model.resources()) { return Err(HostedError::ResourceDomain); }
         if planner.group_width() != model.model_identity().group_width() { return Err(HostedError::ModelIdentity); }
         constrained_int4::check_model(planner.base_execution_identity(), model.model_identity())
@@ -69,6 +102,7 @@ impl NlpEngine {
         };
         let required = memory.requirements_for_execution_with_document_encoding(planner.group_width(), native_work,
             limits.transport, selected_rows, prefill, planner.document_encoding()).map_err(HostedError::BatchSetup)?;
+        let team_rows = check_team_workspace(required, compute_threads, planner.group_width(), max_documents, prefill)?;
         let lease = self.resources().acquire_lease();
         let input = allocate(Pending::reserve(&lease, MemoryClass::JobBuffers, required.input_bytes)?,
             || Ok(StreamInput { preparation: Some((planner, vocabulary)), reader, writer }))?;
@@ -86,7 +120,8 @@ impl NlpEngine {
             max_result_bytes: required.max_result_bytes,
         };
         let model = model.clone();
-        dispatch::run(self, limits.native.run, cancellation, move |control| {
+        match compute_threads {
+        None => dispatch::run(self, limits.native.run, cancellation, move |control| {
             let mut input = input;
             let native_guards = (kv, workspace);
             checkpoint(control)?;
@@ -106,8 +141,53 @@ impl NlpEngine {
             let cohorts = processor.cohort_stats();
             drop(processor); drop(vocabulary); drop(input); drop(native_guards); drop(lease);
             result.map(|summary| Int4ExtractionCohortBatchResult { summary, cohorts })
-        })
+        }),
+        Some(width) => dispatch::run_int4_prefill_team_with_state_and_finalize(self, limits.native.run,
+            cancellation, model, width, kernel, team_rows,
+            CohortStream { input, _kv: kv, _workspace: workspace, lease },
+            move |weights, state, control, team| {
+                checkpoint(control)?;
+                let input = &mut state.input.value;
+                let (planner, vocabulary) = input.preparation.take().ok_or(HostedError::CompletionMissing)?;
+                let admission = CohortAdmission { lease: &state.lease, model: weights.identity(),
+                    context_limit: limits.native.context_tokens, masks: native_work.masks,
+                    output_bytes: limits.transport.max_output_line_bytes as u64, selected_rows };
+                let mut processor = match prefill {
+                    Some(prefill) => NativeInt4ExtractionCohortBatch::new_packed_with_document_encoding(planner,
+                        weights, &vocabulary, admission, native_work, native, kernel, prefill),
+                    None => NativeInt4ExtractionCohortBatch::new_with_document_encoding(planner,
+                        weights, &vocabulary, admission, native_work, native, kernel),
+                }.map_err(HostedError::BatchSetup)?
+                    .with_projection_executor(team).map_err(HostedError::BatchSetup)?;
+                let completion = stream::deferred::run_grouped_ndjson_deferred(&mut input.reader, &mut input.writer,
+                    &mut processor, limits.transport, GroupLimits { max_records: max_documents }, control)
+                    .map_err(HostedError::Batch)?;
+                let cohorts = processor.cohort_stats();
+                Ok((completion, cohorts))
+            }, |(completion, cohorts), state, control| {
+                let summary = completion.publish(&mut state.input.value.writer, control).map_err(HostedError::Batch)?;
+                Ok(Int4ExtractionCohortBatchResult { summary, cohorts })
+            }),
+        }
     }
+}
+
+/// Source and schema streams use the same bounded document/prompt geometry.
+/// The dispatcher owns the worker reservation; this checks the complete peak
+/// before any stream storage or IO and cannot discount the coordinator quote.
+pub(super) fn check_team_workspace(required: Int4ExtractionCohortMemoryRequirement,
+    threads: Option<usize>, group_width: usize, documents: usize, prefill: Option<Int4PrefillLimits>)
+    -> Result<usize, HostedError> {
+    if !(1..=crate::native_engine::strict_int4::cohort::MAX_INT4_SEQUENCES).contains(&documents) {
+        return Err(HostedError::Limits("INT4 structured cohort document capacity"));
+    }
+    if let Some(prefill) = prefill { prefill.validate().map_err(native_error)?; }
+    let rows = documents.max(prefill.map_or(1, |p| p.max_batch_rows));
+    let worker_bytes = threads.map(|width|
+        dispatch::int4_prefill_team_workspace_bytes(width, group_width, rows)).transpose()?.unwrap_or(0);
+    sum(&[required.input_bytes, required.native.kv_bytes, required.workspace_bytes,
+        required.output_reservation_bytes, worker_bytes])?;
+    Ok(rows)
 }
 
 struct CohortAdmission<'a> {

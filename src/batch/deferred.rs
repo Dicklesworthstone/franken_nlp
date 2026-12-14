@@ -37,5 +37,22 @@ pub(crate) fn run_ndjson_deferred<R: BufRead, W: Write, P: BatchProcessor, C: De
         })
 }
 
+/// Keep cohort preparation, delivery, flush barriers and cumulative output
+/// accounting identical while withholding only final success until host drain.
+pub(crate) fn run_grouped_ndjson_deferred<R: BufRead, W: Write,
+    P: grouped::GroupedBatchProcessor, C: DecodeStepControl>(
+    reader: &mut R, writer: &mut W, processor: &mut P, limits: BatchLimits,
+    groups: grouped::GroupLimits, control: &mut C,
+) -> Result<DeferredCompletion, BatchRunError> {
+    grouped::run_ndjson_with_completion(reader, writer, processor, limits, groups, control,
+        |sink, summary, epoch, control| {
+            let mut event = Event::<()>::new("run_complete", epoch, summary.requests)
+                .with_execution(grouped::GROUPED_EXECUTION);
+            event.summary = Some(summary);
+            let prepared = sink.prepare_with_checkpoint(&event, true, || checkpoint(control))?;
+            Ok(DeferredCompletion { frame: prepared.bytes, summary: *summary })
+        })
+}
+
 #[cfg(test)]
 mod tests;

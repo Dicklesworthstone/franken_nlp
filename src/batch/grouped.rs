@@ -92,6 +92,22 @@ pub fn run_ndjson<R: BufRead, W: Write, P: GroupedBatchProcessor, C: DecodeStepC
     reader: &mut R, writer: &mut W, processor: &mut P, limits: BatchLimits,
     groups: GroupLimits, control: &mut C,
 ) -> Result<BatchSummary, BatchRunError> {
+    run_ndjson_with_completion(reader, writer, processor, limits, groups, control,
+        |sink, summary, epoch, control| {
+            let mut event = event::<()>("run_complete", epoch, summary.requests);
+            event.summary = Some(summary);
+            sink.emit_with_checkpoint(&event, true, || checkpoint(control))?;
+            Ok(*summary)
+        })
+}
+
+/// Share the complete grouped protocol and its nonrenewable ledgers while a
+/// host defers only the terminal success record until numerical workers join.
+pub(super) fn run_ndjson_with_completion<R: BufRead, W: Write, P: GroupedBatchProcessor,
+    C: DecodeStepControl, T>(reader: &mut R, writer: &mut W, processor: &mut P,
+    limits: BatchLimits, groups: GroupLimits, control: &mut C,
+    complete: impl FnOnce(&mut Sink<'_, W>, &BatchSummary, u64, &mut C) -> Result<T, BatchFault>,
+) -> Result<T, BatchRunError> {
     let mut summary = BatchSummary::default();
     limits.validate().map_err(|fault| BatchRunError { fault, summary })?;
     if groups.max_records == 0 || groups.max_records > MAX_GROUP_RECORDS
@@ -101,13 +117,9 @@ pub fn run_ndjson<R: BufRead, W: Write, P: GroupedBatchProcessor, C: DecodeStepC
     let mut sink = Sink::new(writer, limits);
     let mut epoch = 1;
     let result = run(reader, &mut sink, processor, limits, groups, control, &mut summary, &mut epoch)
-        .and_then(|()| {
-            let mut event = event::<()>("run_complete", epoch, summary.requests);
-            event.summary = Some(&summary);
-            sink.emit_with_checkpoint(&event, true, || checkpoint(control))
-        });
+        .and_then(|()| complete(&mut sink, &summary, epoch, control));
     match result {
-        Ok(()) => Ok(summary),
+        Ok(value) => Ok(value),
         Err(fault) => {
             let fault = failure_checkpoint(control, fault);
             if !sink.poisoned() {

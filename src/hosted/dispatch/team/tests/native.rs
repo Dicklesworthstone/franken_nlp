@@ -43,9 +43,11 @@ fn admitted_state_survives_every_real_worker_until_join_on_success_refusal_cance
         }
     }
     #[derive(Clone, Copy, Debug)]
-    enum Exit { Success, Refusal, Cancellation, WorkerPanic, CoordinatorPanic, DrainCancellation, PreCancelled }
+    enum Exit { Success, Refusal, Cancellation, WorkerPanic, CoordinatorPanic, DrainCancellation,
+        PreCancelled, FinalizerRefusal, FinalizerPanic }
     for exit in [Exit::Success, Exit::Refusal, Exit::Cancellation, Exit::WorkerPanic,
-        Exit::CoordinatorPanic, Exit::DrainCancellation, Exit::PreCancelled] {
+        Exit::CoordinatorPanic, Exit::DrainCancellation, Exit::PreCancelled,
+        Exit::FinalizerRefusal, Exit::FinalizerPanic] {
         for batch_rows in [1, 3] {
             let (weights, _) = projection_fixture(4); let width = 3;
             let mut workspace = Workspace::with_batch_rows(width, 4, batch_rows).unwrap();
@@ -73,19 +75,26 @@ fn admitted_state_survives_every_real_worker_until_join_on_success_refusal_cance
                         Exit::CoordinatorPanic => panic!("injected owned-state coordinator panic"),
                         _ => Ok(()),
                     }
-                }, |value| {
+                }, |value, state| {
                     assert_eq!(children.load(Ordering::SeqCst), width - 1);
                     assert_eq!(dropped.load(Ordering::SeqCst), 0,
                         "state remains owned through the post-join finalizer");
+                    assert_eq!(state.expected, width - 1);
+                    if matches!(exit, Exit::FinalizerRefusal) {
+                        return Err(HostedError::Limits("injected terminal writer refusal"));
+                    }
+                    if matches!(exit, Exit::FinalizerPanic) { panic!("injected terminal writer panic"); }
                     Ok(value)
                 })));
             assert_eq!(children.load(Ordering::SeqCst), width - 1, "{exit:?}");
             assert_eq!(dropped.load(Ordering::SeqCst), 1, "{exit:?}");
             match exit {
                 Exit::Success => outcome.unwrap().unwrap(),
-                Exit::CoordinatorPanic => assert!(outcome.is_err()),
+                Exit::CoordinatorPanic | Exit::FinalizerPanic => assert!(outcome.is_err()),
                 Exit::Refusal => assert!(matches!(outcome.unwrap(),
                     Err(HostedError::Limits("injected owned-state refusal")))),
+                Exit::FinalizerRefusal => assert!(matches!(outcome.unwrap(),
+                    Err(HostedError::Limits("injected terminal writer refusal")))),
                 Exit::WorkerPanic => assert!(matches!(outcome.unwrap(), Err(HostedError::Scope { .. }))),
                 _ => assert!(matches!(outcome.unwrap(), Err(HostedError::Stopped {
                     stop: RunStop { kind: DecodeCancellationKind::Deadline, .. }, .. }))),

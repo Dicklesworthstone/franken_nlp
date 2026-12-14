@@ -252,3 +252,113 @@ fn statistics_refuse_overflow_in_every_counter_and_native_work_axis() {
         assert_eq!(previous, before);
     }
 }
+
+use crate::native_engine::{
+    portable_int8::{ActivationBuffer, LinearRows}, simd::Int8KernelKind, tensor::Bf16,
+    strict_int4::{Int4ModelIdentity, projection::{Int4ProjectionOp, Int4ProjectionStats},
+        weights::projection_fixture},
+};
+
+// These protocol fixtures never run the tiny projection model as a decoder.
+// A numerical call means refusal/cancellation happened too late.
+struct NoProjection<'a> { model: &'a Int4ModelWeights, rows: usize, kernel: Int8KernelKind }
+impl Int4ProjectionExecutor for NoProjection<'_> {
+    fn model_identity(&self) -> &Int4ModelIdentity { self.model.identity() }
+    fn kernel_kind(&self) -> Int8KernelKind { self.kernel }
+    fn max_batch_rows(&self) -> usize { self.rows }
+    fn stats(&self) -> Int4ProjectionStats { Int4ProjectionStats::default() }
+    fn project_bf16_into(&mut self, _: Int4ProjectionOp, _: &ActivationBuffer,
+        _: LinearRows<'_>, _: &mut [Bf16], _: &mut dyn DecodeStepControl) -> Result<(), StrictInt4Error> {
+        panic!("protocol refusal dispatched a numerical projection")
+    }
+    fn project_f32_into(&mut self, _: Int4ProjectionOp, _: &ActivationBuffer,
+        _: LinearRows<'_>, _: &mut [f32], _: &mut dyn DecodeStepControl) -> Result<(), StrictInt4Error> {
+        panic!("protocol refusal dispatched a numerical projection")
+    }
+    fn project_batch_bf16_into(&mut self, _: Int4ProjectionOp, _: &[ActivationBuffer],
+        _: LinearRows<'_>, _: &mut [Bf16], _: &mut dyn DecodeStepControl) -> Result<(), StrictInt4Error> {
+        panic!("protocol refusal dispatched a numerical projection")
+    }
+}
+struct Admit;
+impl Int4ExtractionBatchAdmission for Admit {
+    type Guard = ();
+    fn admit(&mut self, request: Int4ExtractionAdmission<'_>)
+        -> Result<(ExecutionIdentity, Self::Guard), BatchItemFailure> {
+        Ok((request.identity.clone(), ()))
+    }
+}
+fn processor<'w, 'v>(model: &'w Int4ModelWeights, vocabulary: &'v ExtractionVocabulary,
+    packed: bool, selected: bool) -> NativeInt4ExtractionCohortBatch<'w, 'v, Admit> {
+    let mut compiler = planner(model.group_width(), None).with_model(model.identity()).unwrap();
+    if selected { compiler = compiler.with_selected_rows(Int4JsonSparseLimits { max_rows_per_step: 64 }).unwrap(); }
+    if packed {
+        let prefill = Int4PrefillLimits { max_batch_rows: 5,
+            max_extra_scratch_bytes: Int4PrefillLimits::required_extra_scratch_bytes(5).unwrap() };
+        NativeInt4ExtractionCohortBatch::new_packed_with_document_encoding(compiler, model, vocabulary,
+            Admit, work_limits(), limits(), PackedInt4Kernel::scalar(), prefill).unwrap()
+    } else {
+        NativeInt4ExtractionCohortBatch::new_with_document_encoding(compiler, model, vocabulary,
+            Admit, work_limits(), limits(), PackedInt4Kernel::scalar()).unwrap()
+    }
+}
+
+#[test]
+fn persistent_team_refuses_wrong_model_kernel_and_either_insufficient_capacity() {
+    let (model, _) = projection_fixture(WIDTH); let (other, _) = projection_fixture(WIDTH - 1);
+    let vocabulary = vocabulary();
+    for packed in [false, true] { for selected in [false, true] {
+        let required = if packed { 5 } else { 3 };
+        for case in 0..4 {
+            let mut executor = NoProjection { model: if case == 0 { &other } else { &model },
+                rows: if case == 2 { required - 1 } else if case == 3 { 0 } else { required },
+                kernel: if case == 1 { Int8KernelKind::Avx2WidenedI16 } else { Int8KernelKind::Scalar } };
+            let error = processor(&model, &vocabulary, packed, selected)
+                .with_projection_executor(&mut executor).err().unwrap();
+            assert_eq!(error.code, BatchCode::Admission, "packed={packed} selected={selected} case={case}");
+        }
+        let mut executor = NoProjection { model: &model, rows: required, kernel: Int8KernelKind::Scalar };
+        let installed = processor(&model, &vocabulary, packed, selected)
+            .with_projection_executor(&mut executor).unwrap();
+        assert_eq!(installed.reserved_model_work(), Int4Work::default());
+        assert_eq!(installed.reserved_mask_visits(), 0);
+    } }
+}
+
+#[test]
+fn preparation_seals_the_team_before_the_first_cohort_and_replacement_is_refused() {
+    let (model, _) = projection_fixture(WIDTH); let vocabulary = vocabulary();
+    let mut first = NoProjection { model: &model, rows: 5, kernel: Int8KernelKind::Scalar };
+    let mut second = NoProjection { model: &model, rows: 5, kernel: Int8KernelKind::Scalar };
+    let installed = processor(&model, &vocabulary, true, true).with_projection_executor(&mut first).unwrap();
+    assert_eq!(installed.with_projection_executor(&mut second).err().unwrap().code, BatchCode::InvalidExecution);
+    let mut late = processor(&model, &vocabulary, true, true);
+    let prepared = late.prepare_with_control(boolean(), &mut Continue).unwrap();
+    assert_eq!(late.reserved_model_work(), prepared.planned_work());
+    assert_eq!(late.with_projection_executor(&mut first).err().unwrap().code, BatchCode::InvalidExecution);
+}
+
+#[test]
+fn cancelled_window_keeps_its_debits_and_releases_the_exclusive_team_borrow_on_drop() {
+    struct Stop;
+    impl DecodeStepControl for Stop {
+        fn checkpoint(&mut self, _: usize) -> Option<DecodeCancellationKind> { Some(DecodeCancellationKind::Deadline) }
+    }
+    let (model, _) = projection_fixture(WIDTH); let vocabulary = vocabulary();
+    let mut executor = NoProjection { model: &model, rows: 5, kernel: Int8KernelKind::Scalar };
+    for packed in [false, true] { for selected in [false, true] {
+        let mut batch = processor(&model, &vocabulary, packed, selected)
+            .with_projection_executor(&mut executor).unwrap();
+        let prepared = batch.prepare_with_control(boolean(), &mut Continue).unwrap();
+        let planned = prepared.planned_work();
+        let error = batch.execute_group(vec![GroupedRequest { prepared,
+            context: context(1, 1, 1, 0) }], &mut Stop).err().unwrap();
+        assert_eq!(error.cancellation, Some(DecodeCancellationKind::Deadline));
+        assert!(batch.is_poisoned()); assert_eq!(batch.reserved_model_work(), planned);
+        assert_eq!(batch.reserved_mask_visits(), work_limits().masks.max_visits_per_item);
+        assert_eq!(batch.cohort_stats(), Int4ExtractionCohortBatchStats::default());
+        assert_eq!(batch.execute_group(Vec::new(), &mut Continue).err().unwrap().code, BatchCode::InvalidExecution);
+        drop(batch);
+        assert_eq!(executor.stats(), Int4ProjectionStats::default());
+    } }
+}

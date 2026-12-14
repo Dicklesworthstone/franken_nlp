@@ -97,3 +97,43 @@ fn selected_host_admission_prices_all_output_tokens_and_scored_eos_from_the_seal
         }
     }
 }
+
+fn stream_quote(documents: usize) -> Int4ExtractionCohortMemoryRequirement {
+    Int4ExtractionCohortMemoryRequirement {
+        native: Int4MemoryRequirement::for_cohort(&vec![32; documents], 128).unwrap(),
+        workspace_bytes: 4096, input_bytes: 8192, output_reservation_bytes: 16384,
+        decode_workspace_bytes: 1024, max_result_bytes: 8192,
+    }
+}
+
+#[test]
+fn team_capacity_covers_both_live_documents_and_packed_prompt_rows() {
+    for (documents, prompt_rows, expected) in [(1, None, 1), (4, None, 4),
+        (1, Some(3), 3), (7, Some(2), 7), (3, Some(64), 64), (64, Some(3), 64)] {
+        let prefill = prompt_rows.map(|rows| Int4PrefillLimits { max_batch_rows: rows,
+            max_extra_scratch_bytes: Int4PrefillLimits::required_extra_scratch_bytes(rows).unwrap() });
+        let required = stream_quote(documents);
+        for threads in [None, Some(2), Some(4), Some(64)] {
+            assert_eq!(check_team_workspace(required, threads, 128, documents, prefill).unwrap(), expected);
+        }
+    }
+    let required = stream_quote(1);
+    for threads in [0, 1, 65, usize::MAX] {
+        assert!(check_team_workspace(required, Some(threads), 128, 1, None).is_err());
+    }
+    for documents in [0, 65, usize::MAX] {
+        assert!(check_team_workspace(required, Some(2), 128, documents, None).is_err());
+    }
+    let short = Int4PrefillLimits { max_batch_rows: 3,
+        max_extra_scratch_bytes: Int4PrefillLimits::required_extra_scratch_bytes(3).unwrap() - 1 };
+    assert!(check_team_workspace(required, Some(2), 128, 1, Some(short)).is_err());
+}
+
+#[test]
+fn worker_memory_cannot_overflow_an_otherwise_valid_complete_stream_quote() {
+    let mut required = stream_quote(3);
+    required.input_bytes = u64::MAX - required.native.kv_bytes
+        - required.workspace_bytes - required.output_reservation_bytes;
+    assert_eq!(check_team_workspace(required, None, 128, 3, None).unwrap(), 3);
+    assert!(check_team_workspace(required, Some(2), 128, 3, None).is_err());
+}

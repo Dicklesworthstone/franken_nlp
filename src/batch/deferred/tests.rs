@@ -171,3 +171,94 @@ fn deferred_footer_preserves_original_cancellation_after_write_and_flush_results
         }
     }
 }
+
+#[derive(Default)]
+struct GroupEcho { calls: Vec<Vec<u64>> }
+impl grouped::GroupedBatchProcessor for GroupEcho {
+    type Args = ();
+    type Prepared = String;
+    type Output = String;
+    type Guard = ();
+    fn max_group_size(&self) -> usize { 4 }
+    fn prepare(&mut self, document: BatchDocument<()>) -> Result<String, BatchItemFailure> { Ok(document.text) }
+    fn planned_work(&self, _: &String) -> Result<BatchWork, BatchItemFailure> {
+        Ok(BatchWork { forward_positions: 2, projected_logits: 3 })
+    }
+    fn execute_group<C: DecodeStepControl>(&mut self, requests: Vec<grouped::GroupedRequest<String>>, _: &mut C)
+        -> Result<grouped::GroupedOutput<String, ()>, BatchFault> {
+        self.calls.push(requests.iter().map(|r| r.context.request_seq).collect());
+        let rows = requests.into_iter().map(|r| grouped::GroupedRow {
+            request_seq: r.context.request_seq,
+            result: if r.prepared == "fail" { Err(BatchItemFailure::reject(BatchCode::Execution)) }
+                else { Ok(r.prepared) },
+        }).collect();
+        Ok(grouped::GroupedOutput::new(rows, ()))
+    }
+}
+
+#[test]
+fn grouped_deferred_footer_preserves_windows_flushes_and_lifetime_work() {
+    let input = b"{\"id\":\"a\",\"text\":\"first\"}\n{\"id\":\"b\",\"text\":\"fail\"}\n{\"flush\":true}\n{\"id\":\"a\",\"text\":\"second\"}\n{\"id\":\"c\",\"text\":\"over-budget\"}\n";
+    let limits = BatchLimits { max_work: BatchWork { forward_positions: 6, projected_logits: 9 },
+        ..BatchLimits::default() };
+    for width in [1, 2, 4] {
+        let groups = grouped::GroupLimits { max_records: width };
+        let mut expected = Vec::new();
+        let mut ordinary = GroupEcho::default();
+        let summary = grouped::run_ndjson(&mut Cursor::new(input), &mut expected, &mut ordinary,
+            limits, groups, &mut Continue).unwrap();
+        let mut actual = Vec::new();
+        let mut deferred = GroupEcho::default();
+        let footer = run_grouped_ndjson_deferred(&mut Cursor::new(input), &mut actual, &mut deferred,
+            limits, groups, &mut Continue).unwrap();
+        assert!(!std::str::from_utf8(&actual).unwrap().contains("run_complete"));
+        assert_eq!(deferred.calls, if width == 1 { vec![vec![1], vec![2], vec![4]] }
+            else { vec![vec![1, 2], vec![4]] });
+        assert_eq!(deferred.calls, ordinary.calls);
+        assert_eq!(summary.succeeded, 2);
+        assert_eq!(summary.failed, 2);
+        assert_eq!(summary.flushes, 2);
+        assert_eq!(summary.reserved_work, limits.max_work);
+        assert_eq!(footer.publish(&mut actual, &mut Continue).unwrap(), summary);
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn grouped_deferral_preserves_total_output_refusals() {
+    let input: Vec<u8> = (0..40).flat_map(|index|
+        format!("{{\"id\":\"{index}\",\"text\":\"bounded\"}}\n").into_bytes()).collect();
+    let groups = grouped::GroupLimits { max_records: 4 };
+    let limits = BatchLimits { max_output_bytes: 4096, ..BatchLimits::default() };
+    let mut expected = Vec::new();
+    let failure = grouped::run_ndjson(&mut Cursor::new(&input), &mut expected, &mut GroupEcho::default(),
+        limits, groups, &mut Continue).unwrap_err();
+    let mut actual = Vec::new();
+    let Err(deferred) = run_grouped_ndjson_deferred(&mut Cursor::new(&input), &mut actual,
+        &mut GroupEcho::default(), limits, groups, &mut Continue) else { panic!("footer bypassed output budget"); };
+    assert_eq!(failure.fault.code, BatchCode::OutputLimit);
+    assert_eq!(deferred, failure);
+    assert_eq!(actual, expected);
+    assert!(!std::str::from_utf8(&actual).unwrap().contains("run_complete"));
+}
+
+#[test]
+fn grouped_footer_drops_without_publication_on_every_terminal_cancellation() {
+    struct Stop(DecodeCancellationKind);
+    impl DecodeStepControl for Stop {
+        fn checkpoint(&mut self, _: usize) -> Option<DecodeCancellationKind> { Some(self.0) }
+    }
+    use DecodeCancellationKind::*;
+    for cause in [User, Timeout, Deadline, PollQuota, CostBudget, FailFast, RaceLost,
+        ParentCancelled, ResourceUnavailable, Shutdown, LinkedExit] {
+        let mut bytes = Vec::new();
+        let footer = run_grouped_ndjson_deferred(&mut Cursor::new(INPUT), &mut bytes,
+            &mut GroupEcho::default(), BatchLimits::default(), grouped::GroupLimits { max_records: 4 },
+            &mut Continue).unwrap();
+        let before = bytes.clone();
+        let error = footer.publish(&mut bytes, &mut Stop(cause)).unwrap_err();
+        assert_eq!(error.fault, BatchFault::cancelled(cause));
+        assert_eq!(error.summary.reserved_work.forward_positions, 6);
+        assert_eq!(bytes, before);
+    }
+}

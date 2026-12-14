@@ -1,6 +1,10 @@
 //! Ordered raw-document extraction through one actual native cohort per window.
 use super::*;
 use std::sync::Arc;
+#[cfg(any(feature = "asupersync-runtime", test))]
+use std::sync::Mutex;
+#[cfg(any(feature = "asupersync-runtime", test))]
+use crate::native_engine::strict_int4::projection::Int4ProjectionExecutor;
 use crate::{batch::grouped::{GroupedBatchProcessor, GroupedOutput, GroupedRequest, GroupedRow},
     native_engine::{int4::PackedInt4Kernel,
         constrained_int4::cohort::{Int4JsonCohortBudget, required_workspace_bytes},
@@ -65,6 +69,8 @@ pub struct NativeInt4ExtractionCohortBatch<'w, 'v, A: Int4ExtractionBatchAdmissi
     limits: Int4ExtractionCohortBatchLimits,
     kernel: PackedInt4Kernel,
     prefill: Option<Int4PrefillLimits>,
+    #[cfg(any(feature = "asupersync-runtime", test))]
+    projection: Mutex<Option<&'w mut (dyn Int4ProjectionExecutor + 'w)>>,
     seal: Arc<()>,
     account: Account,
     last_context: Option<BatchRequestContext>,
@@ -90,6 +96,8 @@ impl<'w, 'v, A: Int4ExtractionBatchAdmission> NativeInt4ExtractionCohortBatch<'w
             .map_err(|_| BatchCode::Admission)?;
         if compiler.group_width() != weights.group_width() { return Err(BatchCode::Admission.into()); }
         Ok(Self { compiler, weights, vocabulary, admission, work, limits, kernel, prefill: None, seal: Arc::new(()),
+            #[cfg(any(feature = "asupersync-runtime", test))]
+            projection: Mutex::new(None),
             account: Account::default(), last_context: None, failed: false,
             statistics: Int4ExtractionCohortBatchStats::default() })
     }
@@ -115,6 +123,25 @@ impl<'w, 'v, A: Int4ExtractionBatchAdmission> NativeInt4ExtractionCohortBatch<'w
         let mut processor = Self::new_with_document_encoding(compiler, weights, vocabulary, admission, work, limits, kernel)?;
         processor.prefill = Some(prefill);
         Ok(processor)
+    }
+    /// Borrow the already admitted numerical team for every window and flush.
+    /// The host keeps its workers and reservations alive until physical join.
+    /// Capacity covers both independent documents and packed prompt rows.
+    #[cfg(any(feature = "asupersync-runtime", test))]
+    pub(crate) fn with_projection_executor(mut self,
+        executor: &'w mut (dyn Int4ProjectionExecutor + 'w)) -> Result<Self, BatchFault> {
+        let slot = self.projection.get_mut().map_err(|_| BatchCode::InvalidExecution)?;
+        if slot.is_some() || self.failed || self.last_context.is_some()
+            || self.account != Account::default() || self.statistics != Int4ExtractionCohortBatchStats::default() {
+            return Err(BatchCode::InvalidExecution.into());
+        }
+        let rows = self.limits.max_documents.max(self.prefill.map_or(1, |limits| limits.max_batch_rows));
+        if executor.model_identity() != self.weights.identity() || executor.kernel_kind() != self.kernel.kind()
+            || executor.max_batch_rows() < rows {
+            return Err(BatchCode::Admission.into());
+        }
+        *slot = Some(executor);
+        Ok(self)
     }
     pub fn reserved_model_work(&self) -> Int4Work { self.account.work }
     pub fn reserved_mask_visits(&self) -> u64 { self.account.masks }
@@ -167,6 +194,10 @@ impl<'w, 'v, A: Int4ExtractionBatchAdmission> NativeInt4ExtractionCohortBatch<'w
         checkpoint(control).map_err(|error| error.fault)?;
         let mut engine = Int4CohortEngine::new(self.weights, &contexts, self.limits.native_memory)
             .map_err(native_error)?.with_kernel(self.kernel);
+        #[cfg(any(feature = "asupersync-runtime", test))]
+        if let Some(executor) = self.projection.get_mut().map_err(|_| BatchCode::InvalidExecution)? {
+            engine = engine.with_projection_executor(&mut **executor).map_err(native_error)?;
+        }
         let budget = Int4ExtractCohortBudget {
             decode: Int4JsonCohortBudget { native: Int4RunBudget::exact(work), max_kv_bytes: required.kv_bytes,
                 max_mask_node_visits: mask_visits, max_result_bytes: self.limits.max_result_bytes },
