@@ -22,8 +22,8 @@ also does not establish model parity, task quality, or a measured speedup.
 | Process-admitted preparation | `NlpEngine::prepare_int4_prefix` | `NlpEngine::prepare_int8_prefix` |
 | Process-retained handle | `ResidentInt4Prefix` | `ResidentInt8Prefix` |
 | Hosted selected next-token logits | `NlpEngine::execute_int4_prefix_logits` | `NlpEngine::execute_int8_prefix_logits` |
-| Explicit native generation | Not yet exposed | `Int8GenerationPlan::execute_from_prefix` and `execute_from_prefix_with_sink` |
-| Hosted buffered generation | Not yet exposed | `NlpEngine::execute_int8_prefix_generation` |
+| Explicit native generation | `Int4GenerationPlan::execute_from_prefix` and `execute_from_prefix_with_sink` | `Int8GenerationPlan::execute_from_prefix` and `execute_from_prefix_with_sink` |
+| Hosted buffered generation | `NlpEngine::execute_int4_prefix_generation` | `NlpEngine::execute_int8_prefix_generation` |
 
 Native types live under `native_engine::strict_int4` or
 `native_engine::strict_int8`; the hosted types live under `hosted::prefix`.
@@ -250,6 +250,92 @@ charges are separate from the additional quote and remain live until its last
 owner retires. These modeled commitments include caller-supplied allocator
 headroom and do not claim a measured RSS bound.
 
+## Generate from a retained INT4 prompt
+
+INT4 generation now accepts the same explicit retained-prompt schedule through
+`Int4GenerationPlan::execute_from_prefix` and
+`execute_from_prefix_with_sink`, under
+`native_engine::generation::grouped_int4`. The current plan must still match
+the actual candidate model, exact group width and complete prompt identity.
+Its imported engine rechecks the canonical prefix key with the original
+tokens, roles and namespace and the engine's current integer kernel.
+
+For hosted buffered use, pass a complete plan to
+`NlpEngine::execute_int4_prefix_generation`. The resident INT4 model owns
+weights, while this invocation constructs and retains the binary-pinned
+tokenizer under its own admitted preparation reserve. The plan must carry the
+pinned tokenizer digest. There is no caller-supplied decoder callback, and a
+different decoder identity refuses before native execution.
+
+```rust
+use franken_nlp::{NlpEngine, hosted::{CancellationToken, HostedOutput}};
+use franken_nlp::hosted::prefix::{
+    HostedPrefixError, Int4PrefixGenerationLimits, PrefixHostLimits,
+    ResidentInt4Prefix, int4_prefix_generation_requirements,
+    INT4_PREFIX_TOKENIZER_PREPARATION_BYTES,
+};
+use franken_nlp::native_engine::{
+    generation::grouped_int4::{Int4GenerationPlan, Int4GenerationRun},
+    strict_int4::{Int4MemoryBudget, Int4RunBudget},
+};
+
+fn generate_int4_from_prefix(
+    engine: &NlpEngine,
+    prefix: &ResidentInt4Prefix,
+    plan: Int4GenerationPlan,
+    request_seq: u64,
+    host: PrefixHostLimits,
+    cancellation: CancellationToken,
+) -> Result<HostedOutput<Int4GenerationRun>, HostedPrefixError> {
+    let work = plan.prefix_work(prefix.positions())?;
+    let suffix_capacity = usize::try_from(work.forward_positions)
+        .map_err(|_| HostedPrefixError::Memory)?;
+    let memory = prefix.continuation_requirements(suffix_capacity)?;
+    let limits = Int4PrefixGenerationLimits {
+        suffix_capacity,
+        memory: Int4MemoryBudget {
+            max_kv_bytes: memory.kv_bytes,
+            max_rope_bytes: memory.rope_bytes,
+            max_scratch_payload_bytes: memory.scratch_payload_bound,
+        },
+        native: Int4RunBudget::exact(work),
+        max_sampler_bytes: plan.sampler_bytes(),
+        tokenizer_preparation_bytes: INT4_PREFIX_TOKENIZER_PREPARATION_BYTES,
+        host,
+    };
+    let _additional_process_bytes =
+        int4_prefix_generation_requirements(&plan, prefix.positions(), limits)?
+            .total_bytes()?;
+    engine.execute_int4_prefix_generation(prefix, plan, request_seq, limits, cancellation)
+}
+```
+
+`INT4_PREFIX_TOKENIZER_PREPARATION_BYTES` is a conservative 128 MiB minimum
+modeled envelope for pinned tokenizer preparation and resident tables. A host
+may declare more; allocator headroom remains a separate explicit reserve.
+The quote also includes the complete transferred plan's allocated capacities,
+sampler history, private KV, full-context RoPE and native scratch including
+group unpacking, output staging and cleanup. Shared prefix and weight charges
+remain with the existing resident owner. The tokenizer and plan retire before
+their private claims; the aggregate owner remains captured through physical
+completion or cancellation.
+
+Native work is `Int4Work::for_sequence(group_width, P, remaining_positions,
+projected_logits)`. It skips only the retained forwards and continues to
+charge attention against all preceding positions, exact group dots and
+unpadded multiply-accumulates. Full-prompt reuse with one generated decision
+needs zero private KV positions and zero decoder forwards, and executes one
+complete vocabulary head from the retained final hidden state.
+
+The same full-prompt repetition/presence/frequency history, addressed sampling,
+raw logprobs, EOS, byte limit, stop suffix and token delivery rules apply.
+The result is an `Int4GenerationRun` labeled
+`INT4_PREFIX_GENERATION_VERSION`, with raw generated bytes and actual
+continuation work. This entry point does not apply chat-specific finalization.
+Distinct item/sample addresses and sampling policies may share a prefix when
+the canonical projection permits them; a changed complete prompt digest
+requires fresh preparation even if the retained leading tokens still match.
+
 ## Native session lifecycle
 
 For direct native use, call `prepare_int4_prefix` or `prepare_int8_prefix` with
@@ -322,13 +408,17 @@ unpadded retention, invalid geometry, saturating public quote arithmetic,
 absolute-position attention work, and final-head work. The separate
 `tests/kv_prefix.rs` suite covers page addressing and eager-attention readers.
 
-The private `generation/quantized/tests/prefix.rs` definitions compare cold and
+The private `generation/quantized/tests/prefix.rs` and
+`generation/grouped_int4/tests/prefix.rs` definitions compare cold and
 retained-prefix cursor behavior for empty/nonempty prompt suffixes, full prompt
 history, addressed sampling, raw logprobs, stops, every cancellation cause,
-native failure and exact absolute-position work. Hosted generation definitions
-check zero-private-KV admission, every work/memory/sampler axis, spare allocated
-capacities, output retention and arithmetic refusal. These synthetic and pure
-quote definitions do not compare actual INT8 model outputs.
+native failure and exact absolute-position work. The INT4 definitions also
+exercise group-scaled work, group substitution and original role/namespace
+authority. Hosted generation definitions check zero-private-KV admission,
+every work/memory/sampler axis, spare allocated capacities, output retention
+and arithmetic refusal. The INT4 hosted definitions additionally require
+pinned tokenizer identity and separately charged preparation. These synthetic
+and pure quote definitions do not compare actual full-model generation output.
 
 The ignored `real_int4_prefix_matches_complete_prefill_and_resets_each_divergent_suffix`
 fixture loads one existing digest-pinned INT4 snapshot and compares real
@@ -354,4 +444,7 @@ All newly added definitions are **UNRUN**. Compilation, real-model equality,
 quality and speed remain pending the repository's controller-owned immutable-SHA
 validation. A corresponding real-model INT8 prefix fixture remains pending;
 the INT8 arithmetic definitions do not establish native INT8 reuse parity.
+The new INT4 prefix generation loop also awaits a cold-versus-retained
+full-model generation comparison; its existing real selected-logit fixture
+does not by itself qualify that complete generation path.
 

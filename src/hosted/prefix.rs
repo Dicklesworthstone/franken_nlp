@@ -14,6 +14,9 @@ use std::{error::Error, fmt, sync::Arc};
 mod generation;
 pub use generation::{int8_prefix_generation_requirements, Int8PrefixGenerationLimits,
     Int8PrefixGenerationRequirements};
+mod int4_generation;
+pub use int4_generation::{int4_prefix_generation_requirements, Int4PrefixGenerationLimits,
+    Int4PrefixGenerationRequirements, INT4_PREFIX_TOKENIZER_PREPARATION_BYTES};
 
 use serde::{Deserialize, Serialize};
 
@@ -150,6 +153,30 @@ pub struct Int8PrefixPreparationLimits {
     pub host: PrefixHostLimits,
 }
 
+/// Pure simultaneous preparation quote, including the retained request and
+/// owner, temporary cold KV/scratch, allocator margins and cleanup reserve.
+/// A caller can admit a complete repeated-sample invocation before loading
+/// weights. Existing resident model and caller preparation claims are extra.
+pub fn int8_prefix_preparation_bytes(request: &PrefixRequest,
+    limits: Int8PrefixPreparationLimits) -> Result<u64, HostedPrefixError> {
+    limits.host.validate()?;
+    request.check_shape()?;
+    let required = Int8Prefix::requirements(request.token_count(), limits.page_tokens)?;
+    check_memory(required.preparation.kv_bytes, required.preparation.rope_bytes,
+        required.preparation.scratch_payload_bound, limits.native.memory.max_kv_bytes,
+        limits.native.memory.max_rope_bytes, limits.native.memory.max_scratch_payload_bytes)?;
+    if required.total_retained_bytes() > limits.native.max_retained_bytes
+        || required.retained_kv.payload_bytes > limits.native.prefix.max_payload_bytes
+        || required.retained_kv.metadata_bytes > limits.native.prefix.max_metadata_bytes {
+        return Err(HostedPrefixError::Memory);
+    }
+    sum(&[retained_bytes::<Int8Owner>(request, limits.native.max_retained_bytes,
+            limits.host.allocator_reserve_bytes)?,
+        limits.native.memory.max_kv_bytes, limits.native.memory.max_rope_bytes,
+        limits.native.memory.max_scratch_payload_bytes, limits.host.allocator_reserve_bytes,
+        limits.host.run.cleanup_reserve_bytes]).map_err(Into::into)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Int4PrefixPreparationLimits {
     pub page_tokens: usize,
@@ -179,6 +206,8 @@ pub enum HostedPrefixError {
     Int8(Int8PrefixError),
     Int4(Int4PrefixError),
     Generation(crate::native_engine::generation::quantized::Int8GenerationError),
+    Int4Generation(crate::native_engine::generation::grouped_int4::Int4GenerationError),
+    Tokenizer(crate::tokenizer::embedded::EmbeddedTokenizerError),
     Input,
     Memory,
     WorkMismatch,
@@ -192,6 +221,8 @@ impl fmt::Display for HostedPrefixError {
             Self::Int8(_) => "hosted strict INT8 prefix preparation or continuation failed",
             Self::Int4(_) => "hosted strict INT4 prefix preparation or continuation failed",
             Self::Generation(_) => "hosted INT8 private-prefix generation failed",
+            Self::Int4Generation(_) => "hosted INT4 private-prefix generation failed",
+            Self::Tokenizer(_) => "hosted prefix pinned tokenizer preparation failed",
             Self::Input => "invalid hosted prefix or continuation input",
             Self::Memory => "hosted prefix memory envelope refused",
             Self::WorkMismatch => "hosted prefix continuation work did not match its admitted plan",
@@ -213,6 +244,8 @@ impl Error for HostedPrefixError {
             Self::Int8(error) => Some(error),
             Self::Int4(error) => Some(error),
             Self::Generation(error) => Some(error),
+            Self::Int4Generation(error) => Some(error),
+            Self::Tokenizer(error) => Some(error),
             _ => None,
         }
     }
@@ -230,6 +263,11 @@ impl From<Int4PrefixError> for HostedPrefixError {
 impl From<crate::native_engine::generation::quantized::Int8GenerationError> for HostedPrefixError {
     fn from(error: crate::native_engine::generation::quantized::Int8GenerationError) -> Self {
         Self::Generation(error)
+    }
+}
+impl From<crate::native_engine::generation::grouped_int4::Int4GenerationError> for HostedPrefixError {
+    fn from(error: crate::native_engine::generation::grouped_int4::Int4GenerationError) -> Self {
+        Self::Int4Generation(error)
     }
 }
 
