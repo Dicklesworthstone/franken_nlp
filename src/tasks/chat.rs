@@ -371,6 +371,13 @@ struct ChatCompletion<'a> {
 }
 impl ChatCompletion<'_> {
     fn finish(self, raw: GeneratedSequence, control: &mut impl DecodeStepControl) -> Result<ChatResult, ChatError> {
+        self.finish_retained(raw, 0, control)
+    }
+    /// Only the explicit private-prefix task adapter supplies a nonzero
+    /// retained prefix. The ordinary path still requires its cold execution
+    /// tag and full forward count; neither path relabels physical work.
+    fn finish_retained(self, raw: GeneratedSequence, retained: usize,
+        control: &mut impl DecodeStepControl) -> Result<ChatResult, ChatError> {
         let p = self.options;
         let next = raw.token_ids.len();
         completion_checkpoint(control, next)?;
@@ -378,7 +385,10 @@ impl ChatCompletion<'_> {
             GenerationSampling::Seeded { effective_seed, .. } => Some(Seed256::from(*effective_seed).to_lower_hex()) };
         let selective_projection = matches!(self.backend, ChatBackend::Int8 | ChatBackend::GroupedInt4)
             || raw.execution == BATCH_GENERATION_VERSION;
-        if raw.schema_version != 1 || !self.backend.accepts(&raw.execution)
+        let execution_matches = if retained == 0 { self.backend.accepts(&raw.execution) }
+            else { retained <= self.prompt_tokens && matches!(self.backend, ChatBackend::Int8)
+                && raw.execution == crate::native_engine::generation::quantized::INT8_PREFIX_GENERATION_VERSION };
+        if raw.schema_version != 1 || !execution_matches
             || raw.numerics_profile != self.backend.label()
             || raw.sample_index != self.sample_index || raw.effective_seed != expected_seed
             || raw.token_ids.len() > p.max_new_tokens || raw.content_bytes.len() > p.max_output_bytes
@@ -412,12 +422,15 @@ impl ChatCompletion<'_> {
         if !remaining.is_empty() { return Err(ChatError::NoResult("exact content bytes")); }
         let proposals = raw.token_ids.len().checked_add(usize::from(raw.finish_reason == GenerationFinish::ByteLimit))
             .ok_or(ChatError::NoResult("work arithmetic"))?;
-        let positions = self.prompt_tokens.checked_add(proposals).and_then(|n| n.checked_sub(1)).ok_or(ChatError::NoResult("work arithmetic"))? as u64;
+        let positions = self.prompt_tokens.checked_add(proposals).and_then(|n| n.checked_sub(1))
+            .and_then(|n| n.checked_sub(retained)).ok_or(ChatError::NoResult("work arithmetic"))? as u64;
+        let max_positions = self.max_forward_positions.checked_sub(retained as u64)
+            .ok_or(ChatError::NoResult("work arithmetic"))?;
         let sampled = if expected_seed.is_some() { proposals as u64 } else { 0 };
         // Batched eager and quantized execution skip intermediate prompt lm heads.
         // Do not weaken the denominator check or rewrite work to look scalar.
         let projection_rows = if selective_projection { proposals as u64 } else { positions };
-        if raw.native_work.forward_positions != positions || positions > self.max_forward_positions
+        if raw.native_work.forward_positions != positions || positions > max_positions
             || projection_rows.checked_mul(NANBEIGE_VOCAB_SIZE as u64) != Some(raw.native_work.projected_logits)
             || raw.native_work.sampled_steps != sampled { return Err(ChatError::NoResult("native work")); }
         match (&raw.token_logprobs, raw.logprob_score_space, p.capture_logprobs) {

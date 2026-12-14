@@ -46,7 +46,9 @@ are permitted only first, the final message must be a user message, and the
 existing task planner applies its complete history contract. Duplicate JSON
 keys (including escaped equivalents), unknown fields, tool messages, invalid
 UTF-8, excess nesting, excessive message counts and over-limit input refuse.
-The complete history is cold-prefilled; no history is silently truncated.
+The complete history is prefilled without silent truncation.
+The explicit private-prefix sample route below retains that completed history
+within the invocation.
 Caller text is encoded separately from trusted template controls, using all
 six tokenizer-special IDs and four template-only thinking/tool IDs as the
 untrusted exclusion set. The source bytes remain data; no tool is executed.
@@ -72,9 +74,117 @@ fnlp candidate generate ./prompt.txt \
 Temperature, top-k and top-p flags without a seed refuse rather than silently
 changing greedy behavior. Log-probabilities are the existing raw
 full-vocabulary scores, not processed sampling probabilities or confidence.
-This one-shot surface uses item ID `cli`, sample index zero and request sequence
-one. Reproducibility remains scoped to the same effective request, artifact,
+The default single-result surface uses item ID `cli`, sample index zero and
+request sequence one. Reproducibility remains scoped to the same effective request, artifact,
 backend and numerical profile; no cross-host parity claim is introduced.
+
+## Multiple samples from one private prompt
+
+Buffered INT8 `generate` and `chat` can produce several independently addressed
+samples while prefilling the complete prompt once:
+
+```sh
+fnlp candidate generate ./prompt.txt \
+  --model ./local-int8-candidate.fnlpq --memory-mib 8192 \
+  --samples 4 --private-prefix --seed 42 --preset nanbeige
+
+fnlp candidate chat ./messages.json \
+  --model ./local-int8-candidate.fnlpq --memory-mib 8192 \
+  --samples 4 --private-prefix --seed 42 \
+  --input-encoding safe-bpe-v1 --max-new-tokens 128
+```
+
+`--samples N` accepts 1 through 32 and requires both `--private-prefix` and a
+replay seed. The opt-in is available only on these buffered serial INT8 routes.
+A worker width above one, `--prefill-rows`, and token-streaming sample flags
+refuse; there is no automatic cold or serial fallback for an unsupported
+combination. Omitting the sample flags preserves the existing single-result
+command and response.
+
+The pinned task compiler processes the original prompt or complete transcript
+once. The exact compiled token IDs and their trusted TaskIR roles prepare an
+immutable private prefix. Every sample starts from that same completed prompt
+and receives independent suffix KV storage. No sample sees a previous sample's
+generated tokens. The prefix owner retains the checked model and all shared KV
+charges until the command finishes; the handle and its namespace never leave
+this invocation. There is no prefix file, shared cache, lookup service, or reuse
+across different full prompts. The canonical key still includes the complete
+prompt digest.
+
+All samples use stable item ID `cli`, the supplied effective seed, and sample
+indices `0..N-1`. Output request sequences are `1..N` and only correlate
+delivery. Increasing N or changing a resource ceiling does not change an
+existing sample's prompt, policy or address. Sample zero retains the ordinary
+single-request address. The native prefix execution tag and its physical-work
+report differ from cold execution; model-present numerical equivalence remains
+unqualified. Independently addressed draws can still produce identical text.
+
+Success is one completely staged JSON object. `output.samples` is an ordered
+array of the existing typed INT8 chat results. Each sample retains its content,
+token IDs, finish reason, sample index, effective seed and requested raw
+full-vocabulary log-probabilities. Its execution tag is
+`portable-int8-addressed-generation-private-prefix-v1`. A completed sample
+must pass the ordinary task finalizer, including exact decoded bytes, valid
+UTF-8, stop/EOS rules and raw-score checks.
+
+The containing `output.private_prefix` reports invocation-private ownership,
+the retained token count, exactly one preparation, and its actual model work.
+`output.model_work` includes that preparation once plus all actual continuation
+work. Per-sample work includes only the suffix forwards and head projections
+physically executed for that sample. If a fully retained prompt finishes on
+its first decision, that sample reports zero forward positions while still
+charging its output head. No reused prompt work is silently relabelled as
+fresh inference.
+
+### Complete invocation admission
+
+The total worst-case native work is reserved before weight materialization:
+one complete prefix preparation plus every planned sample continuation.
+Early EOS, a stop suffix or failure never refunds this allowance. The
+`reserved_model_work` output field reports this admitted bound, separately
+from actual model work.
+
+The default aggregate ceilings are derived from the selected context, maximum
+new-token count and sample count. These optional flags can tighten the five
+complete-invocation work axes:
+
+- `--max-total-forward-positions`
+- `--max-total-projected-logits`
+- `--max-total-attention-pairs`
+- `--max-total-dot-products`
+- `--max-total-multiply-accumulates`
+
+These limits include prefix preparation where that operation consumes the
+specified work. They never become per-sample allowances. Every sum and product
+uses checked arithmetic.
+
+For this opt-in route, the original `--max-checkpoints` allowance is divided
+into N + 2 fixed shares: one for local prompt planning, finalization and
+publication, one for prefix preparation, and one for each sample's native
+execution. Each share receives the integer floor of the original allowance
+divided by N + 2. Unused shares and the division remainder are never reassigned.
+The `checkpoint_budget` report describes these reserved shares rather than
+measured checkpoint counts, and states their scope. Artifact inspection and
+loading retain their separately bounded, checked-file-size checkpoint
+allowances. The original `--timeout-seconds` deadline covers input, artifact
+inspection/loading, prompt compilation, prefix preparation, every sample,
+finalization and delivery; no stage receives a renewed full timeout.
+
+Memory admission includes the model, retained prefix, simultaneous preparation
+and native workspaces, sampler, every retained result guard, and staging for the
+whole serialized response. The default limits admit the four-sample examples
+above. Larger output-byte limits combined with many samples can require larger
+`--preparation-mib` and `--memory-mib` values; reducing the number of live
+native suffixes does not erase retained output storage. This remains a process
+ledger model, not an operating-system RSS measurement.
+
+No result is published until every sample has completed and passed task
+validation. Cancellation or a failed sample causes command failure with no
+successful partial sample array. All eleven typed cancellation causes remain
+available through the existing diagnostics. The original control is checked
+around final staging and delivery, and every model/prefix/result owner remains
+charged through write and flush. A broken output transport can still receive
+a partial byte sequence; it is never reported as successful command completion.
 
 ## Persistent INT8 CPU teams
 
@@ -176,8 +286,9 @@ secure activation authority.
 preparation and loading. Remaining time, rather than a fresh full timeout, is
 passed into each hosted stage and checked before publication. Blocking input,
 metadata I/O and portions of loading are not preempted. Native checkpoints have
-the separately named `--max-checkpoints` allowance; the loader has its own finite
-64-checkpoint stage allowance. No signal-handler or hard-latency claim is made.
+the separately named `--max-checkpoints` allowance. Artifact inspection and
+loading have separate finite checkpoint ceilings derived from the checked
+artifact file size. No signal-handler or hard-latency claim is made.
 
 Successful output is one newline-terminated JSON object containing explicit
 candidate evidence metadata and the existing typed INT8 chat result, including
@@ -207,3 +318,9 @@ complete memory admission, and unchanged serial framing. Scoped protocol tests
 use tiny projection-only fixtures under `asupersync-census`; they do not stand
 in for whole-model parity or performance measurements. They remain unexecuted
 pending the repository's authorized validation checkpoint.
+
+Private-prefix sample regression definitions cover exact prompt/role reconstruction,
+addressed sample identity, cold/prefix finalizer separation, all five aggregate
+native-work axes, nonrenewable checkpoint shares, complete result storage,
+unsupported-option refusals and typed cancellation. These definitions remain
+unexecuted; they do not establish model-present parity or performance.

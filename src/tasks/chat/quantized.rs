@@ -212,4 +212,5 @@ impl PreparedInt8Chat {
 
 #[cfg(test)] pub(crate) mod tests;
 mod prefill;
+mod prefix;
 pub mod cohort;

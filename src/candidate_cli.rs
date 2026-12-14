@@ -26,6 +26,7 @@ mod generation_policy;
 mod input_encoding;
 mod compute;
 mod text_batch;
+mod text_samples;
 mod source;
 mod recipes;
 mod batch;
@@ -121,6 +122,7 @@ pub(crate) struct CandidateArgs {
 
 pub(crate) enum CandidateCommand {
     Text { task: Task, args: CandidateArgs },
+    TextSamples { task: Task, args: CandidateArgs, samples: text_samples::Args },
     SourceInt4(int4::Int4Command),
     TextBatch(text_batch::TextBatchCommand),
     TextJob(jobs::generation::TextJobCommand),
@@ -222,10 +224,10 @@ pub(crate) fn definition() -> clap::Command {
         .subcommand(stream::definition())
         .subcommand(text_batch::definition())
         .subcommand(jobs::generation::definition())
-        .subcommand(generation_policy::sampling(compute::definition(input_encoding::definition(CandidateArgs::augment_args(clap::Command::new("generate")
-            .about("Generate from a bounded UTF-8 prompt using the pinned chat template"))))))
-        .subcommand(generation_policy::sampling(compute::definition(input_encoding::definition(CandidateArgs::augment_args(clap::Command::new("chat")
-            .about("Complete a bounded JSON array of system/user/assistant messages"))))))
+        .subcommand(text_samples::definition(generation_policy::sampling(compute::definition(input_encoding::definition(CandidateArgs::augment_args(clap::Command::new("generate")
+            .about("Generate from a bounded UTF-8 prompt using the pinned chat template")))))))
+        .subcommand(text_samples::definition(generation_policy::sampling(compute::definition(input_encoding::definition(CandidateArgs::augment_args(clap::Command::new("chat")
+            .about("Complete a bounded JSON array of system/user/assistant messages")))))))
 }
 
 impl CandidateCommand {
@@ -386,7 +388,11 @@ impl CandidateCommand {
             "chat" => Task::Chat,
             _ => return Err(clap::Error::raw(clap::error::ErrorKind::InvalidSubcommand, "candidate task refused")),
         };
-        Ok(Self::Text { task, args: CandidateArgs::from_text_matches(matches)? })
+        let args = CandidateArgs::from_text_matches(matches)?;
+        Ok(match text_samples::Args::from_matches(matches)? {
+            Some(samples) => Self::TextSamples { task, args, samples },
+            None => Self::Text { task, args },
+        })
     }
 
     /// Called BEFORE the root dispatcher acquires any stdio locks. Batch
@@ -448,6 +454,7 @@ impl CandidateCommand {
 
     fn execute(self, input: &mut impl Read, output: &mut impl Write) -> Result<(), CandidateError> {
         let (task, args) = match self {
+            Self::TextSamples { task, args, samples } => return text_samples::execute(task, args, samples, input, output),
             Self::SourceInt4(command) => return command.execute(input, output),
             Self::TextBatch(command) => return command.execute(input, output),
             Self::Source(command) => return command.execute(input, output),

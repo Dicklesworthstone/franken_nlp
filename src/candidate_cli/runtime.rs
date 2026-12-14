@@ -19,6 +19,7 @@ pub(super) mod redaction;
 pub(super) mod resolution;
 pub(super) mod streaming;
 pub(super) mod text_batch;
+pub(super) mod text_samples;
 #[cfg(all(feature = "metadata-store", target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(super) mod owned_jobs;
