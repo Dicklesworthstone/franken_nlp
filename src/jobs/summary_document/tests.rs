@@ -137,3 +137,86 @@ fn common_owners_are_counted_once_and_every_native_axis_is_immutable() {
         assert!(changed.requirements(config, job, JobInputMemory::CompletePopulation).is_err());
     }
 }
+
+#[test]
+fn cohort_job_quotes_keep_population_and_the_complete_sequential_phase_peak() {
+    for mode in 0..3 {
+        for width in [1, 3, 8] {
+            let mut config = config(mode); config.mapping.reduction.map_batch_chunks = width;
+            let job = limits(config); let selected = Int8JsonSparseLimits { max_rows_per_step: 4096 };
+            let complete = memory().cohort_requirements(config, job, JobInputMemory::CompletePopulation, selected).unwrap();
+            let retained = memory().cohort_requirements(config, job, JobInputMemory::RetainedRecord, selected).unwrap();
+            let dense = memory().requirements(config, job, JobInputMemory::CompletePopulation).unwrap();
+            let native = crate::batch::source::quantized::summary::cohort::native_requirements(config, selected).unwrap();
+            assert_eq!(complete.cohort, native);
+            assert_eq!(complete.document.native, native.native);
+            native.check(complete.cohort_budget(config.planning.max_context_tokens)).unwrap();
+            assert_eq!(complete.document.native.kv_bytes, dense.document.native.kv_bytes * width as u64);
+            assert_eq!(complete.population_buffer_bytes - retained.population_buffer_bytes, 2 * job.max_snapshot_bytes);
+            assert_eq!(complete.document.input_bytes - retained.document.input_bytes, 2 * job.max_snapshot_bytes);
+            assert_eq!(complete.document.input_bytes, dense.document.input_bytes);
+            assert_eq!(complete.document.max_output_bytes, dense.document.max_output_bytes + COHORT_ENVELOPE_BYTES);
+            assert_eq!(complete.document.output_reservation_bytes,
+                dense.document.output_reservation_bytes + 4 * COHORT_ENVELOPE_BYTES);
+            assert_eq!(complete.document.max_output_tokens, dense.document.max_output_tokens);
+            assert_eq!(complete.document.native, retained.document.native);
+            assert_eq!(complete.document.document_workspace_bytes, retained.document.document_workspace_bytes);
+            assert!(complete.document.document_workspace_bytes >= dense.document.document_workspace_bytes + native.workspace_bytes);
+        }
+    }
+}
+
+#[test]
+fn every_cohort_job_common_owner_is_charged_once() {
+    let config = config(2); let job = limits(config); let baseline = memory();
+    let selected = Int8JsonSparseLimits { max_rows_per_step: 4096 };
+    let quote = baseline.cohort_requirements(config, job, JobInputMemory::CompletePopulation, selected).unwrap();
+    for field in 0..4 {
+        let mut changed = baseline;
+        match field { 0 => changed.document.preparation_reserve_bytes += 4096,
+            1 => changed.document.io_reserve_bytes += 4096,
+            2 => changed.journal_reserve_bytes += 4096, _ => changed.serialization_reserve_bytes += 4096 }
+        let more = changed.cohort_requirements(config, job, JobInputMemory::CompletePopulation, selected).unwrap();
+        assert_eq!(more.document.input_bytes - quote.document.input_bytes, 4096);
+        assert_eq!(more.population_buffer_bytes - quote.population_buffer_bytes, 4096);
+        assert_eq!(more.cohort, quote.cohort);
+        assert_eq!(more.document.document_workspace_bytes, quote.document.document_workspace_bytes);
+    }
+}
+
+#[test]
+fn cohort_result_envelope_and_attempt_lifetime_are_checked_before_io() {
+    let selected = Int8JsonSparseLimits { max_rows_per_step: 4096 };
+    for mode in 0..3 {
+        let config = config(mode); let mut job = limits(config);
+        job.max_result_bytes = usize::try_from(config.max_result_bytes() + COHORT_ENVELOPE_BYTES).unwrap();
+        let exact = memory().cohort_requirements(config, job, JobInputMemory::CompletePopulation, selected).unwrap();
+        assert_eq!(exact.document.max_output_bytes, job.max_result_bytes as u64);
+        job.max_result_bytes -= 1;
+        assert!(memory().cohort_requirements(config, job, JobInputMemory::CompletePopulation, selected).is_err());
+        let mut job = limits(config); job.max_attempts += 1;
+        assert!(memory().cohort_requirements(config, job, JobInputMemory::RetainedRecord, selected).is_err());
+        let mut short = config; short.max_verification.max_scan_steps -= 1;
+        assert!(memory().cohort_requirements(short, limits(short), JobInputMemory::RetainedRecord, selected).is_err());
+    }
+}
+
+#[test]
+fn cohort_job_quote_refuses_invalid_native_caps_and_overflowing_shared_owners() {
+    let config = config(2); let job = limits(config);
+    for rows in [0, crate::native_engine::lmhead::NANBEIGE_VOCAB_SIZE + 1] {
+        assert!(memory().cohort_requirements(config, job, JobInputMemory::CompletePopulation,
+            Int8JsonSparseLimits { max_rows_per_step: rows }).is_err());
+    }
+    let selected = Int8JsonSparseLimits { max_rows_per_step: 4096 };
+    for width in [0, crate::native_engine::portable_int8::batch::MAX_BATCH_ROWS + 1] {
+        let mut changed = config; changed.mapping.reduction.map_batch_chunks = width;
+        assert!(memory().cohort_requirements(changed, job, JobInputMemory::CompletePopulation, selected).is_err());
+    }
+    for field in 0..4 {
+        let mut changed = memory();
+        match field { 0 => changed.journal_reserve_bytes = 0, 1 => changed.serialization_reserve_bytes = 0,
+            2 => changed.journal_reserve_bytes = u64::MAX, _ => changed.serialization_reserve_bytes = u64::MAX }
+        assert!(changed.cohort_requirements(config, job, JobInputMemory::CompletePopulation, selected).is_err());
+    }
+}

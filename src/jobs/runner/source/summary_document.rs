@@ -17,9 +17,10 @@ use crate::{
     validation::grounded_fields::GroundingBudget,
 };
 pub use crate::batch::source::quantized::summary::SummaryDocumentArgs;
+pub mod cohort;
 pub mod memory {
     pub use crate::jobs::summary_document::{Int8SummaryDocumentJobMemoryLimits,
-        Int8SummaryDocumentJobMemoryRequirement};
+        Int8SummaryDocumentJobMemoryRequirement, Int8SummaryDocumentCohortJobMemoryRequirement};
 }
 const RECIPE_BYTES: usize = 1024 * 1024 - 1024;
 
@@ -53,6 +54,8 @@ pub struct Int8SummaryDocumentJobRecipe {
     prefill: Option<PrefillRecipe>,
     #[serde(skip_serializing_if = "Option::is_none")]
     input_encoding: Option<EncodingRecipe>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    discovery_cohorts: Option<DiscoveryCohortsRecipe>,
 }
 #[derive(Serialize)]
 struct MappingRecipe {
@@ -66,6 +69,12 @@ struct AggregationRecipe { aggregation: CorpusSummaryLimits, max_bullets: usize,
 struct SynthesisRecipe { max_evidence_segments: usize, max_evidence_bytes: usize, verification: GroundingBudget }
 #[derive(Serialize)]
 struct PrefillRecipe { max_batch_rows: usize, max_extra_scratch_bytes: u64 }
+#[derive(Serialize)]
+struct DiscoveryCohortsRecipe {
+    execution: &'static str,
+    max_chunks: usize,
+    max_rows_per_step: usize,
+}
 impl Int8SummaryDocumentJobRecipe {
     fn new(compiler: &Int8SummaryDocumentBatchPlanner, limits: JobLimits, prefill: Option<Int8PrefillLimits>)
         -> Result<Self, BatchFault> {
@@ -111,7 +120,7 @@ impl Int8SummaryDocumentJobRecipe {
             aggregation, synthesis, hierarchy, max_verification, max_synthesis_verification,
             max_summary_scan_steps, max_attempts: limits.max_attempts,
             max_stored_result_bytes: compiler.max_result_bytes(), max_output_tokens: compiler.max_output_tokens(),
-            prefill, input_encoding: compiler.encoding_recipe()? };
+            prefill, input_encoding: compiler.encoding_recipe()?, discovery_cohorts: None };
         bounded_json(&recipe, RECIPE_BYTES).map_err(|_| BatchCode::InvalidLimits)?;
         Ok(recipe)
     }

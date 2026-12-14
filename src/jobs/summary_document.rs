@@ -6,6 +6,9 @@ use crate::{
         source::quantized::summary::{Int8SummaryDocumentBatchConfig,
             memory::{Int8SummaryDocumentMemoryLimits, Int8SummaryDocumentMemoryRequirement}}},
     jobs::{JobInputMemory, JobLimits, JobWork, population::PopulationReadLimits},
+    native_engine::constrained_int8::sparse::Int8JsonSparseLimits,
+    tasks::source_planning::quantized::long::cohort::{Int8SourceMapCohortBudget,
+        Int8SourceMapCohortRequirement, COHORT_ENVELOPE_BYTES},
     validation::grounded_fields::GroundingBudget,
 };
 
@@ -23,10 +26,41 @@ pub struct Int8SummaryDocumentJobMemoryRequirement {
     /// exactly once in the complete input quote, not twice.
     pub population_buffer_bytes: u64,
 }
+/// Complete durable ownership with the sequential discovery/continuation peak.
+/// `document.native` already includes `cohort.native`; the latter is retained
+/// only to construct the native execution budget, not as another allocation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Int8SummaryDocumentCohortJobMemoryRequirement {
+    pub document: Int8SummaryDocumentMemoryRequirement,
+    pub cohort: Int8SourceMapCohortRequirement,
+    pub population_buffer_bytes: u64,
+}
+impl Int8SummaryDocumentCohortJobMemoryRequirement {
+    pub fn cohort_budget(self, context_limit: usize) -> Int8SourceMapCohortBudget {
+        crate::batch::source::quantized::summary::cohort::budget_for(self.cohort, context_limit)
+    }
+}
 impl Int8SummaryDocumentJobMemoryLimits {
     pub fn requirements(self, config: Int8SummaryDocumentBatchConfig, job: JobLimits, input: JobInputMemory)
         -> Result<Int8SummaryDocumentJobMemoryRequirement, BatchFault> {
         check_limits(config, job)?;
+        let transport = self.transport_limits(config, job)?;
+        let document = self.document.requirements(config, transport).map_err(|_| BatchCode::InvalidLimits)?;
+        self.include_population(document, job, input)
+    }
+    pub fn cohort_requirements(self, config: Int8SummaryDocumentBatchConfig, job: JobLimits,
+        input: JobInputMemory, selected: Int8JsonSparseLimits)
+        -> Result<Int8SummaryDocumentCohortJobMemoryRequirement, BatchFault> {
+        check_cohort_limits(config, job, selected)?;
+        let transport = self.transport_limits(config, job)?;
+        let required = self.document.cohort_requirements(config, transport, selected)
+            .map_err(|_| BatchCode::InvalidLimits)?;
+        let durable = self.include_population(required.document, job, input)?;
+        Ok(Int8SummaryDocumentCohortJobMemoryRequirement { document: durable.document,
+            cohort: required.cohort, population_buffer_bytes: durable.population_buffer_bytes })
+    }
+    fn transport_limits(self, config: Int8SummaryDocumentBatchConfig, job: JobLimits)
+        -> Result<BatchLimits, BatchFault> {
         self.transport.validate().map_err(|_| BatchCode::InvalidLimits)?;
         if self.journal_reserve_bytes == 0 || self.serialization_reserve_bytes == 0 {
             return Err(BatchCode::InvalidLimits.into());
@@ -34,14 +68,16 @@ impl Int8SummaryDocumentJobMemoryLimits {
         let output_line = job.max_result_bytes.max(4096);
         // One bounded record parser and every complete source owner.
         // The durable id index and chosen input lifetime are priced separately.
-        let transport = BatchLimits { max_line_bytes: job.max_input_bytes_per_item,
+        Ok(BatchLimits { max_line_bytes: job.max_input_bytes_per_item,
             max_document_bytes: config.mapping.chunks.max_input_bytes,
             max_id_bytes: 1, max_epoch_ids: 1, max_epoch_id_bytes: 1, max_json_depth: 64,
             max_input_bytes: self.transport.max_stream_bytes, max_requests: job.max_items,
             max_output_line_bytes: output_line, max_output_bytes: product(output_line as u64, 2)?,
             max_work: BatchWork { forward_positions: job.max_work.model.forward_positions,
-                projected_logits: job.max_work.model.projected_logits } };
-        let mut document = self.document.requirements(config, transport).map_err(|_| BatchCode::InvalidLimits)?;
+                projected_logits: job.max_work.model.projected_logits } })
+    }
+    fn include_population(self, mut document: Int8SummaryDocumentMemoryRequirement,
+        job: JobLimits, input: JobInputMemory) -> Result<Int8SummaryDocumentJobMemoryRequirement, BatchFault> {
         let population_buffer_bytes = sum(&[input.buffer_bytes(job).map_err(|_| BatchCode::InvalidLimits)?,
             self.document.preparation_reserve_bytes, self.document.io_reserve_bytes,
             self.journal_reserve_bytes, self.serialization_reserve_bytes])?;
@@ -52,6 +88,18 @@ impl Int8SummaryDocumentJobMemoryLimits {
             document.document_workspace_bytes, document.output_reservation_bytes])?;
         Ok(Int8SummaryDocumentJobMemoryRequirement { document, population_buffer_bytes })
     }
+}
+
+pub(crate) fn check_cohort_limits(config: Int8SummaryDocumentBatchConfig, limits: JobLimits,
+    selected: Int8JsonSparseLimits) -> Result<(), BatchFault> {
+    check_limits(config, limits)?;
+    crate::batch::source::quantized::summary::cohort::native_requirements(config, selected)
+        .map_err(|_| BatchCode::InvalidLimits)?;
+    if config.max_result_bytes().checked_add(COHORT_ENVELOPE_BYTES)
+        .is_none_or(|bytes| bytes > limits.max_result_bytes as u64) {
+        return Err(BatchCode::InvalidLimits.into());
+    }
+    Ok(())
 }
 
 pub(crate) fn check_limits(config: Int8SummaryDocumentBatchConfig, limits: JobLimits) -> Result<(), BatchFault> {

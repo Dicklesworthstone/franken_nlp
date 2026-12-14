@@ -10,12 +10,12 @@ use crate::{canonjson,
     tasks::summarize::SUMMARIZE_TASK_VERSION,
     tokenizer::{embedded::EmbeddedTokenizer, pinned_controls, untrusted::SafeBpeLimits}};
 
-const SOURCE: &str = "Alice and Bob met in 上海. The final é tail names Carol.";
+pub(super) const SOURCE: &str = "Alice and Bob met in 上海. The final é tail names Carol.";
 struct Continue;
 impl DecodeStepControl for Continue { fn checkpoint(&mut self, _: usize) -> Option<DecodeCancellationKind> { None } }
 struct Stop(DecodeCancellationKind);
 impl DecodeStepControl for Stop { fn checkpoint(&mut self, _: usize) -> Option<DecodeCancellationKind> { Some(self.0) } }
-fn compiler(config: Int8SummaryDocumentBatchConfig) -> Int8SummaryDocumentBatchPlanner {
+pub(super) fn compiler(config: Int8SummaryDocumentBatchConfig) -> Int8SummaryDocumentBatchPlanner {
     let controls = pinned_controls::pinned().unwrap();
     let planner = Arc::new(SourceTaskPlanner::pinned(controls.template_controls(),
         EmbeddedTokenizer::pinned().unwrap().eos_token_id().unwrap()).unwrap());
@@ -36,10 +36,10 @@ fn compiler(config: Int8SummaryDocumentBatchConfig) -> Int8SummaryDocumentBatchP
 fn factory(mode: usize) -> Int8SummaryDocumentJobPlanner {
     let config = config(mode); Int8SummaryDocumentJobPlanner::new(compiler(config), limits(config)).unwrap()
 }
-fn document(source: &str) -> BatchDocument<SummaryDocumentArgs> {
+pub(super) fn document(source: &str) -> BatchDocument<SummaryDocumentArgs> {
     BatchDocument { id: "opaque".to_owned(), text: source.to_owned(), task_args: None }
 }
-fn record(source: &str) -> Vec<u8> {
+pub(super) fn record(source: &str) -> Vec<u8> {
     canonjson::canonical_bytes(&serde_json::json!({"id":"document","text":source})).unwrap()
 }
 fn frozen(planner: &Int8SummaryDocumentJobPlanner, input: &[u8]) -> FrozenManifest {

@@ -75,6 +75,9 @@ impl Int8SummaryDocumentCohortBatchPlanner {
     pub fn native_requirements(&self) -> Result<Int8SourceMapCohortRequirement, Int8SourceMapError> {
         native_requirements(self.base.config, self.selected)
     }
+    pub(crate) fn owns(&self, prepared: &PreparedInt8SummaryDocument) -> Result<(), BatchItemFailure> {
+        self.base.owns(prepared)
+    }
     pub fn prepare_with_control<C: DecodeStepControl>(&self, source: String,
         _: SummaryDocumentArgs, control: &mut C) -> Result<PreparedInt8SummaryDocument, BatchItemFailure> {
         let result = (|| {
