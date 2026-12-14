@@ -26,6 +26,7 @@ use crate::{
     validation::grounded_fields::{GroundingBudget, VerifiedSourceSpan},
 };
 pub(crate) mod encoding;
+pub mod cohort;
 pub mod memory;
 pub mod semantic;
 
@@ -211,6 +212,11 @@ impl Int8SummaryDocumentBatchPlanner {
     }
     fn plan<'s, C: DecodeStepControl>(&self, source: &'s str, operation: &SourceTaskPlanner,
         control: &mut C, fatal: bool) -> Result<NativePlan<'s>, BatchItemFailure> {
+        self.plan_strategy(source, operation, control, fatal, None)
+    }
+    fn plan_strategy<'s, C: DecodeStepControl>(&self, source: &'s str, operation: &SourceTaskPlanner,
+        control: &mut C, fatal: bool, selected: Option<constrained_int8::sparse::Int8JsonSparseLimits>)
+        -> Result<NativePlan<'s>, BatchItemFailure> {
         encoding::verify_operation(&self.planner, operation)?; poll(control)?;
         let reject = |code| if fatal { BatchItemFailure::fatal(code) } else { BatchItemFailure::reject(code) };
         let c = &self.config;
@@ -226,19 +232,37 @@ impl Int8SummaryDocumentBatchPlanner {
                     c.planning, control).map_err(|e| map_failure(e.into(), fatal))?;
                 let mut mapping = c.mapping;
                 mapping.chunks = capacity.constrain_chunks(mapping.chunks).map_err(|e| map_failure(e.into(), fatal))?;
-                let plan = operation.plan_int8_map_with_control(source, &task, c.budget, &context,
-                    c.planning, mapping, control).map_err(|e| map_failure(e, fatal))?;
+                let plan = match selected {
+                    Some(selected) => operation.plan_int8_map_selected_with_control(source, &task, c.budget,
+                        &context, c.planning, mapping, selected, control),
+                    None => operation.plan_int8_map_with_control(source, &task, c.budget, &context,
+                        c.planning, mapping, control),
+                }.map_err(|e| map_failure(e, fatal))?;
                 plan.check_summary(c.aggregation).map_err(|e| summary_failure(e, fatal))?;
                 let proof = plan.preflight_metadata().summary_with_control(c.aggregation, control)
                     .map_err(|e| summary_failure(e, fatal))?;
                 NativePlan::Aggregated { plan, proof, limits: c.aggregation }
             }
-            (Some(limits), None) => NativePlan::Synthesized(operation.plan_int8_summary_synthesis_with_control(
-                source, SourceSummarySynthesis { map_options: c.options, synthesis_options: c.synthesis_options, limits },
-                c.budget, &context, c.planning, c.mapping, control).map_err(|e| map_failure(e, fatal))?),
-            (Some(limits), Some(hierarchy)) => NativePlan::Hierarchical(operation.plan_int8_summary_hierarchy_with_control(
-                source, SourceSummarySynthesis { map_options: c.options, synthesis_options: c.synthesis_options, limits },
-                hierarchy, c.budget, &context, c.planning, c.mapping, control).map_err(|e| map_failure(e, fatal))?),
+            (Some(limits), None) => {
+                let request = SourceSummarySynthesis { map_options: c.options, synthesis_options: c.synthesis_options, limits };
+                let plan = match selected {
+                    Some(selected) => operation.plan_int8_summary_synthesis_selected_with_control(source, request,
+                        c.budget, &context, c.planning, c.mapping, selected, control),
+                    None => operation.plan_int8_summary_synthesis_with_control(source, request, c.budget,
+                        &context, c.planning, c.mapping, control),
+                }.map_err(|e| map_failure(e, fatal))?;
+                NativePlan::Synthesized(plan)
+            }
+            (Some(limits), Some(hierarchy)) => {
+                let request = SourceSummarySynthesis { map_options: c.options, synthesis_options: c.synthesis_options, limits };
+                let plan = match selected {
+                    Some(selected) => operation.plan_int8_summary_hierarchy_selected_with_control(source, request,
+                        hierarchy, c.budget, &context, c.planning, c.mapping, selected, control),
+                    None => operation.plan_int8_summary_hierarchy_with_control(source, request, hierarchy,
+                        c.budget, &context, c.planning, c.mapping, control),
+                }.map_err(|e| map_failure(e, fatal))?;
+                NativePlan::Hierarchical(plan)
+            }
             (None, Some(_)) => return Err(BatchItemFailure::fatal(BatchCode::InvalidLimits)),
         };
         let expected = plan.expected()?;

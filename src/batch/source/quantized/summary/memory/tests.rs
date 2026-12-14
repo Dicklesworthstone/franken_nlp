@@ -133,3 +133,109 @@ fn missing_owners_output_mismatch_and_checked_arithmetic_fail_before_input() {
     exhausted = synthesized(config, true); exhausted.max_synthesis_verification.max_matches -= 129;
     assert!(memory.requirements(exhausted, transport).is_err());
 }
+
+
+#[test]
+fn cohort_quote_retains_complete_document_owners_and_one_sequential_native_peak() {
+    use crate::native_engine::constrained_int8::sparse::Int8JsonSparseLimits;
+    use crate::tasks::source_planning::quantized::long::cohort::COHORT_ENVELOPE_BYTES;
+    let (memory, base, transport) = fixture();
+    for config in [base, synthesized(base, false), synthesized(base, true)] {
+        let dense = memory.requirements(config, transport).unwrap();
+        let quote = memory.cohort_requirements(config, transport,
+            Int8JsonSparseLimits { max_rows_per_step: 4096 }).unwrap();
+        let row = Int8MemoryRequirement::for_context(memory.context_tokens).unwrap();
+        assert_eq!(quote.document.native, quote.cohort.native);
+        assert_eq!(quote.document.native.kv_bytes, 3 * row.kv_bytes);
+        assert_eq!(quote.document.input_bytes, dense.input_bytes);
+        assert_eq!(quote.document.max_output_tokens, dense.max_output_tokens);
+        assert_eq!(quote.document.max_output_bytes, dense.max_output_bytes + COHORT_ENVELOPE_BYTES);
+        assert_eq!(quote.document.output_reservation_bytes,
+            dense.output_reservation_bytes + 4 * COHORT_ENVELOPE_BYTES);
+        assert_eq!(quote.document.workspace_bytes, quote.cohort.native.rope_bytes
+            + quote.cohort.native.scratch_payload_bound + memory.allocator_reserve_bytes);
+        let reducer = if config.synthesis.is_none() {
+            config.aggregation.cohort_reduction_workspace_bytes().unwrap()
+        } else { 0 };
+        assert_eq!(quote.document.document_workspace_bytes,
+            dense.document_workspace_bytes + quote.cohort.workspace_bytes + reducer);
+        quote.cohort.check(quote.cohort_budget(memory.context_tokens)).unwrap();
+    }
+}
+
+#[test]
+fn cohort_quote_does_not_charge_unused_rows_beyond_the_complete_chunk_cap() {
+    use crate::native_engine::constrained_int8::sparse::Int8JsonSparseLimits;
+    let (memory, mut config, transport) = fixture();
+    config.mapping.reduction.map_batch_chunks = 64;
+    let quote = memory.cohort_requirements(config, transport,
+        Int8JsonSparseLimits { max_rows_per_step: 32 }).unwrap();
+    assert_eq!(quote.document.native.kv_bytes,
+        config.mapping.chunks.max_chunks as u64 * config.budget.max_kv_bytes);
+    config.mapping.reduction.map_batch_chunks = config.mapping.chunks.max_chunks;
+    let same = memory.cohort_requirements(config, transport,
+        Int8JsonSparseLimits { max_rows_per_step: 32 }).unwrap();
+    assert_eq!(quote, same);
+}
+
+#[test]
+fn cohort_output_envelope_requires_its_own_complete_transport_capacity() {
+    use crate::native_engine::constrained_int8::sparse::Int8JsonSparseLimits;
+    use crate::tasks::source_planning::quantized::long::cohort::COHORT_ENVELOPE_BYTES;
+    let (memory, config, mut transport) = fixture();
+    let selected = Int8JsonSparseLimits { max_rows_per_step: 128 };
+    transport.max_output_line_bytes = config.max_result_bytes() as usize;
+    assert!(memory.requirements(config, transport).is_ok());
+    assert!(memory.cohort_requirements(config, transport, selected).is_err());
+    transport.max_output_line_bytes += COHORT_ENVELOPE_BYTES as usize;
+    let quote = memory.cohort_requirements(config, transport, selected).unwrap();
+    assert_eq!(quote.document.max_output_bytes, transport.max_output_line_bytes as u64);
+    transport.max_output_line_bytes -= 1;
+    assert!(memory.cohort_requirements(config, transport, selected).is_err());
+}
+
+#[test]
+fn cohort_top_k_never_shrinks_complete_occurrence_or_native_reservations() {
+    use crate::native_engine::constrained_int8::sparse::Int8JsonSparseLimits;
+    let (memory, mut config, transport) = fixture();
+    let selected = Int8JsonSparseLimits { max_rows_per_step: 4096 };
+    let broad = memory.cohort_requirements(config, transport, selected).unwrap();
+    config.aggregation.max_bullets = 1;
+    let narrow = memory.cohort_requirements(config, transport, selected).unwrap();
+    assert_eq!(broad, narrow);
+    config.aggregation.aggregation.max_evidence_spans += 1;
+    let more = memory.cohort_requirements(config, transport, selected).unwrap();
+    assert!(more.document.document_workspace_bytes > narrow.document.document_workspace_bytes);
+    assert_eq!(more.document.max_output_bytes, narrow.document.max_output_bytes);
+}
+
+#[test]
+fn cohort_native_pool_does_not_replace_the_original_scalar_task_kv_authority() {
+    use crate::native_engine::constrained_int8::sparse::Int8JsonSparseLimits;
+    let (memory, config, transport) = fixture();
+    let selected = Int8JsonSparseLimits { max_rows_per_step: 4096 };
+    for mut config in [config, synthesized(config, false), synthesized(config, true)] {
+        let quote = memory.cohort_requirements(config, transport, selected).unwrap();
+        assert!(quote.document.native.kv_bytes > config.budget.max_kv_bytes);
+        config.budget.max_kv_bytes = quote.document.native.kv_bytes;
+        assert!(memory.cohort_requirements(config, transport, selected).is_err());
+    }
+}
+
+#[test]
+fn invalid_cohort_width_selected_rows_and_memory_arithmetic_fail_before_input() {
+    use crate::native_engine::constrained_int8::sparse::Int8JsonSparseLimits;
+    let (memory, config, transport) = fixture();
+    for rows in [0, NANBEIGE_VOCAB_SIZE + 1] {
+        assert!(memory.cohort_requirements(config, transport,
+            Int8JsonSparseLimits { max_rows_per_step: rows }).is_err());
+    }
+    for width in [0, 65] {
+        let mut config = config; config.mapping.reduction.map_batch_chunks = width;
+        assert!(memory.cohort_requirements(config, transport,
+            Int8JsonSparseLimits { max_rows_per_step: 4096 }).is_err());
+    }
+    let mut overflowing = memory; overflowing.reduction_reserve_bytes = u64::MAX;
+    assert!(overflowing.cohort_requirements(config, transport,
+        Int8JsonSparseLimits { max_rows_per_step: 4096 }).is_err());
+}

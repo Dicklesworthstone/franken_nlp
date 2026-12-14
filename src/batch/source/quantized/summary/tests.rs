@@ -28,12 +28,12 @@ fn identity(p: &SourceTaskPlanner) -> ExecutionIdentity {
         calibration_digest: d, decision_policy_digest: d, backend_semantic_version: STRICT_INT8_EXECUTION.to_owned(),
         host_class: None, compiler_identity: None }
 }
-fn model(id: &ExecutionIdentity) -> ArtifactIdentity {
+pub(super) fn model(id: &ExecutionIdentity) -> ArtifactIdentity {
     ArtifactIdentity { model_id: "Nanbeige4.2-3B".to_owned(), revision: id.source_revision.clone(),
         recipe_id: id.quant_recipe.clone(), source_root_sha256: Sha256Digest::of_bytes(b"fixture-source").to_hex(),
         logical_model_sha256: id.logical_model_digest.to_hex() }
 }
-fn config(mode: usize) -> Int8SummaryDocumentBatchConfig {
+pub(super) fn config(mode: usize) -> Int8SummaryDocumentBatchConfig {
     let one = constrained_int8::planned_work(8128, 64).unwrap();
     let item = (0..64).try_fold(Int8Work::default(), |sum, _| sum.checked_add(one)).unwrap();
     let verification = GroundingBudget { max_fields: 4096, max_matches: 16384, max_scan_steps: 67_108_864 };
@@ -57,7 +57,7 @@ fn config(mode: usize) -> Int8SummaryDocumentBatchConfig {
         max_synthesis_verification: scale_verification(verification, 2).unwrap(),
         max_summary_scan_steps: 2 * CorpusSummaryLimits::default().max_scan_steps }
 }
-fn factory(mode: usize) -> Int8SummaryDocumentBatchPlanner {
+pub(super) fn factory(mode: usize) -> Int8SummaryDocumentBatchPlanner {
     let p = source_planner(); let id = identity(&p);
     Int8SummaryDocumentBatchPlanner::for_model(&model(&id), p, id, config(mode)).unwrap()
 }
@@ -69,10 +69,10 @@ fn rebuild(f: &Int8SummaryDocumentBatchPlanner, item: &PreparedInt8SummaryDocume
     let plan = f.plan(&item.source, &item.operation, &mut Continue, true)?;
     f.compare(&plan, item, &mut Continue)
 }
-fn context(sequence: u64, epoch: u64) -> BatchRequestContext {
+pub(super) fn context(sequence: u64, epoch: u64) -> BatchRequestContext {
     BatchRequestContext { request_seq: sequence, epoch, input_line: sequence, byte_offset: sequence * 128 }
 }
-fn native_axis(work: &mut Int8Work, axis: usize) -> &mut u64 {
+pub(super) fn native_axis(work: &mut Int8Work, axis: usize) -> &mut u64 {
     match axis { 0 => &mut work.forward_positions, 1 => &mut work.projected_logits, 2 => &mut work.attention_pairs,
         3 => &mut work.projections.dot_products, _ => &mut work.projections.multiply_accumulates }
 }

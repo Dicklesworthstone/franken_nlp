@@ -10,6 +10,21 @@ use crate::{
     validation::grounded_fields::{SourceFieldEvidence, VerifiedSourceSpan},
 };
 
+/// Complete scalar/document ownership plus the separately bounded discovery
+/// window. The document native fields already contain the sequential phase
+/// peak, so callers must not add cohort.native to them a second time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Int8SummaryDocumentCohortMemoryRequirement {
+    pub document: Int8SummaryDocumentMemoryRequirement,
+    pub cohort: crate::tasks::source_planning::quantized::long::cohort::Int8SourceMapCohortRequirement,
+}
+impl Int8SummaryDocumentCohortMemoryRequirement {
+    pub fn cohort_budget(self, context_limit: usize)
+        -> crate::tasks::source_planning::quantized::long::cohort::Int8SourceMapCohortBudget {
+        super::cohort::budget_for(self.cohort, context_limit)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Int8SummaryDocumentMemoryLimits {
     pub context_tokens: usize,
@@ -35,6 +50,38 @@ pub struct Int8SummaryDocumentMemoryRequirement {
     pub max_output_tokens: u64,
 }
 impl Int8SummaryDocumentMemoryLimits {
+    /// Quote every live native row, mask/cursor/result envelope and the original
+    /// complete evidence frontier before any population record is consumed.
+    /// Only one final cohort envelope is added to the externally visible cap.
+    pub fn cohort_requirements(self, config: Int8SummaryDocumentBatchConfig, transport: BatchLimits,
+        selected: crate::native_engine::constrained_int8::sparse::Int8JsonSparseLimits)
+        -> Result<Int8SummaryDocumentCohortMemoryRequirement, Int8SourceMapError> {
+        use crate::tasks::source_planning::quantized::long::cohort::COHORT_ENVELOPE_BYTES;
+        let mut document = self.requirements(config, transport)?;
+        let cohort = super::cohort::native_requirements(config, selected)?;
+        document.native = cohort.native;
+        document.workspace_bytes = sum(&[cohort.native.rope_bytes,
+            cohort.native.scratch_payload_bound, self.allocator_reserve_bytes])?;
+        // Exact aggregation may materialize every candidate and every source
+        // occurrence before top-k. Its independent quote is never reduced by
+        // the number of final bullets or by a small serialized result limit.
+        let reducer = if config.synthesis.is_none() {
+            config.aggregation.cohort_reduction_workspace_bytes()
+                .map_err(|_| Int8SourceMapError::InvalidLimits)?
+        } else { 0 };
+        document.document_workspace_bytes = sum(&[document.document_workspace_bytes,
+            cohort.workspace_bytes, reducer])?;
+        document.max_output_bytes = sum(&[document.max_output_bytes, COHORT_ENVELOPE_BYTES])?;
+        if document.max_output_bytes > transport.max_output_line_bytes as u64 {
+            return Err(Int8SourceMapError::InvalidLimits);
+        }
+        document.output_reservation_bytes = sum(&[document.output_reservation_bytes,
+            mul(COHORT_ENVELOPE_BYTES, 4)?])?;
+        sum(&[document.native.kv_bytes, document.workspace_bytes, document.input_bytes,
+            document.document_workspace_bytes, document.output_reservation_bytes])?;
+        Ok(Int8SummaryDocumentCohortMemoryRequirement { document, cohort })
+    }
+
     pub fn requirements(self, config: Int8SummaryDocumentBatchConfig, transport: BatchLimits)
         -> Result<Int8SummaryDocumentMemoryRequirement, Int8SourceMapError> {
         config.validate().map_err(|_| Int8SourceMapError::InvalidLimits)?;
