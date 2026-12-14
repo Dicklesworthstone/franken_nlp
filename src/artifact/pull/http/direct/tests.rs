@@ -603,7 +603,7 @@ fn whole_response_restart_preserves_earlier_parts_and_the_exact_original_tail() 
         let checks = PullCheckpoints::new(&cx, &mut caller);
         let body = Full::new(BytesCursor::new(Bytes::from_static(b"DEFG")));
         read_response_body(&checks, 1, 0, accepted.bytes, body,
-            &mut file, &mut hasher, &mut downloaded).await.map(|()| accepted.bytes)
+            &mut file, &mut hasher, &mut downloaded, |never| match never {}).await.map(|()| accepted.bytes)
     });
     assert_eq!(finish_artifact_attempt(1, 0, part, 3, 0, accepted.end,
         &mut file, &hasher, result).unwrap(), 4);
@@ -648,7 +648,7 @@ fn restarting_a_new_later_part_keeps_original_resume_accounting_and_failed_traff
         let checks = PullCheckpoints::new(&cx, &mut caller);
         let body = Full::new(BytesCursor::new(Bytes::from_static(b"hijkl")));
         read_response_body(&checks, 2, 0, response.bytes, body,
-            &mut file, &mut hasher, &mut downloaded).await.map(|()| response.bytes)
+            &mut file, &mut hasher, &mut downloaded, |never| match never {}).await.map(|()| response.bytes)
     });
     assert_eq!(finish_artifact_attempt(2, 0, &manifest.parts[2], 7, 0, response.end,
         &mut file, &hasher, result).unwrap(), 5);
@@ -686,4 +686,61 @@ fn metadata_exhaustion_preserves_a_corrupt_complete_staging_prefix() {
     assert_eq!(file.metadata().unwrap().len(), 5);
     assert!(matches!(remaining_artifact_allowance(Some(limit), limit + 1),
         Err(NetworkPullError::ManifestDownloadBudgetExceeded { limit: 137, downloaded_bytes: 138 })));
+}
+
+#[test]
+fn transient_direct_retry_keeps_authenticated_earlier_parts_and_spends_failed_bytes() {
+    use asupersync::{bytes::{Bytes, BytesCursor}, http::Full};
+    use super::super::{http_body_error, read_response_body, tests::InterruptedBody};
+
+    let manifest = manifest();
+    let part = &manifest.parts[1];
+    let (path, mut file) = stage(b"abcD");
+    let prefix = authenticate_prefix(&mut file, (&path, &path.with_extension("final")),
+        &manifest, 4, Some(0), &mut |_| Ok(())).unwrap();
+    let mut downloaded = 0;
+    let mut retries = PartRetries::new(2);
+    let clock = Arc::new(asupersync::time::VirtualClock::starting_at(asupersync::types::Time::from_secs(17)));
+    let timer = asupersync::time::TimerDriverHandle::with_virtual_clock(Arc::clone(&clock));
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread().with_timer_driver(timer).build().unwrap();
+    runtime.block_on(async {
+        let cx = Cx::current().unwrap();
+        let mut caller = NeverStopped;
+        let checks = PullCheckpoints::new(&cx, &mut caller);
+        let mut first_hash = prefix.partial_hasher.clone();
+        let result = read_response_body(&checks, 1, 0, 3, InterruptedBody::new(b"EF"),
+            &mut file, &mut first_hash, &mut downloaded, |error| http_body_error(1, 0, error))
+            .await.map(|()| 3);
+        let error = finish_artifact_attempt(1, 0, part, 3, 1, 3,
+            &mut file, &first_hash, result).unwrap_err();
+        assert!(matches!(error, NetworkPullError::Transport {
+            part: 1, mirror: 0, kind: std::io::ErrorKind::ConnectionReset,
+        }));
+        assert_eq!(file.metadata().unwrap().len(), 4);
+        assert_eq!(file.stream_position().unwrap(), 4);
+        assert_eq!(fs::read(&path).unwrap(), b"abcD", "absolute rollback preserves earlier parts");
+        let delay = retries.next_delay(&error).unwrap();
+        let end = artifact_range_end(1, 3, 1, 4, 12, Some(5), downloaded).unwrap();
+        assert_eq!(end, 3);
+        {
+            let mut task = Context::from_waker(Waker::noop());
+            let mut wait = std::pin::pin!(wait_for_retry(&checks, 1, delay));
+            assert!(wait.as_mut().poll(&mut task).is_pending());
+            clock.advance(1_000_000_000);
+            assert!(matches!(wait.as_mut().poll(&mut task), Poll::Ready(Ok(()))));
+        }
+        let body = Full::new(BytesCursor::new(Bytes::from_static(b"EFG")));
+        let mut second_hash = prefix.partial_hasher;
+        let result = read_response_body(&checks, 1, 0, 3, body,
+            &mut file, &mut second_hash, &mut downloaded, |never| match never {})
+            .await.map(|()| 3);
+        assert_eq!(finish_artifact_attempt(1, 0, part, 3, 1, end,
+            &mut file, &second_hash, result).unwrap(), 3);
+    });
+    assert_eq!(fs::read(&path).unwrap(), b"abcDEFG");
+    assert_eq!(downloaded, 5);
+    assert!(matches!(artifact_range_end(2, 7, 0, 5, 12, Some(5), downloaded),
+        Err(NetworkPullError::DownloadBudgetExceeded {
+            downloaded_bytes: 5, retained_bytes: 7, total_bytes: 12, part: 2, ..
+        })), "a retry cannot borrow the next part's bytes");
 }

@@ -210,6 +210,10 @@ struct ModelsDownloadPartsCommand {
     /// Maximum explicit absolute-HTTPS redirect hops per mirror.
     #[arg(long, default_value_t = 5)]
     max_redirects: u32,
+    /// Additional transient retries per artifact part across all windows and
+    /// mirrors. Zero disables retries; byte and invocation limits stay fixed.
+    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(0..=16))]
+    max_transient_retries: u32,
 }
 
 #[derive(clap::Args)]
@@ -258,6 +262,10 @@ struct ModelsAcquireCommand {
     /// Maximum explicit absolute-HTTPS redirect hops per mirror.
     #[arg(long, default_value_t = 5)]
     max_redirects: u32,
+    /// Additional transient retries per artifact part across all windows and
+    /// mirrors. Zero disables retries; byte and invocation limits stay fixed.
+    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(0..=16))]
+    max_transient_retries: u32,
 }
 
 #[derive(clap::Args)]
@@ -698,7 +706,11 @@ fn run_models_acquire(command: ModelsAcquireCommand) -> ExitCode {
         eprintln!("MODELS_ACQUIRE RESULT=REFUSED reason=invalid-network-reserve-mib");
         return ErrorCode::Usage.as_process_exit();
     };
-    if command.request_timeout_seconds == 0 || command.timeout_seconds == 0 || command.max_redirects > 16 {
+    if command.request_timeout_seconds == 0
+        || command.timeout_seconds == 0
+        || command.max_redirects > 16
+        || command.max_transient_retries > 16
+    {
         eprintln!("MODELS_ACQUIRE RESULT=REFUSED reason=invalid-network-limits");
         return ErrorCode::Usage.as_process_exit();
     }
@@ -762,6 +774,7 @@ fn run_models_acquire(command: ModelsAcquireCommand) -> ExitCode {
                 max_new_bytes: command.max_download_bytes,
                 request_timeout: Duration::from_secs(command.request_timeout_seconds),
                 max_redirects: command.max_redirects,
+                max_transient_retries: command.max_transient_retries,
             },
             NetworkPullHostOptions { network_reserve_bytes },
             &mut control,
@@ -829,7 +842,11 @@ fn run_models_download_parts(command: ModelsDownloadPartsCommand) -> ExitCode {
             eprintln!("MODELS_DOWNLOAD_PARTS RESULT=REFUSED reason=invalid-network-reserve-mib");
             return ErrorCode::Usage.as_process_exit();
         };
-        if command.request_timeout_seconds == 0 || command.timeout_seconds == 0 || command.max_redirects > 16 {
+        if command.request_timeout_seconds == 0
+            || command.timeout_seconds == 0
+            || command.max_redirects > 16
+            || command.max_transient_retries > 16
+        {
             eprintln!("MODELS_DOWNLOAD_PARTS RESULT=REFUSED reason=invalid-network-limits");
             return ErrorCode::Usage.as_process_exit();
         }
@@ -858,6 +875,7 @@ fn run_models_download_parts(command: ModelsDownloadPartsCommand) -> ExitCode {
             max_new_bytes: command.max_download_bytes,
             request_timeout: Duration::from_secs(command.request_timeout_seconds),
             max_redirects: command.max_redirects,
+            max_transient_retries: command.max_transient_retries,
         };
         match engine.download_release_parts_candidate(
             NetworkPartsRequest {
@@ -929,6 +947,7 @@ fn network_download_error_code(error: &HostedNetworkPullError) -> ErrorCode {
             | NetworkPullError::Digest { .. }) => ErrorCode::ArtifactIntegrityOrFormatOrVersion,
         HostedNetworkPullError::Transfer(NetworkPullError::NoMirrors { .. }
             | NetworkPullError::MirrorExhausted { .. } | NetworkPullError::Body { .. }
+            | NetworkPullError::HttpStatus { .. } | NetworkPullError::Transport { .. }
             | NetworkPullError::ManifestBody { .. }) =>
             ErrorCode::Generic,
     }
@@ -3877,6 +3896,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn models_network_retry_allowance_is_explicit_bounded_and_part_scoped() {
+        for mode in ["parts", "direct", "download"] {
+            let base = vec!["fnlp", "models",
+                if mode == "download" { "download-parts" } else { "acquire" },
+                "--manifest", "/release/manifest.json", "--manifest-sha256",
+                "abababababababababababababababababababababababababababababababab",
+                "--memory-mib", "256"];
+            let mut args = base;
+            if mode != "download" {
+                args.extend(["--staging-output", "/models/model.stage", "--output", "/models/model.fnlpq"]);
+            }
+            if mode == "direct" { args.push("--direct"); }
+            else { args.extend(["--parts-dir", "/release/parts"]); }
+            let allowance = |parsed: Cli| match parsed.command {
+                Some(Command::Models { command: ModelsSubcommand::Acquire(command) }) =>
+                    command.max_transient_retries,
+                Some(Command::Models { command: ModelsSubcommand::DownloadParts(command) }) =>
+                    command.max_transient_retries,
+                _ => panic!("wrong network route"),
+            };
+            assert_eq!(allowance(Cli::try_parse_from(&args).unwrap()), 2);
+            for (value, expected) in [("0", 0), ("1", 1), ("16", 16)] {
+                let mut explicit = args.clone();
+                explicit.extend(["--max-transient-retries", value]);
+                assert_eq!(allowance(Cli::try_parse_from(&explicit).unwrap()), expected);
+            }
+            for invalid in ["17", "4294967296", "-1", "unlimited"] {
+                let mut explicit = args.clone();
+                explicit.extend(["--max-transient-retries", invalid]);
+                assert!(Cli::try_parse_from(&explicit).is_err());
+            }
+        }
+    }
+
     #[cfg(feature = "asupersync-runtime")]
     #[test]
     fn models_invocation_deadline_stays_terminal_through_local_cache_and_reconstruction() {
@@ -3999,6 +4053,12 @@ mod tests {
         );
         assert_eq!(classify(NetworkPullError::RequestTimeout { part: 0, mirror: 1 }),
             ErrorCode::BudgetOrTimeout);
+        assert_eq!(classify(NetworkPullError::Transport {
+            part: 0, mirror: 1, kind: std::io::ErrorKind::ConnectionReset,
+        }), ErrorCode::Generic);
+        assert_eq!(classify(NetworkPullError::HttpStatus {
+            part: 0, mirror: 1, status: 503, retry_after: Some(std::time::Duration::from_secs(5)),
+        }), ErrorCode::Generic);
         assert_eq!(classify(NetworkPullError::DownloadBudgetExceeded {
             limit: 137, downloaded_bytes: 137, retained_bytes: 137, total_bytes: 1000, part: 0,
         }), ErrorCode::BudgetOrTimeout);

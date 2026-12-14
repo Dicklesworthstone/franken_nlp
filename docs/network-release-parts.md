@@ -303,6 +303,37 @@ zero after every part has a complete manifest digest; `acquire` exits zero only
 after the complete final artifact is verified or reconstructed. Both retain
 `activation_authority=false`.
 
+## Recover transient part transfers
+
+`models acquire` (both modes) and `models download-parts` accept
+`--max-transient-retries 0..16`, with a default of two additional attempts
+per artifact part. The library exposes the same value as
+`NetworkPartsOptions::max_transient_retries`. One allowance spans all of a
+part's windows, mirrors and any existing prefix-repair pass. A successful
+window does not replenish it; zero keeps immediate mirror fallback.
+
+The coordinator restores and syncs the failed window before retrying it.
+Earlier completed windows and authenticated artifact parts remain in place.
+Every received byte remains spent, including discarded response bytes, and
+the next request is repriced against the remaining transfer allowance before
+waiting or contacting the mirror. The same original invocation deadline and
+cancellation control cover backoff and the repeated request.
+
+Automatic retries accept only typed transient IO failures, a response-attempt
+timeout, or HTTP 408, 429, 500, 502, 503 and 504. An early EOF after an admitted
+exact Content-Length header is a truncated transfer; malformed length headers,
+other framing errors, TLS failures, wrong digests, redirect refusals, storage
+errors, invalid options and cancellation never grant a transient retry.
+Existing authenticated-prefix repair and ordered mirror fallback retain their
+separate contracts.
+
+Backoff is deterministic: one, two, four, then at most eight seconds. A single
+decimal-seconds `Retry-After` can increase that delay up to sixty seconds.
+An HTTP date, duplicate, malformed or longer value prevents a same-mirror
+automatic repeat; it is never silently shortened. Pending backoff polls the
+original control at the existing 100 ms interval. HTTPS manifest acquisition
+retains its separate single-attempt behavior; this allowance applies to parts.
+
 ## Acquire directly into one artifact
 
 Add `--direct` when the goal is a complete checked artifact without retaining

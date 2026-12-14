@@ -21,7 +21,9 @@
 
 pub mod direct;
 mod manifest;
+mod retry;
 pub use manifest::{ManifestSource, RELEASE_MANIFEST_WORKSPACE_RESERVE_BYTES};
+use retry::{PartRetries, client_error, http_body_error, http_status_error, wait_for_retry};
 
 use std::{
     cell::{Cell, RefCell},
@@ -96,6 +98,11 @@ pub struct NetworkPartsOptions {
     pub request_timeout: Duration,
     /// Maximum explicit HTTPS redirect hops for one mirror.
     pub max_redirects: u32,
+    /// Additional transient retries for one artifact part, shared across all
+    /// windows, mirrors and any fresh-prefix pass. Successful windows do not
+    /// replenish it. Zero disables retries; the maximum is 16. Manifest
+    /// acquisition keeps its separate single-attempt contract.
+    pub max_transient_retries: u32,
 }
 
 impl Default for NetworkPartsOptions {
@@ -105,6 +112,7 @@ impl Default for NetworkPartsOptions {
             max_new_bytes: None,
             request_timeout: Duration::from_secs(300),
             max_redirects: DEFAULT_REDIRECTS,
+            max_transient_retries: 2,
         }
     }
 }
@@ -164,6 +172,13 @@ pub enum NetworkPullError {
     MirrorExhausted { part: usize, attempts: usize, last: String },
     Redirect { part: usize, mirror: usize, detail: &'static str },
     Response { part: usize, mirror: usize, detail: &'static str },
+    /// A server status, with a usable minimum retry delay when supplied.
+    /// Some(0) means the server omitted Retry-After; None means that its
+    /// value is unsupported, ambiguous or exceeds the bounded retry policy.
+    HttpStatus { part: usize, mirror: usize, status: u16, retry_after: Option<Duration> },
+    /// A typed underlying IO failure. Only the explicit transient-kind
+    /// allowlist may consume a retry; error strings never grant that right.
+    Transport { part: usize, mirror: usize, kind: std::io::ErrorKind },
     Body { part: usize, mirror: usize, detail: String },
     RequestTimeout { part: usize, mirror: usize },
     Digest { part: usize, expected: String, observed: String },
@@ -196,6 +211,8 @@ impl fmt::Display for NetworkPullError {
             Self::MirrorExhausted { part, attempts, last } => write!(f, "network pull part {part} exhausted {attempts} mirror passes: {last}"),
             Self::Redirect { part, mirror, detail } => write!(f, "network pull part {part} mirror {mirror} redirect refused: {detail}"),
             Self::Response { part, mirror, detail } => write!(f, "network pull part {part} mirror {mirror} response refused: {detail}"),
+            Self::HttpStatus { part, mirror, status, .. } => write!(f, "network pull part {part} mirror {mirror} returned HTTP status {status}"),
+            Self::Transport { part, mirror, kind } => write!(f, "network pull part {part} mirror {mirror} transport failed: {kind:?}"),
             Self::Body { part, mirror, detail } => write!(f, "network pull part {part} mirror {mirror} body failed: {detail}"),
             Self::RequestTimeout { part, mirror } => write!(f, "network pull part {part} mirror {mirror} complete-response timeout"),
             Self::Digest { part, expected, observed } => write!(f, "network pull part {part} digest mismatch expected={expected} observed={observed}"),
@@ -384,6 +401,7 @@ async fn download_verified_parts(
         if part.mirrors.is_empty() { return Err(NetworkPullError::NoMirrors { part: index }); }
 
         let mut passes = ResumeMirrorPasses::new(start);
+        let mut retries = PartRetries::new(options.max_transient_retries);
         loop {
             for (mirror_index, mirror) in part.mirrors.iter().enumerate() {
                 passes.begin_mirror()?;
@@ -446,6 +464,17 @@ async fn download_verified_parts(
                             break;
                         }
                         Err(error) => {
+                            // finish_attempt has already restored and synced
+                            // the exact window boundary. Reprice spent bytes
+                            // before waiting, and retain this part's one retry
+                            // allowance through every subsequent window/pass.
+                            if let Some(delay) = retries.next_delay(&error) {
+                                next_range_end(index, retained, part.bytes, manifest.artifact.bytes,
+                                    options.max_new_bytes, downloaded_total)?;
+                                wait_for_retry(cx, index, delay).await?;
+                                passes.begin_mirror()?;
+                                continue;
+                            }
                             last_error = Some(error);
                             break;
                         }
@@ -859,7 +888,7 @@ async fn fetch_range(
         }).map_err(|detail| NetworkPullError::Redirect { part, mirror, detail })?.await;
         // A cancelled request must not become a retryable transport error.
         checkpoint(cx, Some(part))?;
-        let response = response.map_err(|error| NetworkPullError::Body { part, mirror, detail: error.to_string() })?;
+        let response = response.map_err(|error| client_error(part, mirror, error))?;
         if matches!(response.head.status, 301 | 302 | 303 | 307 | 308) {
             if redirects == options.max_redirects {
                 return Err(NetworkPullError::Redirect { part, mirror, detail: "redirect limit exceeded" });
@@ -883,7 +912,7 @@ async fn fetch_range(
             return Ok(None);
         };
         read_response_body(cx, part, mirror, accepted.bytes, response.body,
-            file, hasher, downloaded_total).await?;
+            file, hasher, downloaded_total, |error| http_body_error(part, mirror, error)).await?;
         return Ok(Some(accepted));
     }
     Err(NetworkPullError::Redirect { part, mirror, detail: "redirect state exhausted" })
@@ -953,16 +982,16 @@ fn admit_response(
 async fn read_response_body<B>(
     cx: &PullCheckpoints<'_>, part: usize, mirror: usize, expected_bytes: u64,
     mut body: B, file: &mut File, hasher: &mut Sha256, downloaded_total: &mut u64,
+    map_body_error: impl Fn(B::Error) -> NetworkPullError,
 ) -> Result<(), NetworkPullError>
 where
     B: Body + Unpin,
-    B::Error: fmt::Display,
 {
     checkpoint(cx, Some(part))?;
     let mut received = 0_u64;
     while let Some(frame) = poll_fn(|task_cx| Pin::new(&mut body).poll_frame(task_cx)).await {
         checkpoint(cx, Some(part))?;
-        let frame = frame.map_err(|error| NetworkPullError::Body { part, mirror, detail: error.to_string() })?;
+        let frame = frame.map_err(&map_body_error)?;
         match frame {
             Frame::Data(mut data) => {
                 // Charge the whole delivered frame before inspecting or
@@ -1083,7 +1112,7 @@ fn validate_response_head(
         .filter(|_| end < total)
         .ok_or(NetworkPullError::Response { part, mirror, detail: "invalid requested range" })?;
     if !matches!(status, 200 | 206) {
-        return Err(NetworkPullError::Response { part, mirror, detail: "download requires status 206 or a complete status 200 part" });
+        return Err(http_status_error(part, mirror, status, headers));
     }
     let content_encoding = unique_header(headers, "content-encoding")
         .map_err(|_| NetworkPullError::Response { part, mirror, detail: "duplicate Content-Encoding" })?;
@@ -1148,8 +1177,10 @@ fn unique_header<'a>(headers: &'a [(String, String)], name: &str) -> Result<Opti
 }
 
 fn validate_options(options: NetworkPartsOptions) -> Result<(), NetworkPullError> {
-    if options.request_timeout.is_zero() || options.max_redirects > 16 {
-        return Err(NetworkPullError::InvalidOptions("request timeout must be nonzero and redirects <=16"));
+    if options.request_timeout.is_zero() || options.max_redirects > 16
+        || options.max_transient_retries > retry::MAX_TRANSIENT_RETRIES
+    {
+        return Err(NetworkPullError::InvalidOptions("request timeout must be nonzero, redirects <=16 and transient retries <=16"));
     }
     Ok(())
 }
@@ -1596,7 +1627,7 @@ mod tests {
         }
         let path = attempt_path();
         fs::write(&path, b"{}").unwrap();
-        let request = NetworkPartsRequest { manifest: path.clone(),
+        let request = NetworkPartsRequest { manifest: ManifestSource::Local(path.clone()),
             expected_release_manifest_sha256: "00".repeat(32),
             parts_dir: path.with_extension("unopened-parts") };
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread().build().unwrap();
@@ -1827,7 +1858,7 @@ mod tests {
     #[test]
     fn public_parts_acquisition_checks_every_caller_cause_before_manifest_io() {
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread().build().unwrap();
-        let request = NetworkPartsRequest { manifest: PathBuf::new(),
+        let request = NetworkPartsRequest { manifest: ManifestSource::Local(PathBuf::new()),
             expected_release_manifest_sha256: String::new(), parts_dir: PathBuf::new() };
         for cause in CALLER_CAUSES {
             let token = crate::hosted::CancellationToken::default();
@@ -2383,6 +2414,83 @@ mod tests {
             NetworkPullError::DownloadBudgetExceeded { limit: 8, .. }));
     }
 
+    pub(super) struct InterruptedBody {
+        chunk: Option<&'static [u8]>,
+        failed: bool,
+    }
+
+    impl InterruptedBody {
+        pub(super) fn new(chunk: &'static [u8]) -> Self { Self { chunk: Some(chunk), failed: false } }
+    }
+
+    impl Body for InterruptedBody {
+        type Data = asupersync::bytes::BytesCursor;
+        type Error = asupersync::http::h1::HttpError;
+
+        fn poll_frame(mut self: Pin<&mut Self>, _: &mut Context<'_>)
+            -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>>
+        {
+            if let Some(bytes) = self.chunk.take() {
+                Poll::Ready(Some(Ok(Frame::Data(asupersync::bytes::BytesCursor::new(
+                    asupersync::bytes::Bytes::from_static(bytes),
+                )))))
+            } else if !self.failed {
+                self.failed = true;
+                Poll::Ready(Some(Err(asupersync::http::h1::HttpError::Io(
+                    std::io::Error::from(std::io::ErrorKind::ConnectionReset),
+                ))))
+            } else { Poll::Ready(None) }
+        }
+    }
+
+    #[test]
+    fn interrupted_part_retries_the_exact_window_after_rollback_without_refunding_bytes() {
+        let (runtime, clock) = virtual_attempt_runtime();
+        let (mut file, part, prefix) = attempt_fixture(b"ab", b"abcdef");
+        let mut downloaded = 0;
+        let mut retries = PartRetries::new(2);
+        runtime.block_on(async {
+            let cx = Cx::current().unwrap();
+            let mut caller = NeverStopped;
+            let checks = PullCheckpoints::new(&cx, &mut caller);
+            let mut first_hash = prefix.clone();
+            let result = read_response_body(&checks, 0, 0, 4, InterruptedBody::new(b"cd"),
+                &mut file, &mut first_hash, &mut downloaded, |error| http_body_error(0, 0, error))
+                .await.map(|()| 4);
+            let error = finish_attempt(0, 0, &part, 2, 5, &mut file, &first_hash, result).unwrap_err();
+            assert!(matches!(error, NetworkPullError::Transport {
+                part: 0, mirror: 0, kind: std::io::ErrorKind::ConnectionReset,
+            }));
+            assert_eq!(file.metadata().unwrap().len(), 2);
+            assert_eq!(file.stream_position().unwrap(), 2);
+            assert_eq!(downloaded, 2);
+            let delay = retries.next_delay(&error).expect("typed reset admits a bounded retry");
+            let end = next_range_end(0, 2, part.bytes, part.bytes, Some(6), downloaded).unwrap();
+            assert_eq!(end, 5, "retry is repriced after the discarded traffic");
+            let mut task = Context::from_waker(Waker::noop());
+            {
+                let mut wait = std::pin::pin!(wait_for_retry(&checks, 0, delay));
+                assert!(wait.as_mut().poll(&mut task).is_pending());
+                clock.advance(1_000_000_000);
+                assert!(matches!(wait.as_mut().poll(&mut task), Poll::Ready(Ok(()))));
+            }
+            let mut second_hash = prefix;
+            let body = asupersync::http::Full::new(asupersync::bytes::BytesCursor::new(
+                asupersync::bytes::Bytes::from_static(b"cdef"),
+            ));
+            let result = read_response_body(&checks, 0, 0, 4, body,
+                &mut file, &mut second_hash, &mut downloaded, |never| match never {})
+                .await.map(|()| 4);
+            assert_eq!(finish_attempt(0, 0, &part, 2, end,
+                &mut file, &second_hash, result).unwrap(), 4);
+        });
+        assert_eq!(downloaded, 6, "both discarded and successful body bytes stay charged");
+        file.rewind().unwrap();
+        let mut actual = Vec::new(); file.read_to_end(&mut actual).unwrap();
+        assert_eq!(actual, b"abcdef");
+        verify_part_bytes(0, &part, &mut file, &mut || Ok(())).unwrap();
+    }
+
     struct ChunkBody<'a> {
         chunks: std::vec::IntoIter<&'static [u8]>,
         stall_after_chunks: bool,
@@ -2434,7 +2542,7 @@ mod tests {
             let checks = PullCheckpoints::new(&cx, &mut caller);
             let body = ChunkBody { chunks: chunks.into_iter(), stall_after_chunks: false, dropped: None };
             read_response_body(&checks, 0, 0, response.bytes, body,
-                &mut file, &mut hasher, &mut downloaded).await.map(|()| response.bytes)
+                &mut file, &mut hasher, &mut downloaded, |never| match never {}).await.map(|()| response.bytes)
         });
         assert_eq!(finish_attempt(0, 0, &part, 0, response.end,
             &mut file, &hasher, result).unwrap(), bytes);
@@ -2456,7 +2564,7 @@ mod tests {
                 let body = ChunkBody { chunks: vec![bytes].into_iter(),
                     stall_after_chunks: false, dropped: None };
                 read_response_body(&checks, 0, 0, 6, body,
-                    &mut file, &mut hasher, &mut downloaded).await.map(|()| 6)
+                    &mut file, &mut hasher, &mut downloaded, |never| match never {}).await.map(|()| 6)
             });
             let error = finish_attempt(0, 0, &part, 0, 5, &mut file, &hasher, result).unwrap_err();
             if bytes.len() == 6 { assert!(matches!(error, NetworkPullError::Digest { .. })); }
@@ -2488,7 +2596,7 @@ mod tests {
                 let mut task = Context::from_waker(Waker::noop());
                 let mut attempt = std::pin::pin!(drive_attempt(&checks, 0, 0, Duration::from_millis(250),
                     read_response_body(&checks, 0, 0, 6, body,
-                        &mut file, &mut hasher, &mut downloaded)));
+                        &mut file, &mut hasher, &mut downloaded, |never| match never {})));
                 assert!(attempt.as_mut().poll(&mut task).is_pending());
                 assert!(!dropped.get());
                 if let Some(cause) = cause { token.cancel(cause); }
@@ -2529,7 +2637,7 @@ mod tests {
                 let mut task = Context::from_waker(Waker::noop());
                 let mut attempt = std::pin::pin!(drive_attempt(&checks, 0, 0, Duration::from_millis(250),
                     read_response_body(&checks, 0, 0, 6, body,
-                        &mut file, &mut hasher, &mut downloaded)));
+                        &mut file, &mut hasher, &mut downloaded, |never| match never {})));
                 assert!(attempt.as_mut().poll(&mut task).is_pending(),
                     "one poll must not consume the whole immediately ready body");
                 assert!(!dropped.get());
@@ -2609,7 +2717,7 @@ mod tests {
             let body = ChunkBody { chunks: vec![b"ab".as_slice(), b"cd", b"ef"].into_iter(),
                 stall_after_chunks: false, dropped: None };
             read_response_body(&checks, 0, 0, response.bytes, body,
-                &mut file, &mut hasher, &mut downloaded).await.map(|()| response.bytes)
+                &mut file, &mut hasher, &mut downloaded, |never| match never {}).await.map(|()| response.bytes)
         });
         let part = ReleasePart { id: 0, name: "fixture.part00".to_owned(), bytes: 6,
             sha256: hex_lower(&Sha256::digest(b"abcdef")), mirrors: Vec::new() };

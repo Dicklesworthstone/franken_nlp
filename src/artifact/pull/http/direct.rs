@@ -31,6 +31,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     COPY_BUFFER_BYTES, ManifestSource, NetworkPartsOptions, NetworkPullError, PullCheckpoints,
+    PartRetries, wait_for_retry,
     ResumeMirrorPasses, TransferRange, USER_AGENT, download_verified_parts, manifest::load_manifest,
     checkpoint, check_mutable_part, drive_attempt, exhausted_mirrors, fetch_range,
     finish_network_operation, hex_lower,
@@ -207,6 +208,7 @@ async fn acquire_release_artifact_inner(
             let mut success = false;
             let mut last_error = None;
             let mut passes = ResumeMirrorPasses::new(start);
+            let mut retries = PartRetries::new(options.max_transient_retries);
             loop {
                 for (mirror_index, mirror) in part.mirrors.iter().enumerate() {
                     passes.begin_mirror()?;
@@ -269,6 +271,17 @@ async fn acquire_release_artifact_inner(
                                 break;
                             }
                             Err(error) => {
+                                // The failed window was restored at its absolute
+                                // artifact offset before this point. Retrying
+                                // neither refunds received bytes nor renews the
+                                // part allowance or enclosing deadline.
+                                if let Some(delay) = retries.next_delay(&error) {
+                                    artifact_range_end(index, artifact_offset, retained, part.bytes,
+                                        manifest.artifact.bytes, options.max_new_bytes, downloaded_bytes)?;
+                                    wait_for_retry(cx, index, delay).await?;
+                                    passes.begin_mirror()?;
+                                    continue;
+                                }
                                 last_error = Some(error);
                                 break;
                             }
