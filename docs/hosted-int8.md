@@ -5,6 +5,9 @@ host to local candidate loading and native task execution:
 
 - `load_current_candidate_int8(path, limits, cancellation)` creates a charged,
   shared `ResidentInt8` from the existing streamed candidate loader.
+- `load_pinned_candidate_int8(file, expected_file_sha256, limits, cancellation)`
+  consumes a caller-owned `std::fs::File` and its independent raw SHA-256 pin,
+  with file preflight and materialization inside the same admitted host call.
 - `execute_int8_chat(model, prepared, request_seq, native_limits,
   max_sampler_bytes, cancellation)` executes a `PreparedInt8Chat`, covering
   both generation and multi-turn chat.
@@ -25,6 +28,65 @@ The current-candidate loader retains its explicit non-authoritative grade.
 Prepared plans, their pinned tokenizers and extraction vocabularies are supplied
 by the caller; existing preparation allocations are not secretly accounted as
 new allocations made by the host. Their ownership remains explicit.
+
+## Caller-owned model store files
+
+An embedding application can supply a read-only file handle from its own model
+store and a separately trusted **raw SHA-256 of the complete file**. This is the
+ordinary `fnlpq_file_sha256` identity; it is distinct from the domain-framed
+file digest, logical-model digest and source-root digest. The library consumes
+that handle directly and keeps the same descriptor through preflight, tokenizer
+binding and weight materialization. It performs no pathname lookup, download,
+ambient cache selection or alternate-model fallback on this route.
+
+```rust
+let resident = engine.load_pinned_candidate_int8(
+    store_file,
+    expected_raw_sha256,
+    load_limits,
+    cancellation,
+)?;
+let request_model = resident.clone();
+assert_eq!(request_model.expected_file_sha256(), Some(expected_raw_sha256));
+```
+
+Process weight, metadata, streaming and cleanup reservations precede every
+descriptor read. Denied admission or a pre-cancelled request drops the supplied
+handle without scanning it. The current candidate reader still validates its
+stored sections, logical identities and frozen model/tokenizer contracts; a
+matching file digest does not bypass those checks. A mismatched external pin
+returns typed `ArtifactBridgeError::FileDigest { expected, observed }` before
+model materialization.
+
+The raw file identity is checked at source construction and again before and
+after tensor materialization. Stable same-size edits are therefore detected at
+those boundaries, even if the opened metadata still describes the old bytes.
+The caller must keep the backing file immutable until loading returns and must
+not concurrently seek or read a cloned descriptor sharing its cursor. Holding
+the file protects against pathname replacement; it does not prevent another
+writer from changing its contents or provide an operating-system immutable
+snapshot. After success the resident owns materialized weights and no longer
+requires the source descriptor.
+
+`pinned_candidate_load_checkpoints(file_bytes)` quotes the finite whole-load
+checkpoint allowance including all three additional file-pin scans. The same
+caller cancellation, deadline and checkpoint allowance cover preflight,
+hashing, tokenizer binding, materialization and completion; no scan renews that
+allowance. Cancellation during a synchronous file failure is checked at the
+failure boundary, and an already observed cancellation retains its original
+kind. Whole-file hashing uses bounded chunks rather than an artifact-sized
+allocation.
+
+For callers that need to inspect metadata first,
+`CurrentCandidateArtifactSource::from_pinned_file_with_checkpoint` constructs
+the retained checked source, and `load_checked_current_candidate_int8` transfers
+it into the host. Such caller-side inspection needs the caller's own memory
+and cancellation authority. The source and resulting `ResidentInt8` expose
+`expected_file_sha256() -> Option<[u8; 32]>`: path-based construction returns
+`None`, while a supplied pin remains `Some` across every shared resident clone.
+Cloning retains the original one weight allocation, ledger charge and resource
+host lease. This candidate API does not authenticate a publisher, install or
+activate a catalog, or qualify the full FrankenOS model-store contract.
 
 ## Runtime and physical lifetime
 
@@ -216,6 +278,15 @@ memory arithmetic. A separate feature-gated integration target uses the actual
 process runtime/blocking pool for missing-model failure, pre-cancellation,
 reservation refusal and synchronous re-entry, checking drain and ledger balance.
 It requires no model file and cannot produce an inference-success fixture.
+Additional compact writer-envelope definitions cover read-only pinned files,
+wrong raw/framed pins, same-size edits before and during materialization,
+pathname replacement, exact cancellation on read failures and host admission
+before descriptor access. An ignored real-model gate separately checks that
+resident clones retain one weight charge, pin and host lease through the final
+drop. It requires `FNLP_PINNED_INT8_MODEL`, an independently supplied raw
+`FNLP_PINNED_INT8_MODEL_SHA256`, and a fresh controller-selected host process.
+These definitions remain unrun and do not qualify model-store integration or
+full resident lifecycle behavior by themselves.
 Rust compilation/tests, controller DSR, real-model runs and performance
 measurements were not executed in the implementation session.
 

@@ -12,7 +12,7 @@
 //! distinct batch/prefill buffers retain their own bounded allocations. This
 //! is not a whole-engine allocation, performance, or process-RSS claim.
 
-use std::{error::Error, fmt, path::Path, sync::Mutex};
+use std::{error::Error, fmt, fs::File, path::Path, sync::Mutex};
 use serde::{Deserialize, Serialize};
 use super::{
     artifact_bridge::{ArtifactBridgeError, ArtifactIdentity, ArtifactLoadBudget, ArtifactLoadReceipt,
@@ -135,6 +135,7 @@ impl From<StrictInt8Error> for CurrentCandidateInt8Error {
 pub struct CurrentCandidateInt8Model {
     tokenizer: EmbeddedTokenizer,
     loaded: LoadedArtifactWeights,
+    expected_file_sha256: Option<[u8; 32]>,
 }
 impl CurrentCandidateInt8Model {
     /// Stream the current internal fnlpq candidate into typed model weights.
@@ -169,8 +170,28 @@ impl CurrentCandidateInt8Model {
         Self::from_checked_source_with_checkpoint(source, budget, stage_line, checkpoint)
     }
 
+    /// Load one caller-owned file against its independently retained raw
+    /// SHA-256, under the same control used for materialization. No path is
+    /// opened and no model cache is consulted. The caller owns backing-file
+    /// immutability until the materialized model is returned.
+    pub fn from_pinned_file_with_checkpoint<F>(
+        file: File,
+        expected_file_sha256: [u8; 32],
+        budget: ArtifactLoadBudget,
+        stage_line: F,
+        mut checkpoint: impl FnMut() -> Option<DecodeCancellationKind>,
+    ) -> Result<Self, CurrentCandidateInt8Error>
+    where F: FnMut(&str),
+    {
+        let source = CurrentCandidateArtifactSource::from_pinned_file_with_checkpoint(
+            file, expected_file_sha256, &mut checkpoint,
+        )?;
+        Self::from_checked_source_with_checkpoint(source, budget, stage_line, checkpoint)
+    }
+
     /// Consume the exact source whose metadata the caller already inspected.
-    /// Authentication is not repeated and no pathname is reopened. Tokenizer
+    /// No pathname is reopened. A caller-supplied file pin is checked again at
+    /// materialization boundaries. Tokenizer
     /// binding, the frozen tensor census, payload lengths and row sums still
     /// pass before a model is returned. The caller keeps the backing file
     /// stable through completion, as required by the candidate range reader.
@@ -186,21 +207,28 @@ impl CurrentCandidateInt8Model {
         if let Some(cause) = checkpoint() {
             return Err(ArtifactBridgeError::Cancelled(cause).into());
         }
-        let tokenizer = EmbeddedTokenizer::pinned()?;
-        if source.tokenizer_model_sha256_with_checkpoint(&mut checkpoint)? != tokenizer.sha256() {
-            return Err(CurrentCandidateInt8Error::TokenizerMismatch("tokenizer.model"));
+        let result = (|| {
+            let tokenizer = EmbeddedTokenizer::pinned()?;
+            if source.tokenizer_model_sha256_with_checkpoint(&mut checkpoint)? != tokenizer.sha256() {
+                return Err(CurrentCandidateInt8Error::TokenizerMismatch("tokenizer.model"));
+            }
+            if source.tokenizer_config_sha256_with_checkpoint(&mut checkpoint)? != tokenizer.tokenizer_config_sha256() {
+                return Err(CurrentCandidateInt8Error::TokenizerMismatch("tokenizer_config.json"));
+            }
+            let loaded = source.materialize_nanbeige42_with_checkpoint(budget, stage_line, &mut checkpoint)?;
+            Ok(Self { tokenizer, loaded, expected_file_sha256: source.expected_file_sha256() })
+        })();
+        if matches!(&result, Err(CurrentCandidateInt8Error::Artifact(ArtifactBridgeError::Cancelled(_)))) {
+            return result;
         }
-        if source.tokenizer_config_sha256_with_checkpoint(&mut checkpoint)? != tokenizer.tokenizer_config_sha256() {
-            return Err(CurrentCandidateInt8Error::TokenizerMismatch("tokenizer_config.json"));
-        }
-        let loaded = source.materialize_nanbeige42_with_checkpoint(budget, stage_line, &mut checkpoint)?;
         if let Some(cause) = checkpoint() {
             return Err(ArtifactBridgeError::Cancelled(cause).into());
         }
-        Ok(Self { tokenizer, loaded })
+        result
     }
 
     pub fn artifact_identity(&self) -> &ArtifactIdentity { self.loaded.weights.identity() }
+    pub fn expected_file_sha256(&self) -> Option<[u8; 32]> { self.expected_file_sha256 }
     pub fn load_receipt(&self) -> ArtifactLoadReceipt { self.loaded.receipt }
     pub fn tokenizer(&self) -> &EmbeddedTokenizer { &self.tokenizer }
 

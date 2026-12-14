@@ -5,8 +5,58 @@ use crate::execution_identity::{NumericsProfile, ThinkingMode, ToolMode};
 fn checked_artifact_ownership_can_cross_the_existing_blocking_boundary() {
     fn send<T: Send + 'static>() {}
     send::<CurrentCandidateArtifactSource>();
+    send::<std::fs::File>();
+    send::<ResidentInt8>();
     let _path = NlpEngine::load_current_candidate_int8;
     let _checked = NlpEngine::load_checked_current_candidate_int8;
+    let _pinned = NlpEngine::load_pinned_candidate_int8;
+}
+
+#[test]
+#[ignore = "controller-only pinned real INT8 artifact and fresh host process; no lifecycle claim until executed"]
+fn pinned_resident_clones_share_charge_and_keep_host_alive_until_the_last_drop() {
+    use crate::{LeakResponsePolicy, ResourceHostConfig, RuntimePreset,
+        native_engine::artifact_bridge::pinned_candidate_load_checkpoints};
+    let file = std::fs::File::open(std::env::var_os("FNLP_PINNED_INT8_MODEL")
+        .expect("caller-approved current-candidate file required")).unwrap();
+    let pin = Sha256Digest::from_hex(&std::env::var("FNLP_PINNED_INT8_MODEL_SHA256")
+        .expect("independently supplied raw file pin required")).unwrap().into_bytes();
+    let checkpoints = pinned_candidate_load_checkpoints(file.metadata().unwrap().len()).unwrap();
+    let host = NlpEngine::builder().resource_config(ResourceHostConfig {
+        runtime_preset: RuntimePreset::CurrentThread, runtime_workers: 1,
+        max_blocking_coordinators: 1, scoped_cpu_children_per_coordinator: 0,
+        helper_threads: 0, thread_ceiling: 2, memory_ceiling_bytes: 16_u64 << 30,
+        leak_response_policy: LeakResponsePolicy::PanicInLabOrCi,
+    }).build().unwrap();
+    let resources = Arc::clone(host.resources());
+    assert_eq!(resources.memory_snapshot().committed_bytes, 0);
+    let initial_leases = resources.active_lease_count();
+    let model = host.load_pinned_candidate_int8(file, pin, LoadLimits {
+        artifact: ArtifactLoadBudget::streaming_only(6_u64 << 30, 64 << 10),
+        tokenizer_and_metadata_bytes: 128 << 20, allocator_reserve_bytes: 64 << 20,
+        run: RunLimits { max_elapsed: Duration::from_secs(1800),
+            max_checkpoints: checkpoints, cleanup_reserve_bytes: 65536 },
+    }, CancellationToken::default()).unwrap();
+    assert_eq!(model.expected_file_sha256(), Some(pin));
+    let committed = resources.memory_snapshot().committed_bytes;
+    assert_eq!(committed, (6_u64 << 30) + (128 << 20) + (64 << 20));
+    let shared = model.clone();
+    assert!(Arc::ptr_eq(&model.inner, &shared.inner));
+    assert!(Arc::ptr_eq(shared.resources(), &resources));
+    assert_eq!(shared.expected_file_sha256(), Some(pin));
+    assert_eq!(resources.memory_snapshot().committed_bytes, committed);
+    assert_eq!(resources.active_lease_count(), initial_leases + 1);
+    drop(model);
+    drop(host);
+    assert_eq!(shared.resources().memory_snapshot().committed_bytes, committed);
+    assert_eq!(shared.resources().active_lease_count(), 1);
+    assert_eq!(shared.expected_file_sha256(), Some(pin));
+    drop(shared);
+    let memory = resources.memory_snapshot();
+    assert_eq!(memory.committed_bytes, 0); assert_eq!(memory.reserved_bytes, 0);
+    assert_eq!(memory.outstanding_obligations, 0); assert_eq!(memory.recorded_leaks, 0);
+    assert_eq!(resources.active_lease_count(), 0);
+    assert_eq!(resources.outstanding_closure_snapshot().active_closures, 0);
 }
 
 #[test]

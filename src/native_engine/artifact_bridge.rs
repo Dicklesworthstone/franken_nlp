@@ -62,6 +62,14 @@ pub fn current_candidate_load_checkpoints(file_bytes: u64) -> Result<u64, Artifa
         + MAX_ENTRIES as u64 * 32 + 1024)
 }
 
+/// Complete candidate-load allowance when the caller supplies a raw file pin.
+/// Adds three bounded whole-file scans: construction, pre-materialization and
+/// completion. The same nonrenewable control covers all three scans.
+pub fn pinned_candidate_load_checkpoints(file_bytes: u64) -> Result<u64, ArtifactBridgeError> {
+    Ok(current_candidate_load_checkpoints(file_bytes)?
+        + file_bytes.div_ceil(FILE_SOURCE_CHUNK_BYTES as u64) * 6 + 16)
+}
+
 /// Maximum bytes the bounded forensic census may read from a real artifact.
 ///
 /// This is a metadata-I/O cap, not a resident-set measurement or a production
@@ -142,7 +150,7 @@ pub struct ArtifactIdentity {
     pub logical_model_sha256: String,
 }
 
-/// A synthetic checked source that can expose only bounded portions of one tensor mapping.
+/// A checked source that can expose only bounded portions of one tensor mapping.
 ///
 /// Implementations are responsible for validating the envelope before they
 /// expose bytes.  The bridge verifies that every callback contributes exactly
@@ -157,9 +165,18 @@ pub trait CheckedArtifactSource {
 
     /// Bytes already resident solely because of the source representation.
     ///
-    /// A future ratified file-backed implementation reports zero.  No current
-    /// `.fnlpq` reader implements this interface.
+    /// The current candidate file source reports zero; it does not retain a
+    /// whole-artifact buffer while materializing weights.
     fn resident_envelope_bytes(&self) -> u64;
+
+    /// Recheck external byte authority before allocating weights and before
+    /// reporting completed materialization. Immutable synthetic sources have
+    /// no external file pin. A file-backed implementation must preserve the
+    /// caller's checkpoint state throughout any verification it performs.
+    fn verify_materialization_boundary(
+        &self,
+        _checkpoint: &mut dyn FnMut() -> Option<DecodeCancellationKind>,
+    ) -> Result<(), ArtifactBridgeError> { Ok(()) }
 
     /// Visit one mapping in bounded chunks after the envelope is checked.
     fn stream_mapping(
@@ -323,6 +340,9 @@ impl ArtifactLoadReceipt {
 pub enum ArtifactBridgeError {
     /// A caller-owned request checkpoint stopped bounded artifact work.
     Cancelled(DecodeCancellationKind),
+    /// The held artifact bytes differ from the independently supplied raw
+    /// SHA-256. This is distinct from the envelope's framed file identity.
+    FileDigest { expected: [u8; 32], observed: [u8; 32] },
     /// The artifact did not identify the only supported model.
     ModelId { observed: String },
     /// Current OQ-31 schema and artifact-activation authority is unresolved.
@@ -351,6 +371,7 @@ impl fmt::Display for ArtifactBridgeError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Cancelled(cause) => write!(formatter, "artifact engine load cancelled: {cause:?}"),
+            Self::FileDigest { .. } => formatter.write_str("artifact engine file differs from the caller's SHA-256 pin"),
             Self::ModelId { observed } => {
                 write!(
                     formatter,
@@ -420,6 +441,21 @@ fn artifact_read_error(tensor: &str, error: FnlpqReadError) -> ArtifactBridgeErr
             detail: error.to_string(),
         },
     }
+}
+
+fn finish_artifact_read<T>(
+    result: Result<T, FnlpqReadError>,
+    subject: &str,
+    checkpoint: &mut dyn FnMut() -> Option<DecodeCancellationKind>,
+) -> Result<T, ArtifactBridgeError> {
+    // Once the reader observes cancellation, do not poll again and overwrite
+    // its original cause. Otherwise observe cancellation that arrived during
+    // a synchronous filesystem failure before returning that failure.
+    if let Err(FnlpqReadError::Cancelled(cause)) = &result {
+        return Err(ArtifactBridgeError::Cancelled(*cause));
+    }
+    load_checkpoint(checkpoint)?;
+    result.map_err(|error| artifact_read_error(subject, error))
 }
 
 /// The result of one checked materialization pass.
@@ -875,6 +911,7 @@ pub struct CurrentCandidateArtifactSource {
     reader: FnlpqRangeReader,
     identity: ArtifactIdentity,
     tensors: Vec<ArtifactTensorDescriptor>,
+    expected_file_sha256: Option<[u8; 32]>,
 }
 
 impl CurrentCandidateArtifactSource {
@@ -893,6 +930,34 @@ impl CurrentCandidateArtifactSource {
     ) -> Result<Self, ArtifactBridgeError> {
         let reader = FnlpqRangeReader::open_with_checkpoint(path, &mut checkpoint)
             .map_err(|error| artifact_read_error("<artifact>", error))?;
+        Self::from_reader(reader, None, &mut checkpoint)
+    }
+
+    /// Authenticate an independently pinned, caller-owned artifact descriptor.
+    /// All access is read-only and no pathname, ambient model store or network
+    /// fallback is consulted. Keep the backing file immutable until loading
+    /// finishes, and do not use a cloned descriptor with a shared cursor during
+    /// the call. The pin proves exact bytes under the current candidate format;
+    /// publisher authentication and artifact activation remain separate.
+    pub fn from_pinned_file_with_checkpoint(
+        file: File,
+        expected_file_sha256: [u8; 32],
+        mut checkpoint: impl FnMut() -> Option<DecodeCancellationKind>,
+    ) -> Result<Self, ArtifactBridgeError> {
+        let reader = FnlpqRangeReader::from_file_with_checkpoint(file, &mut checkpoint);
+        let reader = finish_artifact_read(reader, "<artifact>", &mut checkpoint)?;
+        Self::from_reader(reader, Some(expected_file_sha256), &mut checkpoint)
+    }
+
+    /// Present only when the caller supplied a raw whole-file identity. This
+    /// never invents external authentication for the ordinary path constructor.
+    pub fn expected_file_sha256(&self) -> Option<[u8; 32]> { self.expected_file_sha256 }
+
+    fn from_reader(
+        reader: FnlpqRangeReader,
+        expected_file_sha256: Option<[u8; 32]>,
+        mut checkpoint: impl FnMut() -> Option<DecodeCancellationKind>,
+    ) -> Result<Self, ArtifactBridgeError> {
         load_checkpoint(&mut checkpoint)?;
         let identity = ArtifactIdentity {
             model_id: reader.model_id().to_owned(),
@@ -921,7 +986,9 @@ impl CurrentCandidateArtifactSource {
             });
         }
         load_checkpoint(&mut checkpoint)?;
-        Ok(Self { reader, identity, tensors })
+        let source = Self { reader, identity, tensors, expected_file_sha256 };
+        source.verify_materialization_boundary(&mut checkpoint)?;
+        Ok(source)
     }
 
     /// Raw embedded tokenizer.model identity from this already-preflighted
@@ -1013,6 +1080,18 @@ impl CheckedArtifactSource for CurrentCandidateArtifactSource {
     fn identity(&self) -> &ArtifactIdentity { &self.identity }
     fn tensors(&self) -> &[ArtifactTensorDescriptor] { &self.tensors }
     fn resident_envelope_bytes(&self) -> u64 { 0 }
+
+    fn verify_materialization_boundary(
+        &self,
+        checkpoint: &mut dyn FnMut() -> Option<DecodeCancellationKind>,
+    ) -> Result<(), ArtifactBridgeError> {
+        let Some(expected) = self.expected_file_sha256 else { return Ok(()); };
+        let observed = self.reader.file_digests_with_checkpoint(&mut *checkpoint);
+        let observed = finish_artifact_read(observed, "<artifact-file-pin>", checkpoint)?
+            .fnlpq_file_sha256;
+        if observed != expected { return Err(ArtifactBridgeError::FileDigest { expected, observed }); }
+        Ok(())
+    }
 
     fn stream_mapping(
         &self,
@@ -1198,6 +1277,7 @@ where
     F: FnMut(&str),
 {
     load_checkpoint(checkpoint)?;
+    source.verify_materialization_boundary(checkpoint)?;
     let resident_envelope_bytes = source.resident_envelope_bytes();
     if resident_envelope_bytes > budget.max_resident_envelope_bytes {
         return Err(ArtifactBridgeError::Memory {
@@ -1275,6 +1355,7 @@ where
         ));
     }
     load_checkpoint(checkpoint)?;
+    source.verify_materialization_boundary(checkpoint)?;
     let receipt = ArtifactLoadReceipt {
         declared_mapping_bytes: weight_bytes,
         largest_stream_chunk_bytes,

@@ -337,6 +337,9 @@ struct ResidentModel {
 pub struct ResidentInt8 { inner: Arc<ResidentModel> }
 impl ResidentInt8 {
     pub fn artifact_identity(&self) -> &ArtifactIdentity { self.inner.loaded.value.artifact_identity() }
+    /// Independently supplied raw file identity, shared with the immutable
+    /// weights and their one process-ledger charge across every clone.
+    pub fn expected_file_sha256(&self) -> Option<[u8; 32]> { self.inner.loaded.value.expected_file_sha256() }
     pub fn resources(&self) -> &Arc<EngineResources> { self.inner.lease.resources() }
 }
 
@@ -359,9 +362,24 @@ impl NlpEngine {
         })
     }
 
-    /// Materialize a caller-authenticated candidate through the same admitted
-    /// blocking path. The source owns its checked file descriptor; neither
-    /// metadata planning nor this transfer causes a second full-file preflight.
+    /// Admit and load an independently pinned file from a caller-owned model
+    /// store. All descriptor reads, pin checks and tensor materialization run
+    /// inside the owned blocking invocation after process memory admission.
+    /// The caller keeps the backing file immutable until this call returns.
+    /// Refusal never falls back to a path, ambient cache or network source.
+    pub fn load_pinned_candidate_int8(&self, file: std::fs::File, expected_file_sha256: [u8; 32],
+        limits: LoadLimits, cancellation: CancellationToken) -> Result<ResidentInt8, HostedError> {
+        self.load_candidate_int8(limits, cancellation, move |control| {
+            CurrentCandidateInt8Model::from_pinned_file_with_checkpoint(file, expected_file_sha256,
+                limits.artifact, |_| {},
+                || crate::native_engine::decode::DecodeStepControl::checkpoint(control, 0))
+        })
+    }
+
+    /// Materialize a caller-inspected candidate through the same admitted
+    /// blocking path. Its retained descriptor is not reopened, and metadata
+    /// preflight is not repeated. An independently supplied file pin is still
+    /// rechecked at both tensor-materialization boundaries.
     /// Caller-owned preparation memory must cover the source until transfer.
     pub fn load_checked_current_candidate_int8(&self, source: CurrentCandidateArtifactSource,
         limits: LoadLimits, cancellation: CancellationToken) -> Result<ResidentInt8, HostedError> {

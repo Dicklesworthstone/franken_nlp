@@ -1,10 +1,14 @@
 //! Actual process host + blocking pool; no model weights and no fake inference.
 #![cfg(feature = "asupersync-runtime")]
-use std::{path::PathBuf, sync::{Mutex, OnceLock}, time::Duration};
+use std::{io::{Seek, SeekFrom}, path::PathBuf, sync::{Mutex, OnceLock}, time::Duration};
 use franken_nlp::{NlpEngine, ResourceHostConfig, RuntimePreset, LeakResponsePolicy,
     hosted::{HostedError, LoadLimits, RunLimits, CancellationToken},
     native_engine::{artifact_bridge::{ArtifactBridgeError, ArtifactLoadBudget},
         decode::DecodeCancellationKind, strict_int8::CurrentCandidateInt8Error}};
+
+#[path = "support/pinned_artifact.rs"]
+mod pinned_artifact;
+use pinned_artifact::PinnedArtifact;
 
 static SERIAL: Mutex<()> = Mutex::new(());
 static ENGINE: OnceLock<NlpEngine> = OnceLock::new();
@@ -50,6 +54,86 @@ fn caller_cancellation_before_launch_never_falls_through_to_file_loading() {
     match error { HostedError::Stopped { stop, task_error } => {
         assert_eq!(stop.kind, DecodeCancellationKind::User); assert!(task_error.is_none());
     }, other => panic!("wrong failure category: {other}") }
+    assert_drained(engine);
+}
+
+#[test]
+fn pinned_file_admission_refusal_never_scans_the_caller_descriptor() {
+    let _serial = SERIAL.lock().unwrap(); let engine = engine();
+    let fixture = PinnedArtifact::new();
+    let mut observer = fixture.read_only();
+    observer.seek(SeekFrom::Start(3)).unwrap();
+    let mut denied = limits();
+    denied.artifact.max_weight_bytes = engine.resources().config().memory_ceiling_bytes;
+    let error = engine.load_pinned_candidate_int8(observer.try_clone().unwrap(),
+        fixture.sha256, denied, CancellationToken::default()).err().unwrap();
+    assert!(matches!(error, HostedError::Reservation(_)));
+    assert_eq!(observer.stream_position().unwrap(), 3,
+        "even preflight must wait for the process memory admission");
+    assert_drained(engine);
+    let _entry = engine.enter_sync_call().unwrap();
+    let error = engine.load_pinned_candidate_int8(observer.try_clone().unwrap(),
+        fixture.sha256, limits(), CancellationToken::default()).err().unwrap();
+    assert!(matches!(error, HostedError::Reentrant));
+    assert_eq!(observer.stream_position().unwrap(), 3);
+    assert_drained(engine);
+}
+
+#[test]
+fn every_pinned_file_pre_cancellation_preserves_its_cause_without_reading() {
+    use DecodeCancellationKind::*;
+    let _serial = SERIAL.lock().unwrap(); let engine = engine();
+    let fixture = PinnedArtifact::new();
+    let mut observer = fixture.read_only();
+    observer.seek(SeekFrom::Start(3)).unwrap();
+    for cause in [User, Timeout, Deadline, PollQuota, CostBudget, FailFast, RaceLost,
+        ParentCancelled, ResourceUnavailable, Shutdown, LinkedExit] {
+        let stop = CancellationToken::default(); stop.cancel(cause); stop.cancel(Shutdown);
+        let error = engine.load_pinned_candidate_int8(observer.try_clone().unwrap(),
+            fixture.sha256, limits(), stop).err().unwrap();
+        match error {
+            HostedError::Stopped { stop, task_error } => {
+                assert_eq!(stop.kind, cause); assert!(task_error.is_none());
+            }
+            other => panic!("wrong pinned-file cancellation category: {other}"),
+        }
+        assert_eq!(observer.stream_position().unwrap(), 3);
+        assert_drained(engine);
+    }
+}
+
+#[test]
+fn wrong_file_pin_runs_in_the_host_and_drains_all_model_claims() {
+    let _serial = SERIAL.lock().unwrap(); let engine = engine();
+    let fixture = PinnedArtifact::new();
+    let mut expected = fixture.sha256; expected[0] ^= 1;
+    let mut bound = limits();
+    bound.run.max_checkpoints = franken_nlp::native_engine::artifact_bridge::
+        pinned_candidate_load_checkpoints(fixture.file_bytes).unwrap();
+    let error = engine.load_pinned_candidate_int8(fixture.read_only(), expected,
+        bound, CancellationToken::default()).err().unwrap();
+    assert!(matches!(error, HostedError::Model(CurrentCandidateInt8Error::Artifact(
+        ArtifactBridgeError::FileDigest { expected: pin, observed }))
+        if pin == expected && observed == fixture.sha256));
+    assert_drained(engine);
+}
+
+#[test]
+fn pinned_file_checkpoint_budget_is_shared_with_dispatch_and_retained_on_failure() {
+    let _serial = SERIAL.lock().unwrap(); let engine = engine();
+    let fixture = PinnedArtifact::new();
+    let mut bound = limits(); bound.run.max_checkpoints = 2;
+    let error = engine.load_pinned_candidate_int8(fixture.read_only(), fixture.sha256,
+        bound, CancellationToken::default()).err().unwrap();
+    match error {
+        HostedError::Stopped { stop, task_error } => {
+            assert_eq!(stop.kind, DecodeCancellationKind::PollQuota);
+            assert!(matches!(task_error.as_deref(),
+                Some(HostedError::Model(CurrentCandidateInt8Error::Artifact(
+                    ArtifactBridgeError::Cancelled(DecodeCancellationKind::PollQuota))))));
+        }
+        other => panic!("pinned loading reset the original allowance: {other}"),
+    }
     assert_drained(engine);
 }
 

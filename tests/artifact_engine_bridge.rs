@@ -8,7 +8,7 @@ use franken_nlp::native_engine::{
         ArtifactBridgeError, ArtifactIdentity, ArtifactLoadBudget, ArtifactTensorContract,
         ArtifactTensorDescriptor, CheckedArtifactSource, FORENSIC_METADATA_READ_CAP, TensorMapping,
         TensorMappingLengths, CurrentCandidateArtifactSource, current_candidate_load_checkpoints, load_nanbeige42,
-        load_synthetic_with_contract, load_synthetic_with_contract_with_checkpoint,
+        load_synthetic_with_contract, load_synthetic_with_contract_with_checkpoint, pinned_candidate_load_checkpoints,
         scan_current_80_byte_forensic_census,
     },
     decode::{DecodeCancellationKind, DecodeStepControl},
@@ -18,6 +18,10 @@ use franken_nlp::native_engine::{
     quant_algebra::MAX_MODEL_K,
     tensor::Bf16,
 };
+
+#[path = "support/pinned_artifact.rs"]
+mod pinned_artifact;
+use pinned_artifact::PinnedArtifact;
 
 #[derive(Clone, Debug)]
 struct StreamingFixture {
@@ -42,11 +46,161 @@ fn candidate_loading_quote_covers_multigigabyte_streams_and_rejects_invalid_leng
         // CPU work, rather than one poll for each tensor or a native-step cap.
         assert!(checkpoints > bytes.div_ceil(64 * 1024) * 6);
         assert!(checkpoints < 20_000_000);
+        assert_eq!(pinned_candidate_load_checkpoints(bytes).unwrap(),
+            checkpoints + bytes.div_ceil(64 * 1024) * 6 + 16);
         previous = checkpoints;
     }
     for invalid in [0, 64 * gib + 1, u64::MAX] {
         assert!(current_candidate_load_checkpoints(invalid).is_err());
+        assert!(pinned_candidate_load_checkpoints(invalid).is_err());
     }
+}
+
+#[test]
+fn read_only_pinned_descriptor_materializes_exact_bytes_without_claiming_path_authentication() {
+    let fixture = PinnedArtifact::new();
+    let unpinned = CurrentCandidateArtifactSource::open(&fixture.path).unwrap();
+    assert_eq!(unpinned.expected_file_sha256(), None);
+    let source = CurrentCandidateArtifactSource::from_pinned_file_with_checkpoint(
+        fixture.read_only(), fixture.sha256, || None,
+    ).unwrap();
+    assert_eq!(source.expected_file_sha256(), Some(fixture.sha256));
+    assert_eq!(source.file_bytes(), fixture.file_bytes);
+    assert_eq!(source.resident_envelope_bytes(), 0);
+    let loaded = load_synthetic_with_contract(&source,
+        ArtifactLoadBudget::streaming_only(28, 64 * 1024), &contracts(), |_| {}).unwrap();
+    let mut expected = StreamingFixture::expected();
+    expected.identity = source.identity().clone();
+    expected.chunk_bytes = 64 * 1024;
+    assert_eq!(loaded, load_synthetic_with_contract(&expected,
+        ArtifactLoadBudget::streaming_only(28, 64 * 1024), &contracts(), |_| {}).unwrap());
+}
+
+#[test]
+fn wrong_raw_or_framed_file_pin_refuses_before_model_materialization() {
+    use franken_nlp::native_engine::strict_int8::{CurrentCandidateInt8Error, CurrentCandidateInt8Model};
+    let fixture = PinnedArtifact::new();
+    assert_ne!(fixture.sha256, fixture.framed_sha256);
+    let mut changed = fixture.sha256;
+    changed[0] ^= 1;
+    for expected in [changed, fixture.framed_sha256] {
+        let error = CurrentCandidateArtifactSource::from_pinned_file_with_checkpoint(
+            fixture.read_only(), expected, || None,
+        ).err().unwrap();
+        assert_eq!(error, ArtifactBridgeError::FileDigest { expected, observed: fixture.sha256 });
+        let error = CurrentCandidateInt8Model::from_pinned_file_with_checkpoint(
+            fixture.read_only(), expected, ArtifactLoadBudget::streaming_only(28, 64 * 1024),
+            |_| panic!("wrong pin must precede tokenizer/census/materialization"), || None,
+        ).err().unwrap();
+        assert!(matches!(error, CurrentCandidateInt8Error::Artifact(
+            ArtifactBridgeError::FileDigest { expected: pin, observed })
+            if pin == expected && observed == fixture.sha256));
+    }
+}
+
+#[test]
+fn same_size_mutation_after_admission_is_rejected_before_weight_allocation() {
+    let fixture = PinnedArtifact::new();
+    let source = CurrentCandidateArtifactSource::from_pinned_file_with_checkpoint(
+        fixture.read_only(), fixture.sha256, || None,
+    ).unwrap();
+    fixture.change_payload_without_resizing();
+    let error = load_synthetic_with_contract(&source,
+        ArtifactLoadBudget::streaming_only(28, 64 * 1024), &contracts(),
+        |_| panic!("changed file must fail before the materialization census"),
+    ).unwrap_err();
+    assert!(matches!(error, ArtifactBridgeError::FileDigest { expected, observed }
+        if expected == fixture.sha256 && observed != expected));
+}
+
+#[test]
+fn same_size_mutation_during_materialization_never_reports_load_completion() {
+    let fixture = PinnedArtifact::new();
+    let source = CurrentCandidateArtifactSource::from_pinned_file_with_checkpoint(
+        fixture.read_only(), fixture.sha256, || None,
+    ).unwrap();
+    let mut lines = Vec::new();
+    let error = load_synthetic_with_contract(&source,
+        ArtifactLoadBudget::streaming_only(28, 64 * 1024), &contracts(), |line| {
+            lines.push(line.to_owned());
+            if line.contains("STAGE=tensor") && line.contains("route=layer.0.attn.q") {
+                fixture.change_payload_without_resizing();
+            }
+        },
+    ).unwrap_err();
+    assert!(matches!(error, ArtifactBridgeError::FileDigest { expected, observed }
+        if expected == fixture.sha256 && observed != expected));
+    assert_eq!(lines.iter().filter(|line| line.contains("STAGE=tensor")).count(), 2);
+    assert!(!lines.iter().any(|line| line.contains("STAGE=complete")));
+}
+
+fn cancellation_causes() -> [DecodeCancellationKind; 11] {
+    use DecodeCancellationKind::*;
+    [User, Timeout, Deadline, PollQuota, CostBudget, FailFast, RaceLost,
+        ParentCancelled, ResourceUnavailable, Shutdown, LinkedExit]
+}
+
+#[test]
+fn file_pin_verification_keeps_the_first_cause_and_never_replenishes_control() {
+    let fixture = PinnedArtifact::new();
+    let source = CurrentCandidateArtifactSource::from_pinned_file_with_checkpoint(
+        fixture.read_only(), fixture.sha256, || None,
+    ).unwrap();
+    for cause in cancellation_causes() {
+        let mut polls = 0;
+        let error = source.verify_materialization_boundary(&mut || {
+            polls += 1;
+            match polls { 1 => None, 2 => Some(cause), _ => Some(DecodeCancellationKind::Shutdown) }
+        }).unwrap_err();
+        assert_eq!(error, ArtifactBridgeError::Cancelled(cause));
+        assert_eq!(polls, 2, "an observed cancellation must not be repolled or replaced");
+    }
+}
+
+#[test]
+fn cancellation_arriving_during_failed_file_io_wins_over_the_io_error() {
+    for cause in cancellation_causes() {
+        let fixture = PinnedArtifact::new();
+        let source = CurrentCandidateArtifactSource::from_pinned_file_with_checkpoint(
+            fixture.read_only(), fixture.sha256, || None,
+        ).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&fixture.path).unwrap().set_len(0).unwrap();
+        let mut polls = 0;
+        let error = source.verify_materialization_boundary(&mut || {
+            polls += 1;
+            (polls == 3).then_some(cause)
+        }).unwrap_err();
+        assert_eq!(error, ArtifactBridgeError::Cancelled(cause));
+        assert_eq!(polls, 3, "the failure boundary spends the original next checkpoint");
+        let mut polls = 0;
+        let error = CurrentCandidateArtifactSource::from_pinned_file_with_checkpoint(
+            fixture.read_only(), fixture.sha256, || {
+                polls += 1;
+                (polls == 2).then_some(cause)
+            },
+        ).err().unwrap();
+        assert_eq!(error, ArtifactBridgeError::Cancelled(cause));
+        assert_eq!(polls, 2);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn pathname_replacement_cannot_redirect_the_retained_read_only_descriptor() {
+    let original = PinnedArtifact::new();
+    let held = original.read_only();
+    let replacement = PinnedArtifact::new();
+    replacement.change_payload_without_resizing();
+    std::fs::rename(&replacement.path, &original.path).unwrap();
+    let source = CurrentCandidateArtifactSource::from_pinned_file_with_checkpoint(
+        held, original.sha256, || None,
+    ).unwrap();
+    let loaded = load_synthetic_with_contract(&source,
+        ArtifactLoadBudget::streaming_only(28, 64 * 1024), &contracts(), |_| {}).unwrap();
+    assert_eq!(loaded.receipt.declared_mapping_bytes, 28);
+    assert_eq!(source.expected_file_sha256(), Some(original.sha256));
+    assert!(CurrentCandidateArtifactSource::open(&original.path).is_err(),
+        "the pathname now names different invalid bytes, but the held file still loads");
 }
 
 impl StreamingFixture {
