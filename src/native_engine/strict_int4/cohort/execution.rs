@@ -2,17 +2,18 @@
 use super::*;
 use crate::native_engine::{layer::NANBEIGE_Q_PROJECTION_SIZE as Q, looprun::GroupLayerExecutor};
 
-pub(super) struct Executor<'a, C> {
+pub(super) struct Executor<'a, 'executor, C> {
     pub(super) final_norm: &'a [Bf16], pub(super) rope: &'a RopeTablesF32,
     pub(super) sequences: &'a mut [Sequence], pub(super) activations: &'a mut [ActivationBuffer],
     pub(super) normalized: &'a mut [Bf16], pub(super) attention: &'a mut [f32],
     pub(super) projected: &'a mut prefill::PrefillProjectionWorkspace,
+    pub(super) projection: &'a mut Option<&'executor mut (dyn Int4ProjectionExecutor + 'executor)>,
     pub(super) unpack: &'a mut [i8], pub(super) kernel: PackedInt4Kernel,
     pub(super) steps: &'a [Int4CohortToken], pub(super) positions: &'a [usize],
     pub(super) ledger: &'a mut ProjectionLedger, pub(super) control: &'a mut C,
     pub(super) completed: usize, pub(super) norms: usize,
 }
-impl<C: DecodeStepControl> GroupLayerExecutor<Int4Layer> for Executor<'_, C> {
+impl<C: DecodeStepControl> GroupLayerExecutor<Int4Layer> for Executor<'_, '_, C> {
     type HiddenGroup = Vec<Vec<Bf16>>;
     type Error = StrictInt4Error;
     fn layer_group(&mut self, binding: &LayerBinding<'_, Int4Layer>, hidden: &mut Self::HiddenGroup)
@@ -21,25 +22,33 @@ impl<C: DecodeStepControl> GroupLayerExecutor<Int4Layer> for Executor<'_, C> {
             || binding.kv_slot() != self.completed || hidden.len() != self.steps.len()
             || hidden.iter().any(|row| row.len() != H) { return Err(StrictInt4Error::Boundary); }
         let layer = binding.weights();
+        let operation = |kind| Int4ProjectionOp::Layer { layer: binding.layer_index(), kind };
         let rails = self.projected.active(self.steps.len())?;
         encode_norms(hidden, &layer.norm1, self.activations, self.normalized, self.control)?;
-        project_group(&layer.q, self.kernel, self.activations, rails.query, self.unpack, self.ledger, self.control)?;
-        project_group(&layer.k, self.kernel, self.activations, rails.key, self.unpack, self.ledger, self.control)?;
-        project_group(&layer.v, self.kernel, self.activations, rails.value, self.unpack, self.ledger, self.control)?;
+        project_group(self.projection, operation(Int4ProjectionKind::Query), &layer.q,
+            self.kernel, self.activations, rails.query, self.unpack, self.ledger, self.control)?;
+        project_group(self.projection, operation(Int4ProjectionKind::Key), &layer.k,
+            self.kernel, self.activations, rails.key, self.unpack, self.ledger, self.control)?;
+        project_group(self.projection, operation(Int4ProjectionKind::Value), &layer.v,
+            self.kernel, self.activations, rails.value, self.unpack, self.ledger, self.control)?;
         attend_sequences(rails.query, rails.key, rails.value, self.steps, self.positions,
             binding.kv_slot(), self.rope, self.sequences, self.attention, self.control)?;
         for (input, row) in self.activations.iter_mut().zip(rails.query.chunks_exact(Q)) { input.encode_bf16(row)?; }
-        project_group(&layer.o, self.kernel, self.activations, rails.update, self.unpack, self.ledger, self.control)?;
+        project_group(self.projection, operation(Int4ProjectionKind::AttentionOutput), &layer.o,
+            self.kernel, self.activations, rails.update, self.unpack, self.ledger, self.control)?;
         add_rows(hidden, rails.update, self.control)?;
         encode_norms(hidden, &layer.norm2, self.activations, self.normalized, self.control)?;
-        project_group(&layer.gate, self.kernel, self.activations, rails.gate, self.unpack, self.ledger, self.control)?;
-        project_group(&layer.up, self.kernel, self.activations, rails.up, self.unpack, self.ledger, self.control)?;
+        project_group(self.projection, operation(Int4ProjectionKind::Gate), &layer.gate,
+            self.kernel, self.activations, rails.gate, self.unpack, self.ledger, self.control)?;
+        project_group(self.projection, operation(Int4ProjectionKind::Up), &layer.up,
+            self.kernel, self.activations, rails.up, self.unpack, self.ledger, self.control)?;
         for ((input, gate), up) in self.activations.iter_mut().zip(rails.gate.chunks_exact_mut(I)).zip(rails.up.chunks_exact(I)) {
             poll(self.control)?;
             swiglu_f32_cast_back_in_place(gate, up).map_err(|_| StrictInt4Error::Primitive)?;
             input.encode_bf16(gate)?;
         }
-        project_group(&layer.down, self.kernel, self.activations, rails.update, self.unpack, self.ledger, self.control)?;
+        project_group(self.projection, operation(Int4ProjectionKind::Down), &layer.down,
+            self.kernel, self.activations, rails.update, self.unpack, self.ledger, self.control)?;
         add_rows(hidden, rails.update, self.control)?;
         self.completed += 1; Ok(())
     }
@@ -54,12 +63,14 @@ impl<C: DecodeStepControl> GroupLayerExecutor<Int4Layer> for Executor<'_, C> {
         self.norms += 1; Ok(())
     }
 }
-fn project_group<C: DecodeStepControl>(matrix: &GroupedInt4Matrix, kernel: PackedInt4Kernel,
+#[allow(clippy::too_many_arguments)]
+fn project_group<'executor, C: DecodeStepControl>(
+    executor: &mut Option<&'executor mut (dyn Int4ProjectionExecutor + 'executor)>,
+    op: Int4ProjectionOp, matrix: &GroupedInt4Matrix, kernel: PackedInt4Kernel,
     activations: &[ActivationBuffer], output: &mut [Bf16], unpack: &mut [i8],
     ledger: &mut ProjectionLedger, control: &mut C) -> Result<(), StrictInt4Error> {
-    matrix.as_linear().with_kernel(kernel).project_batch_bf16_into(activations, LinearRows::All,
-        output, unpack, ledger, control)?;
-    Ok(())
+    projection::project_batch_bf16(executor, op, matrix, activations, LinearRows::All,
+        output, unpack, kernel, ledger, control)
 }
 fn add_rows<C: DecodeStepControl>(hidden: &mut [Vec<Bf16>], update: &[Bf16], control: &mut C)
     -> Result<(), StrictInt4Error> {
@@ -178,6 +189,7 @@ mod workspace_tests {
         let mut executor = Executor { final_norm: &scale, rope: &rope,
             sequences: &mut [], activations: &mut [], normalized: &mut normalized,
             attention: &mut [], projected: &mut projected, unpack: &mut [], kernel: PackedInt4Kernel::scalar(),
+            projection: &mut None,
             steps: &steps, positions: &[], ledger: &mut ledger, control: &mut Control, completed: 0, norms: 0 };
         assert_eq!(executor.final_norm_group(&mut hidden), Err(StrictInt4Error::Boundary));
         assert_eq!(hidden, expected);

@@ -33,6 +33,68 @@ fn track_children(workspace: &mut Workspace) -> Arc<AtomicUsize> {
 }
 
 #[test]
+fn admitted_state_survives_every_real_worker_until_join_on_success_refusal_cancel_and_panic() {
+    struct State { children: Arc<AtomicUsize>, dropped: Arc<AtomicUsize>, expected: usize }
+    impl Drop for State {
+        fn drop(&mut self) {
+            assert_eq!(self.children.load(Ordering::SeqCst), self.expected,
+                "input/native/output admission must outlive every physical worker buffer");
+            self.dropped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    #[derive(Clone, Copy, Debug)]
+    enum Exit { Success, Refusal, Cancellation, WorkerPanic, CoordinatorPanic, DrainCancellation, PreCancelled }
+    for exit in [Exit::Success, Exit::Refusal, Exit::Cancellation, Exit::WorkerPanic,
+        Exit::CoordinatorPanic, Exit::DrainCancellation, Exit::PreCancelled] {
+        for batch_rows in [1, 3] {
+            let (weights, _) = projection_fixture(4); let width = 3;
+            let mut workspace = Workspace::with_batch_rows(width, 4, batch_rows).unwrap();
+            if matches!(exit, Exit::WorkerPanic) { workspace.panic_worker = Some(1); }
+            let token = CancellationToken::default();
+            if matches!(exit, Exit::DrainCancellation) {
+                workspace.cancel_on_exit = Some((token.clone(), DecodeCancellationKind::Deadline));
+            }
+            if matches!(exit, Exit::PreCancelled) { token.cancel(DecodeCancellationKind::Deadline); }
+            let children = track_children(&mut workspace);
+            let dropped = Arc::new(AtomicUsize::new(0));
+            let state = State { children: Arc::clone(&children), dropped: Arc::clone(&dropped), expected: width - 1 };
+            let shared = RunShared::new(limits(100_000), token.clone()).unwrap();
+            let outcome = catch_unwind(AssertUnwindSafe(|| run_scope_with_state(&Cx::for_testing(),
+                &weights, &mut workspace, width, PackedInt4Kernel::scalar(), shared, state,
+                |_, state, control, executor| {
+                    assert!(!matches!(exit, Exit::PreCancelled), "cancelled formation entered native work");
+                    assert_eq!(state.dropped.load(Ordering::SeqCst), 0);
+                    let mut output = vec![Bf16::default(); 3 * batch_rows];
+                    executor.project_batch_bf16_into(Int4ProjectionOp::Head, &batch_inputs(batch_rows),
+                        LinearRows::Selected(&[0, 3, 5]), &mut output, control).map_err(native_error)?;
+                    match exit {
+                        Exit::Refusal => Err(HostedError::Limits("injected owned-state refusal")),
+                        Exit::Cancellation => { token.cancel(DecodeCancellationKind::Deadline); Ok(()) },
+                        Exit::CoordinatorPanic => panic!("injected owned-state coordinator panic"),
+                        _ => Ok(()),
+                    }
+                }, |value| {
+                    assert_eq!(children.load(Ordering::SeqCst), width - 1);
+                    assert_eq!(dropped.load(Ordering::SeqCst), 0,
+                        "state remains owned through the post-join finalizer");
+                    Ok(value)
+                })));
+            assert_eq!(children.load(Ordering::SeqCst), width - 1, "{exit:?}");
+            assert_eq!(dropped.load(Ordering::SeqCst), 1, "{exit:?}");
+            match exit {
+                Exit::Success => outcome.unwrap().unwrap(),
+                Exit::CoordinatorPanic => assert!(outcome.is_err()),
+                Exit::Refusal => assert!(matches!(outcome.unwrap(),
+                    Err(HostedError::Limits("injected owned-state refusal")))),
+                Exit::WorkerPanic => assert!(matches!(outcome.unwrap(), Err(HostedError::Scope { .. }))),
+                _ => assert!(matches!(outcome.unwrap(), Err(HostedError::Stopped {
+                    stop: RunStop { kind: DecodeCancellationKind::Deadline, .. }, .. }))),
+            }
+        }
+    }
+}
+
+#[test]
 fn one_team_reuses_real_workers_for_full_selected_and_both_projection_rails() {
     for width in [2, 3, 7, 16] {
         let (weights, input) = projection_fixture(4);

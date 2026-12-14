@@ -208,17 +208,30 @@ where S: Send + 'static, T: Send + 'static, U: Send + 'static,
         // Keep the charged aggregate whole: its fields drop storage before
         // reservation even when setup or the coordinator unwinds.
         let mut workspace = workspace;
-        let mut state = state;
         let weights = model.weights();
-        let physical = run_scope(&blocking_cx, weights, &mut workspace.value, width, kernel,
-            Arc::clone(&shared), |weights, control, team| work(weights, &mut state, control, team))
-            .and_then(|value| finalize(value, &blocking_cx, &shared));
-        drop(state);
+        let physical = run_scope_with_state(&blocking_cx, weights, &mut workspace.value, width, kernel,
+            Arc::clone(&shared), state, work, |value| finalize(value, &blocking_cx, &shared));
         drop(workspace);
         drop(model);
         drop(lease);
         physical
     })
+}
+
+/// The state owner sits outside scoped_cpu. Borrowing it into the callback
+/// prevents an early error or coordinator unwind from dropping its claims
+/// while a worker can still hold a projection command.
+#[allow(clippy::too_many_arguments)]
+fn run_scope_with_state<S, T, U, F, G>(blocking_cx: &Cx, weights: &Int4ModelWeights,
+    workspace: &mut Workspace, width: usize, kernel: PackedInt4Kernel,
+    shared: Arc<RunShared>, mut state: S, work: F, finalize: G) -> Result<U, HostedError>
+where F: FnOnce(&Int4ModelWeights, &mut S, &mut RunControl, &mut dyn Int4ProjectionExecutor)
+        -> Result<T, HostedError>,
+    G: FnOnce(T) -> Result<U, HostedError> {
+    let outcome = run_scope(blocking_cx, weights, workspace, width, kernel, shared,
+        |weights, control, team| work(weights, &mut state, control, team)).and_then(finalize);
+    drop(state);
+    outcome
 }
 
 fn finalize_after_join<T, U>(blocking_cx: &Cx, shared: &Arc<RunShared>, value: T,

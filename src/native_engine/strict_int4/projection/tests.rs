@@ -13,6 +13,7 @@ impl DecodeStepControl for Continue {
 fn optional_executor_preserves_the_public_engine_send_and_sync_contract() {
     fn require_send_sync<T: Send + Sync>() {}
     require_send_sync::<StrictInt4Engine<'static>>();
+    require_send_sync::<crate::native_engine::strict_int4::cohort::Int4CohortEngine<'static>>();
 }
 
 // A serial, two-range proof adapter, not a worker team or performance claim.
@@ -20,14 +21,19 @@ fn optional_executor_preserves_the_public_engine_send_and_sync_contract() {
 struct PartitionExecutor<'model> {
     model: &'model Int4ModelWeights, scratch: Vec<i8>, calls: usize,
     stop: Option<DecodeCancellationKind>, stats: Int4ProjectionStats, max_batch_rows: usize,
+    stop_call: Option<(usize, DecodeCancellationKind)>,
 }
 impl<'model> PartitionExecutor<'model> {
     fn new(model: &'model Int4ModelWeights) -> Self {
         Self { model, scratch: vec![0; model.group_width()], calls: 0, stop: None,
-            stats: Int4ProjectionStats { team_width: 1, ..Default::default() }, max_batch_rows: MAX_INT4_BATCH_ROWS }
+            stats: Int4ProjectionStats { team_width: 1, ..Default::default() }, max_batch_rows: MAX_INT4_BATCH_ROWS,
+            stop_call: None }
     }
     fn entered(&mut self) -> Result<(), StrictInt4Error> {
         self.calls += 1;
+        if let Some((call, cause)) = self.stop_call {
+            if self.calls == call { return Err(StrictInt4Error::Cancelled(cause)); }
+        }
         match self.stop { Some(cause) => Err(StrictInt4Error::Cancelled(cause)), None => Ok(()) }
     }
     fn completed(&mut self, rows: usize) {
@@ -84,6 +90,8 @@ fn activation_batch(rows: usize) -> Vec<ActivationBuffer> {
         input.encode_bf16(&values).unwrap(); input
     }).collect()
 }
+
+mod cohort;
 
 #[test]
 fn injected_batch_preserves_all_and_selected_outputs_with_one_aggregate_debit() {

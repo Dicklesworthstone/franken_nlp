@@ -182,5 +182,29 @@ pub(super) fn project_batch_bf16<'executor, C: DecodeStepControl>(
     }
 }
 
+/// Reserve the complete cohort head once, then reuse each worker's f32 stripe
+/// for one sequence at a time. Sequence-major order and selected vocabulary
+/// rows stay exact without requiring a separate M*V child output allocation.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn project_cohort_f32<'executor, C: DecodeStepControl>(
+    executor: &mut Option<&'executor mut (dyn Int4ProjectionExecutor + 'executor)>,
+    matrix: &GroupedInt4Matrix, inputs: &[ActivationBuffer], rows: LinearRows<'_>,
+    output: &mut [f32], scratch: &mut [i8], kernel: PackedInt4Kernel,
+    ledger: &mut ProjectionLedger, control: &mut C) -> Result<(), StrictInt4Error> {
+    match executor {
+        Some(executor) => {
+            if inputs.len() > executor.max_batch_rows() { return Err(StrictInt4Error::ProjectionExecutor); }
+            let count = rows.checked_count(matrix.as_linear().rows())?;
+            matrix.as_linear().reserve_batch_projection(inputs, rows, output.len(), ledger)?;
+            for (input, output) in inputs.iter().zip(output.chunks_exact_mut(count)) {
+                executor.project_f32_into(Int4ProjectionOp::Head, input, rows, output, control)?;
+            }
+            Ok(())
+        }
+        None => matrix.as_linear().with_kernel(kernel)
+            .project_batch_f32_into(inputs, rows, output, scratch, ledger, control).map_err(Into::into),
+    }
+}
+
 #[cfg(test)]
 mod tests;

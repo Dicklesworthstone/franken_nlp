@@ -25,6 +25,7 @@ impl<C: DecodeStepControl> Int4CohortSession<'_, '_, C> {
         -> Result<(), StrictInt4Error> {
         self.engine.state.check()?;
         let count = check_runs(runs, self.accounts.len(), limits)?;
+        self.engine.check_projection_capacity(count)?;
         let mut steps = reserve(count)?;
         let mut positions = reserve(count)?;
         let mut quotes = reserve(runs.len())?;
@@ -64,6 +65,7 @@ impl<C: DecodeStepControl> Int4CohortSession<'_, '_, C> {
             final_norm: &engine.weights.final_norm, rope: &engine.rope,
             sequences: &mut engine.sequences, activations: &mut activations,
             normalized: &mut engine.normalized, attention: &mut engine.attention, projected: &mut projected,
+            projection: engine.projection.get_mut().map_err(|_| StrictInt4Error::ProjectionExecutor)?,
             unpack: &mut engine.unpack, kernel: engine.kernel,
             steps: &steps, positions: &positions, ledger: &mut self.ledger,
             control: &mut *self.control, completed: 0, norms: 0,

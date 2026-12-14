@@ -7,6 +7,7 @@ use crate::{
             cohort::{Int4CohortEngine, MAX_INT4_SEQUENCES}}},
     tasks::chat::grouped_int4::batch::{self as task, Int4ChatBatchRequest, Int4ChatBatchLimits, Int4ChatBatchResult},
 };
+mod team;
 
 /// Caller-owned preparation is moved into the physical invocation. Context
 /// capacity is explicit per row; no padded longest-context charge is assumed.

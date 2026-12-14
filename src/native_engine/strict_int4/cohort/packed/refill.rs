@@ -17,6 +17,7 @@ impl<'weights> Int4CohortEngine<'weights> {
         budgets: &[Int4RunBudget], control: &'run mut C)
         -> Result<Int4RefillSession<'run, 'weights, C>, StrictInt4Error> {
         self.check_idle()?;
+        self.check_projection_capacity(self.sequence_count())?;
         let tickets = Tickets::new(budgets, self.sequence_count())?;
         let mut accounts = reserve(self.sequence_count())?;
         for sequence in 0..self.sequence_count() {
