@@ -13,7 +13,7 @@ use crate::{
         CONVERSION_ARTIFACT_FORMAT, CONVERSION_RECEIPT_SCHEMA, ConversionReceipt, ConvertArch,
         ConvertRequest, ConverterError, DEFAULT_PANEL_BYTES, GENERIC_PACKING_V1,
         GenericPayloadPlan, PINNED_REVISION, PINNED_SOURCE_MANIFEST_SHA256, PORTABLE_QUANT_V1,
-        PreparedConversionInput, prepare_convert_request, stream_routed_bf16_panels,
+        PreparedConversionInput, prepare_convert_request_with_checkpoint, stream_routed_bf16_panels,
     },
     artifact::format::{
         ArchTarget, CanonicalDtype, FnlpqStreamingInput, FnlpqWriteError,
@@ -131,6 +131,11 @@ struct ConvertCommand {
     /// Reserve stdout for versioned robot events once conversion execution lands.
     #[arg(long)]
     robot: bool,
+    /// One cooperative deadline for source verification, conversion, reload,
+    /// recovery and receipt publication. No phase or retry renews it.
+    /// Blocking filesystem IO and an interactive confirmation are not preempted.
+    #[arg(long, default_value_t = 3600, value_parser = clap::value_parser!(u64).range(1..))]
+    timeout_seconds: u64,
 }
 
 #[derive(Subcommand)]
@@ -1030,6 +1035,88 @@ fn run_convert_command(
     input: &mut impl BufRead,
     stdin_is_terminal: bool,
 ) -> ExitCode {
+    let Some(mut deadline) = ModelsPullControl::new(command.timeout_seconds) else {
+        eprintln!("CONVERT RESULT=FAIL stage=admission reason=invalid-invocation-deadline");
+        return ErrorCode::Usage.as_process_exit();
+    };
+    run_convert_with_control(command, input, stdin_is_terminal, &mut deadline)
+}
+
+/// One synchronous owner keeps cancellation terminal across callbacks whose
+/// error types otherwise flatten an IO failure to text. The source reader,
+/// quantizer, canonical writer and recovery verifier all poll this same owner.
+/// RefCell borrows end at each checkpoint, before calling IO or user code.
+struct ConversionCheckpoints<'a> {
+    control: std::cell::RefCell<&'a mut dyn DecodeStepControl>,
+    cancelled: std::cell::Cell<Option<DecodeCancellationKind>>,
+}
+
+impl<'a> ConversionCheckpoints<'a> {
+    fn new(control: &'a mut dyn DecodeStepControl) -> Self {
+        Self { control: std::cell::RefCell::new(control), cancelled: std::cell::Cell::new(None) }
+    }
+
+    fn cancellation(&self) -> Option<DecodeCancellationKind> {
+        if let Some(cause) = self.cancelled.get() { return Some(cause); }
+        let cause = self.control.borrow_mut().checkpoint(0);
+        self.cancelled.set(cause);
+        cause
+    }
+
+    fn check(&self) -> Result<(), ConverterError> {
+        match self.cancellation() {
+            Some(cause) => Err(ConverterError::Cancelled(cause)),
+            None => Ok(()),
+        }
+    }
+
+    fn check_string(&self) -> Result<(), String> { self.check().map_err(|error| error.to_string()) }
+
+    fn check_io(&self) -> io::Result<()> {
+        // Interrupted is deliberately not used: Write::write_all retries it
+        // and could otherwise spin forever after terminal cancellation.
+        self.check().map_err(io::Error::other)
+    }
+}
+
+/// Bound canonical output and read-only replay to 64-KiB IO checkpoints. A
+/// caller-visible cancellation may follow a successful underlying write; the
+/// staged bytes remain uncommitted and never authorize a completion receipt.
+struct ConversionWriter<'a, 'control, W: Write + ?Sized> {
+    output: &'a mut W,
+    checks: &'a ConversionCheckpoints<'control>,
+}
+
+impl<W: Write + ?Sized> Write for ConversionWriter<'_, '_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.checks.check_io()?;
+        let result = self.output.write(&bytes[..bytes.len().min(64 * 1024)]);
+        self.checks.check_io()?;
+        result
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.checks.check_io()?;
+        let result = self.output.flush();
+        self.checks.check_io()?;
+        result
+    }
+}
+
+fn conversion_cancellation_code(cause: DecodeCancellationKind) -> ErrorCode {
+    match cause {
+        DecodeCancellationKind::Timeout | DecodeCancellationKind::Deadline
+            | DecodeCancellationKind::PollQuota | DecodeCancellationKind::CostBudget => ErrorCode::BudgetOrTimeout,
+        DecodeCancellationKind::ResourceUnavailable => ErrorCode::AdmissionOrResourceLimit,
+        _ => ErrorCode::Cancelled,
+    }
+}
+
+fn run_convert_with_control(
+    command: ConvertCommand,
+    input: &mut impl BufRead,
+    stdin_is_terminal: bool,
+    control: &mut dyn DecodeStepControl,
+) -> ExitCode {
     let ConvertCommand {
         source,
         source_manifest,
@@ -1040,6 +1127,7 @@ fn run_convert_command(
         yes,
         strict_source_dir,
         robot,
+        timeout_seconds: _,
     } = command;
     let arch = match ConvertArch::parse(&arch) {
         Ok(arch) => arch,
@@ -1056,6 +1144,11 @@ fn run_convert_command(
         strict_source_dir,
         robot,
     };
+    if let Err(error) = request.validate() { return emit_convert_refusal(error); }
+    let checks = ConversionCheckpoints::new(control);
+    if let Err(error) = checks.check() {
+        return emit_streaming_refusal(&request, &checks, "admission", error);
+    }
 
     eprintln!(
         "CONVERT STAGE=census RESULT=START source={} manifest={}",
@@ -1063,9 +1156,12 @@ fn run_convert_command(
         request.source_manifest.display(),
     );
     emit_convert_robot_stage(&request, "census", "START");
-    match prepare_convert_request(&request, DEFAULT_PANEL_BYTES) {
+    match prepare_convert_request_with_checkpoint(&request, DEFAULT_PANEL_BYTES, || checks.cancellation()) {
         Ok(prepared) => match prepared.generic_payload_plan() {
             Ok(generic) => {
+                if let Err(error) = checks.check() {
+                    return emit_streaming_refusal(&request, &checks, "census", error);
+                }
                 eprintln!(
                     "CONVERT STAGE=census RESULT=END source-root-sha256={} census-sha256={} tensors={}",
                     prepared.source_root_sha256(),
@@ -1074,7 +1170,11 @@ fn run_convert_command(
                 );
                 emit_convert_robot_stage(&request, "census", "END");
                 emit_convert_preflight(&prepared, &generic);
-                let confirmation = match confirm_convert(&request, input, stdin_is_terminal) {
+                let confirmed = confirm_convert(&request, input, stdin_is_terminal);
+                if let Err(error) = checks.check() {
+                    return emit_streaming_refusal(&request, &checks, "confirmation", error);
+                }
+                let confirmation = match confirmed {
                     Ok(mode) => mode,
                     Err(reason) => {
                         eprintln!(
@@ -1085,11 +1185,11 @@ fn run_convert_command(
                 };
                 eprintln!("CONVERT STAGE=confirmation RESULT={confirmation}");
                 emit_convert_robot_stage(&request, "confirmation", confirmation);
-                run_streaming_convert(&request, &prepared, &generic)
+                run_streaming_convert(&request, &prepared, &generic, &checks)
             }
-            Err(error) => emit_convert_refusal(error),
+            Err(error) => emit_streaming_refusal(&request, &checks, "census", error),
         },
-        Err(error) => emit_convert_refusal(error),
+        Err(error) => emit_streaming_refusal(&request, &checks, "census", error),
     }
 }
 
@@ -1236,11 +1336,21 @@ fn run_streaming_convert(
     request: &ConvertRequest,
     prepared: &PreparedConversionInput,
     generic: &GenericPayloadPlan,
+    checks: &ConversionCheckpoints<'_>,
 ) -> ExitCode {
+    macro_rules! checkpoint {
+        ($stage:expr) => {
+            if let Err(error) = checks.check() {
+                return emit_streaming_refusal(request, checks, $stage, error);
+            }
+        };
+    }
+    checkpoint!("preflight-output");
     let existing = match inspect_conversion_destinations(&request.output) {
         Ok(existing) => existing,
-        Err(error) => return emit_streaming_refusal(request, "preflight-output", error),
+        Err(error) => return emit_streaming_refusal(request, checks, "preflight-output", error),
     };
+    checkpoint!("plan");
     eprintln!(
         "CONVERT STAGE=plan RESULT=START tensors={}",
         prepared.tensor_count()
@@ -1248,12 +1358,13 @@ fn run_streaming_convert(
     emit_convert_robot_stage(request, "plan", "START");
     let materialized = match read_materialized_sources(prepared) {
         Ok(value) => value,
-        Err(error) => return emit_streaming_refusal(request, "materialized-sources", error),
+        Err(error) => return emit_streaming_refusal(request, checks, "materialized-sources", error),
     };
-    let plan = match build_streaming_envelope_plan(prepared, generic, &materialized) {
+    let plan = match build_streaming_envelope_plan(prepared, generic, &materialized, checks) {
         Ok(value) => value,
-        Err(error) => return emit_streaming_refusal(request, "streaming-first-pass", error),
+        Err(error) => return emit_streaming_refusal(request, checks, "streaming-first-pass", error),
     };
+    checkpoint!("plan");
     eprintln!(
         "CONVERT STAGE=plan RESULT=END tensors={} sections={}",
         plan.input.tensors.len(),
@@ -1269,6 +1380,7 @@ fn run_streaming_convert(
         let written = match replay_conversion_artifact(
             &mut existing,
             &plan.input,
+            checks,
             |section, sink| {
                 emit_streaming_section(
                     &request.source_dir,
@@ -1277,36 +1389,41 @@ fn run_streaming_convert(
                     &materialized,
                     section,
                     sink,
+                    checks,
                 )
             },
         ) {
             Ok(value) => value,
-            Err(error) => return emit_streaming_refusal(request, "recovery-replay", error),
+            Err(error) => return emit_streaming_refusal(request, checks, "recovery-replay", error),
         };
+        checkpoint!("recovery-reload");
         let reload_file = match existing.try_clone() {
             Ok(file) => file,
-            Err(error) => return emit_streaming_refusal(request, "recovery-reload", error),
+            Err(error) => return emit_streaming_refusal(request, checks, "recovery-reload", error),
         };
-        let reloaded = match FnlpqRangeReader::from_file_with_checkpoint(reload_file, || None) {
+        let reloaded = match FnlpqRangeReader::from_file_with_checkpoint(reload_file, || checks.cancellation()) {
             Ok(artifact) => artifact,
-            Err(error) => return emit_streaming_refusal(request, "recovery-reload", error),
+            Err(error) => return emit_streaming_refusal(request, checks, "recovery-reload", error),
         };
         if let Err(error) = verify_reloaded_conversion(&reloaded, prepared, &plan, &written) {
-            return emit_streaming_refusal(request, "recovery-reload", error);
+            return emit_streaming_refusal(request, checks, "recovery-reload", error);
         }
         drop(reloaded);
+        checkpoint!("recovery-path");
         if let Err(error) = check_conversion_file(&existing, &request.output, written.file_len) {
-            return emit_streaming_refusal(request, "recovery-path", error);
+            return emit_streaming_refusal(request, checks, "recovery-path", error);
         }
         let receipt = match write_conversion_receipt_sidecar(
             request,
             prepared,
             &plan,
             &written,
+            checks,
         ) {
             Ok(value) => value,
-            Err(error) => return emit_streaming_refusal(request, "receipt", error),
+            Err(error) => return emit_streaming_refusal(request, checks, "receipt", error),
         };
+        checkpoint!("recovery");
         eprintln!(
             "CONVERT STAGE=recovery RESULT=PASS destination={} artifact-bytes={}",
             request.output.display(),
@@ -1315,21 +1432,24 @@ fn run_streaming_convert(
         emit_convert_robot_stage(request, "recovery", "PASS");
         emit_convert_robot_stage(request, "receipt", "PASS");
         return emit_converted_unqualified(
-            &request.output,
+            request,
+            checks,
             None,
             prepared,
             &written,
             &receipt,
         );
     }
-    let (staging_path, mut output) = match create_conversion_stage(&request.output) {
+    checkpoint!("create-staging");
+    let (staging_path, mut output) = match create_conversion_stage(&request.output, checks) {
         Ok(stage) => stage,
-        Err(error) => return emit_streaming_refusal(request, "create-staging", error),
+        Err(error) => return emit_streaming_refusal(request, checks, "create-staging", error),
     };
     // The cleanup guard owns the path; on any early return the staging file
     // is unlinked. After a successful publish we transfer the path out of
     // the guard so the forensic copy survives.
-    let mut staging_guard = ConversionStagingGuard::new(staging_path);
+    let staging_guard = ConversionStagingGuard::new(staging_path);
+    checkpoint!("emission");
     eprintln!(
         "CONVERT STAGE=emission RESULT=START staging={} destination={} tensors={}",
         staging_guard.path().display(),
@@ -1337,7 +1457,7 @@ fn run_streaming_convert(
         prepared.tensor_count(),
     );
     emit_convert_robot_stage(request, "emission", "START");
-    let written = match write_streaming(&plan.input, &mut output, |section, sink| {
+    let written = match write_streaming(&plan.input, &mut ConversionWriter { output: &mut output, checks }, |section, sink| {
         emit_streaming_section(
             &request.source_dir,
             prepared,
@@ -1345,29 +1465,32 @@ fn run_streaming_convert(
             &materialized,
             section,
             sink,
+            checks,
         )
     }) {
         Ok(value) => value,
-        Err(error) => return emit_streaming_refusal(request, "streaming-envelope", error),
+        Err(error) => return emit_streaming_refusal(request, checks, "streaming-envelope", error),
     };
+    checkpoint!("sync-staging");
     if let Err(error) = output.sync_all() {
-        return emit_streaming_refusal(request, 
+        return emit_streaming_refusal(request, checks,
             "sync-staging",
             format!("sync {}: {error}", staging_guard.path().display()),
         );
     }
     drop(output);
+    checkpoint!("inspect-staging");
     let staged_len = match fs::metadata(staging_guard.path()) {
         Ok(metadata) => metadata.len(),
         Err(error) => {
-            return emit_streaming_refusal(request, 
+            return emit_streaming_refusal(request, checks,
                 "inspect-staging",
                 format!("stat {}: {error}", staging_guard.path().display()),
             );
         }
     };
     if staged_len != written.file_len {
-        return emit_streaming_refusal(request, 
+        return emit_streaming_refusal(request, checks,
             "inspect-staging",
             format!(
                 "staging length mismatch: expected={} observed={staged_len}",
@@ -1375,33 +1498,36 @@ fn run_streaming_convert(
             ),
         );
     }
-    let reloaded = match FnlpqRangeReader::open(staging_guard.path()) {
+    let reloaded = match FnlpqRangeReader::open_with_checkpoint(staging_guard.path(), || checks.cancellation()) {
         Ok(artifact) => artifact,
-        Err(error) => return emit_streaming_refusal(request, "reload-staging", error),
+        Err(error) => return emit_streaming_refusal(request, checks, "reload-staging", error),
     };
     if let Err(error) = verify_reloaded_conversion(&reloaded, prepared, &plan, &written) {
-        return emit_streaming_refusal(request, "reload-staging", error);
+        return emit_streaming_refusal(request, checks, "reload-staging", error);
     }
-    if let Err(error) = verify_staged_file_digests(&reloaded, &written) {
-        return emit_streaming_refusal(request, "digest-staging", error);
+    if let Err(error) = verify_staged_file_digests(&reloaded, &written, checks) {
+        return emit_streaming_refusal(request, checks, "digest-staging", error);
     }
     drop(reloaded);
-    if let Err(error) = publish_explicit_conversion_stage(staging_guard.path(), &request.output) {
-        return emit_streaming_refusal(request, "publish-explicit-output", error);
+    if let Err(error) = publish_explicit_conversion_stage(staging_guard.path(), &request.output, checks) {
+        return emit_streaming_refusal(request, checks, "publish-explicit-output", error);
     }
     // Publish succeeded: the staging file is now read-only and hard-linked
     // to the final destination. Take the path out of the guard so the
     // forensic copy survives; the guard's drop becomes a no-op.
     let staging_path = staging_guard.take();
+    checkpoint!("publish-explicit-output");
     let receipt = match write_conversion_receipt_sidecar(
         request,
         prepared,
         &plan,
         &written,
+        checks,
     ) {
         Ok(value) => value,
-        Err(error) => return emit_streaming_refusal(request, "receipt", error),
+        Err(error) => return emit_streaming_refusal(request, checks, "receipt", error),
     };
+    checkpoint!("receipt");
     eprintln!(
         "CONVERT STAGE=receipt RESULT=PASS destination={} staging-receipt={} receipt-sha256={}",
         receipt.destination.display(),
@@ -1413,7 +1539,8 @@ fn run_streaming_convert(
     );
     emit_convert_robot_stage(request, "receipt", "PASS");
     emit_converted_unqualified(
-        &request.output,
+        request,
+        checks,
         Some(&staging_path),
         prepared,
         &written,
@@ -1637,14 +1764,17 @@ impl Write for ConversionReplay<'_> {
 fn replay_conversion_artifact(
     file: &mut fs::File,
     input: &FnlpqStreamingInput,
+    checks: &ConversionCheckpoints<'_>,
     emit_section: impl FnMut(&StreamingSection, &mut dyn Write) -> Result<(), FnlpqWriteError>,
 ) -> Result<StreamedFnlpq, String> {
+    checks.check_string()?;
     let mut replay = ConversionReplay::new(file)?;
-    let written = write_streaming(input, &mut replay, emit_section)
+    let written = write_streaming(input, &mut ConversionWriter { output: &mut replay, checks }, emit_section)
         .map_err(|error| format!("replay canonical conversion: {error}"))?;
     // The writer hashes only bytes accepted by this exact comparison. The
     // EOF check excludes a longer file with an otherwise perfect prefix.
     replay.finish(written.file_len)?;
+    checks.check_string()?;
     Ok(written)
 }
 
@@ -1686,8 +1816,9 @@ fn conversion_receipt_staging_path(destination: &Path, attempt: u16) -> Result<P
 ///
 /// This is intentionally limited to `fnlp convert -o PATH`: cache activation
 /// continues to require the separate ratified model-root transaction.
-fn create_conversion_stage(destination: &Path) -> Result<(PathBuf, fs::File), String> {
+fn create_conversion_stage(destination: &Path, checks: &ConversionCheckpoints<'_>) -> Result<(PathBuf, fs::File), String> {
     for attempt in 0..=u16::MAX {
+        checks.check_string()?;
         let stage = conversion_staging_path(destination, attempt)?;
         match fs::OpenOptions::new()
             .write(true)
@@ -1708,8 +1839,9 @@ fn create_conversion_stage(destination: &Path) -> Result<(PathBuf, fs::File), St
 }
 
 /// Create a hidden, no-clobber receipt stage adjacent to the final receipt.
-fn create_conversion_receipt_stage(destination: &Path) -> Result<(PathBuf, fs::File), String> {
+fn create_conversion_receipt_stage(destination: &Path, checks: &ConversionCheckpoints<'_>) -> Result<(PathBuf, fs::File), String> {
     for attempt in 0..=u16::MAX {
+        checks.check_string()?;
         let stage = conversion_receipt_staging_path(destination, attempt)?;
         match fs::OpenOptions::new()
             .write(true)
@@ -1735,17 +1867,23 @@ fn create_conversion_receipt_stage(destination: &Path) -> Result<(PathBuf, fs::F
 /// Publish a reloaded explicit output without replacing an existing path.
 /// The retained stage remains as a read-only forensic sibling; managed-cache
 /// activation never calls this function.
-fn publish_explicit_conversion_stage(stage: &Path, destination: &Path) -> Result<(), String> {
+fn publish_explicit_conversion_stage(stage: &Path, destination: &Path,
+    checks: &ConversionCheckpoints<'_>) -> Result<(), String> {
+    checks.check_string()?;
     let mut permissions = fs::metadata(stage)
         .map_err(|error| format!("stat staged artifact {}: {error}", stage.display()))?
         .permissions();
     permissions.set_readonly(true);
+    checks.check_string()?;
     fs::set_permissions(stage, permissions).map_err(|error| {
         format!(
             "make staged artifact read-only {}: {error}",
             stage.display()
         )
     })?;
+    checks.check_string()?;
+    // After a successful link the caller immediately disarms the staging
+    // guard, then polls again. Cancellation must never roll back publication.
     fs::hard_link(stage, destination).map_err(|error| {
         format!(
             "publish {} to previously absent {}: {error}",
@@ -1769,7 +1907,9 @@ fn write_conversion_receipt_sidecar(
     prepared: &PreparedConversionInput,
     plan: &StreamingEnvelopePlan,
     written: &StreamedFnlpq,
+    checks: &ConversionCheckpoints<'_>,
 ) -> Result<WrittenConversionReceipt, String> {
+    checks.check_string()?;
     let preflight = prepared
         .preflight(written.file_len, DEFAULT_PANEL_BYTES, 0, 0, 0)
         .map_err(|error| format!("receipt preflight: {error}"))?;
@@ -1805,7 +1945,7 @@ fn write_conversion_receipt_sidecar(
         fnlpq_framed_sha256: hex_lower(&written.fnlpq_framed_sha256),
         license_bundle_sha256: hex_lower(&written.license_bundle_sha256),
     };
-    write_canonical_receipt_sidecar(&request.output, &receipt)
+    write_canonical_receipt_sidecar(&request.output, &receipt, checks)
 }
 
 /// Write the canonical receipt beside a published explicit output, then prove
@@ -1813,17 +1953,22 @@ fn write_conversion_receipt_sidecar(
 fn write_canonical_receipt_sidecar(
     output: &Path,
     receipt: &ConversionReceipt,
+    checks: &ConversionCheckpoints<'_>,
 ) -> Result<WrittenConversionReceipt, String> {
+    checks.check_string()?;
     let json = receipt
         .canonical_json()
         .map_err(|error| format!("serialize conversion receipt: {error}"))?;
+    checks.check_string()?;
     let destination = conversion_receipt_path(output)?;
     if let Some(mut existing) = open_existing_conversion_file(&destination)? {
         let mut replay = ConversionReplay::new(&mut existing)?;
-        replay.write_all(json.as_bytes())
+        ConversionWriter { output: &mut replay, checks }.write_all(json.as_bytes())
             .map_err(|error| format!("existing conversion receipt differs: {error}"))?;
-        let sha256 = replay.finish(json.len() as u64)?;
+        replay.finish(json.len() as u64)?;
         check_conversion_file(&existing, &destination, json.len() as u64)?;
+        let sha256 = hex_lower(&Sha256::digest(json.as_bytes()));
+        checks.check_string()?;
         return Ok(WrittenConversionReceipt {
             destination,
             staging_path: None,
@@ -1831,17 +1976,19 @@ fn write_canonical_receipt_sidecar(
             reused: true,
         });
     }
-    let (staging_path, mut file) = create_conversion_receipt_stage(&destination)?;
+    checks.check_string()?;
+    let (staging_path, mut file) = create_conversion_receipt_stage(&destination, checks)?;
     // The cleanup guard owns the path; on any early return the staged
     // receipt is unlinked. After a successful publish we transfer the path
     // out of the guard so the forensic copy survives.
-    let mut receipt_guard = ConversionStagingGuard::new(staging_path);
-    file.write_all(json.as_bytes()).map_err(|error| {
+    let receipt_guard = ConversionStagingGuard::new(staging_path);
+    ConversionWriter { output: &mut file, checks }.write_all(json.as_bytes()).map_err(|error| {
         format!(
             "write staged receipt {}: {error}",
             receipt_guard.path().display()
         )
     })?;
+    checks.check_string()?;
     file.sync_all().map_err(|error| {
         format!(
             "sync staged receipt {}: {error}",
@@ -1849,12 +1996,14 @@ fn write_canonical_receipt_sidecar(
         )
     })?;
     drop(file);
+    checks.check_string()?;
     let reloaded = fs::read(receipt_guard.path()).map_err(|error| {
         format!(
             "read staged receipt {}: {error}",
             receipt_guard.path().display()
         )
     })?;
+    checks.check_string()?;
     let reloaded = std::str::from_utf8(&reloaded).map_err(|error| {
         format!(
             "decode staged receipt {}: {error}",
@@ -1874,11 +2023,12 @@ fn write_canonical_receipt_sidecar(
         ));
     }
     let sha256 = hex_lower(&Sha256::digest(json.as_bytes()));
-    publish_explicit_conversion_stage(receipt_guard.path(), &destination)?;
+    publish_explicit_conversion_stage(receipt_guard.path(), &destination, checks)?;
     // Publish succeeded: the receipt staging is now read-only and
     // hard-linked to the canonical receipt path. Take the path out of the
     // guard so the forensic copy survives.
     let staging_path = receipt_guard.take();
+    checks.check_string()?;
     Ok(WrittenConversionReceipt {
         destination,
         staging_path: Some(staging_path),
@@ -1891,8 +2041,9 @@ fn write_canonical_receipt_sidecar(
 fn verify_staged_file_digests(
     reloaded: &FnlpqRangeReader,
     written: &StreamedFnlpq,
+    checks: &ConversionCheckpoints<'_>,
 ) -> Result<(), String> {
-    let observed = reloaded.file_digests_with_checkpoint(|| None)
+    let observed = reloaded.file_digests_with_checkpoint(|| checks.cancellation())
         .map_err(|error| format!("hash reloaded artifact: {error}"))?;
     if observed.fnlpq_file_sha256 != written.fnlpq_file_sha256 {
         return Err("reloaded fnlpq_file_sha256 differs from emitted bytes".to_owned());
@@ -1900,6 +2051,7 @@ fn verify_staged_file_digests(
     if observed.fnlpq_framed_sha256 != written.fnlpq_framed_sha256 {
         return Err("reloaded fnlpq_framed_sha256 differs from emitted bytes".to_owned());
     }
+    checks.check_string()?;
     Ok(())
 }
 
@@ -1907,15 +2059,19 @@ fn verify_staged_file_digests(
 /// activation or qualification.  Receipt/reconstruction remains a separate
 /// conversion milestone and is intentionally not implied by this line.
 fn emit_converted_unqualified(
-    destination: &Path,
+    request: &ConvertRequest,
+    checks: &ConversionCheckpoints<'_>,
     staging_output: Option<&Path>,
     prepared: &PreparedConversionInput,
     written: &StreamedFnlpq,
     receipt: &WrittenConversionReceipt,
 ) -> ExitCode {
+    if let Err(error) = checks.check() {
+        return emit_streaming_refusal(request, checks, "completion", error);
+    }
     eprintln!(
         "CONVERT RESULT=PASS stage=explicit-output destination={} staging-artifact={} artifact-reused={} receipt={} staging-receipt={} receipt-reused={} receipt-sha256={} source-root-sha256={} census-sha256={} tensors={} fnlpq-file-sha256={} fnlpq-framed-sha256={} artifact-bytes={} staging-bytes={} license-bundle-sha256={} reload=PASS status=converted-not-qualified cache-activation=NOT-ATTEMPTED",
-        destination.display(),
+        request.output.display(),
         staging_output.map_or_else(|| "none".to_owned(), |path| path.display().to_string()),
         staging_output.is_none(),
         receipt.destination.display(),
@@ -1935,9 +2091,22 @@ fn emit_converted_unqualified(
 }
 fn emit_streaming_refusal(
     request: &ConvertRequest,
+    checks: &ConversionCheckpoints<'_>,
     stage: &str,
     error: impl std::fmt::Display,
 ) -> ExitCode {
+    if let Some(cause) = checks.cancellation() {
+        let reason = format!("conversion cancelled: {cause:?}");
+        eprintln!("CONVERT RESULT=FAIL stage={stage} reason={reason}");
+        if request.robot {
+            let _ = robot::write_convert_stage_event(&mut io::stdout().lock(),
+                &RobotConvertStageEvent::new(stage, "FAIL")
+                    .with_source(request.source_dir.display().to_string())
+                    .with_source_manifest(request.source_manifest.display().to_string())
+                    .with_destination(request.output.display().to_string()).with_reason(reason));
+        }
+        return conversion_cancellation_code(cause).as_process_exit();
+    }
     eprintln!("CONVERT RESULT=FAIL stage={stage} reason={error}");
     if request.robot {
         let _ = robot::write_convert_stage_event(
@@ -2071,13 +2240,15 @@ fn build_streaming_envelope_plan(
     prepared: &PreparedConversionInput,
     generic: &GenericPayloadPlan,
     materialized: &MaterializedSources<'_>,
+    checks: &ConversionCheckpoints<'_>,
 ) -> Result<StreamingEnvelopePlan, String> {
+    checks.check_string()?;
     validate_generic_tensor_authorities(generic)?;
     prepared
-        .revalidate_retained_shards()
+        .revalidate_retained_shards_with_checkpoint(|| checks.cancellation())
         .map_err(|error| format!("revalidate retained source shards: {error}"))?;
     let (mut tensors, payload_sha256, scales_sha256, row_sums_sha256) =
-        first_pass_generic_identities(prepared, generic)?;
+        first_pass_generic_identities(prepared, generic, checks)?;
     tensors.sort_by(|left, right| left.0.name.as_bytes().cmp(right.0.name.as_bytes()));
     let tensor_digests = tensors
         .iter()
@@ -2153,6 +2324,7 @@ fn build_streaming_envelope_plan(
             &materialized.license_bundle,
         )?,
     ];
+    checks.check_string()?;
     Ok(StreamingEnvelopePlan {
         input: FnlpqStreamingInput {
             model_id: "Nanbeige4.2-3B".to_owned(),
@@ -2228,7 +2400,9 @@ fn streaming_small_section(
 fn first_pass_generic_identities(
     prepared: &PreparedConversionInput,
     generic: &GenericPayloadPlan,
+    checks: &ConversionCheckpoints<'_>,
 ) -> Result<(Vec<(TensorInput, [u8; 32])>, [u8; 32], [u8; 32], [u8; 32]), String> {
+    checks.check_string()?;
     let (census, routes, panels) = prepared
         .checked_plan_parts()
         .map_err(|error| format!("validate prepared conversion plan: {error}"))?;
@@ -2250,6 +2424,7 @@ fn first_pass_generic_identities(
     let mut tensors = Vec::with_capacity(generic.tensors.len());
 
     for index in 0..census.len() {
+        checks.check_string()?;
         let entry = &census[index];
         let route = &routes[index];
         let panel_plan = &panels[index];
@@ -2260,8 +2435,14 @@ fn first_pass_generic_identities(
             std::slice::from_ref(entry),
             std::slice::from_ref(route),
             std::slice::from_ref(panel_plan),
-            |source_entry, panel| prepared.read_verified_panel(&source_entry.name, panel),
+            |source_entry, panel| {
+                checks.check()?;
+                let result = prepared.read_verified_panel(&source_entry.name, panel);
+                checks.check()?;
+                result
+            },
             |source_entry, source_route, panel, source_bf16, decoded_f32| {
+                checks.check()?;
                 let encoded = encode_streaming_panel(
                     source_entry,
                     source_route,
@@ -2269,6 +2450,7 @@ fn first_pass_generic_identities(
                     source_bf16,
                     decoded_f32,
                 )?;
+                checks.check()?;
                 payload.write(&encoded.data).map_err(|error| {
                     first_pass_write_error(source_entry, "generic payload", error)
                 })?;
@@ -2283,13 +2465,14 @@ fn first_pass_generic_identities(
                     .map_err(|detail| ConverterError::PipelinePlanAlignment {
                         tensor: source_entry.name.clone(),
                         detail,
-                    })
+                    })?;
+                checks.check()
             },
         )
         .map_err(|error| format!("first pass tensor {}: {error}", entry.name))?;
         tensors.push(tensor.finish()?);
     }
-
+    checks.check_string()?;
     Ok((
         tensors,
         payload
@@ -2381,6 +2564,7 @@ fn emit_streaming_section(
     materialized: &MaterializedSources<'_>,
     section: &StreamingSection,
     sink: &mut dyn Write,
+    checks: &ConversionCheckpoints<'_>,
 ) -> Result<(), FnlpqWriteError> {
     match (section.kind, section.name.as_str()) {
         (SectionKind::GenericTensorPayload, GENERIC_PAYLOAD_SECTION) => emit_generic_section(
@@ -2390,6 +2574,7 @@ fn emit_streaming_section(
             section,
             sink,
             GenericSection::Payload,
+            checks,
         ),
         (SectionKind::GenericTensorScales, GENERIC_SCALES_SECTION) => emit_generic_section(
             source_dir,
@@ -2398,6 +2583,7 @@ fn emit_streaming_section(
             section,
             sink,
             GenericSection::Scales,
+            checks,
         ),
         (SectionKind::GenericTensorRowSums, GENERIC_ROW_SUMS_SECTION) => emit_generic_section(
             source_dir,
@@ -2406,21 +2592,22 @@ fn emit_streaming_section(
             section,
             sink,
             GenericSection::RowSums,
+            checks,
         ),
         (SectionKind::TokenizerModel, TOKENIZER_MODEL_SECTION) => {
-            emit_materialized_section(section, materialized.tokenizer_model, sink)
+            emit_materialized_section(section, materialized.tokenizer_model, sink, checks)
         }
         (SectionKind::ModelConfig, MODEL_CONFIG_SECTION) => {
-            emit_materialized_section(section, materialized.model_config, sink)
+            emit_materialized_section(section, materialized.model_config, sink, checks)
         }
         (SectionKind::TokenizerConfig, TOKENIZER_CONFIG_SECTION) => {
-            emit_materialized_section(section, materialized.tokenizer_config, sink)
+            emit_materialized_section(section, materialized.tokenizer_config, sink, checks)
         }
         (SectionKind::ChatTemplate, CHAT_TEMPLATE_SECTION) => {
-            emit_materialized_section(section, materialized.chat_template, sink)
+            emit_materialized_section(section, materialized.chat_template, sink, checks)
         }
         (SectionKind::LicenseBundle, LICENSE_BUNDLE_SECTION) => {
-            emit_materialized_section(section, &materialized.license_bundle, sink)
+            emit_materialized_section(section, &materialized.license_bundle, sink, checks)
         }
         _ => Err(FnlpqWriteError::StoredIdentity {
             section: section.name.clone(),
@@ -2444,6 +2631,7 @@ fn emit_generic_section(
     section: &StreamingSection,
     sink: &mut dyn Write,
     target: GenericSection,
+    checks: &ConversionCheckpoints<'_>,
 ) -> Result<(), FnlpqWriteError> {
     let (census, routes, panels) =
         prepared
@@ -2493,8 +2681,14 @@ fn emit_generic_section(
             std::slice::from_ref(entry),
             std::slice::from_ref(route),
             std::slice::from_ref(panel_plan),
-            |source_entry, panel| prepared.read_verified_panel(&source_entry.name, panel),
+            |source_entry, panel| {
+                checks.check()?;
+                let result = prepared.read_verified_panel(&source_entry.name, panel);
+                checks.check()?;
+                result
+            },
             |source_entry, source_route, panel, source_bf16, decoded_f32| {
+                checks.check()?;
                 let encoded = encode_streaming_panel(
                     source_entry,
                     source_route,
@@ -2502,16 +2696,22 @@ fn emit_generic_section(
                     source_bf16,
                     decoded_f32,
                 )?;
+                checks.check()?;
                 let bytes = match target {
                     GenericSection::Payload => encoded.data,
                     GenericSection::Scales => encoded.scales,
                     GenericSection::RowSums => encoded.row_sums,
                 };
-                sink.write_all(&bytes).map_err(|error| ConverterError::Io {
-                    path: source_dir.to_path_buf(),
-                    operation: "write streaming generic section",
-                    detail: error.to_string(),
-                })?;
+                for chunk in bytes.chunks(64 * 1024) {
+                    checks.check()?;
+                    let result = sink.write_all(chunk);
+                    checks.check()?;
+                    result.map_err(|error| ConverterError::Io {
+                        path: source_dir.to_path_buf(),
+                        operation: "write streaming generic section",
+                        detail: error.to_string(),
+                    })?;
+                }
                 let bytes_len =
                     u64::try_from(bytes.len()).map_err(|_| ConverterError::Arithmetic {
                         invariant: "streaming generic section bytes to u64",
@@ -2553,6 +2753,7 @@ fn emit_materialized_section(
     section: &StreamingSection,
     bytes: &[u8],
     sink: &mut dyn Write,
+    checks: &ConversionCheckpoints<'_>,
 ) -> Result<(), FnlpqWriteError> {
     let observed_len = u64::try_from(bytes.len()).map_err(|_| FnlpqWriteError::Arithmetic {
         field: "materialized streaming section bytes",
@@ -2564,7 +2765,7 @@ fn emit_materialized_section(
             actual: format!("{observed_len} materialized bytes"),
         });
     }
-    sink.write_all(bytes).map_err(|error| FnlpqWriteError::Io {
+    ConversionWriter { output: sink, checks }.write_all(bytes).map_err(|error| FnlpqWriteError::Io {
         operation: "write materialized streaming section",
         detail: error.to_string(),
     })
@@ -2832,7 +3033,8 @@ mod tests {
     use super::{
         Cli, Command, KvCacheQuantization, LogicalTensorFirstPass, ModelsSubcommand,
         ReleaseSubcommand, RobotSubcommand, cli_main_with_reader, confirm_convert,
-        ConversionReplay, check_conversion_file, conversion_receipt_path, conversion_staging_path,
+        ConversionCheckpoints, ConversionReplay, ConversionWriter, check_conversion_file,
+        conversion_receipt_path, conversion_staging_path,
         hex_lower, inspect_conversion_destinations, replay_conversion_artifact,
         validate_generic_tensor_authorities, write_canonical_receipt_sidecar,
     };
@@ -2849,7 +3051,114 @@ mod tests {
     };
     use crate::artifact::reader::FnlpqRangeReader;
     use crate::artifact::safetensors::{SafetensorDtype, TensorCensusEntry};
+    use crate::native_engine::decode::{DecodeCancellationKind, DecodeStepControl};
     use sha2::{Digest, Sha256};
+
+    struct ConversionControl<F>(F);
+
+    impl<F: FnMut() -> Option<DecodeCancellationKind>> DecodeStepControl for ConversionControl<F> {
+        fn checkpoint(&mut self, _: usize) -> Option<DecodeCancellationKind> { (self.0)() }
+    }
+
+    const CONVERSION_TEST_ARGS: [&str; 14] = [
+        "fnlp", "convert", "--source", "/missing-conversion-source",
+        "--source-manifest", "/missing-conversion-source.json",
+        "--recipe", "nanbeige42-int8-v1", "--arch", "generic",
+        "-o", "/missing-conversion-output.fnlpq", "--converter-commit",
+        "0123456789abcdef0123456789abcdef01234567",
+    ];
+
+    fn conversion_test_command(extra: &[&str]) -> super::ConvertCommand {
+        let mut args: Vec<OsString> = CONVERSION_TEST_ARGS.into_iter().map(OsString::from).collect();
+        args.extend(extra.iter().copied().map(OsString::from));
+        let Some(Command::Convert(command)) = Cli::try_parse_from(args)
+            .expect("valid conversion fixture arguments").command else {
+                panic!("wrong conversion route");
+            };
+        command
+    }
+
+    #[test]
+    fn conversion_deadline_defaults_to_one_hour_and_requires_positive_representable_seconds() {
+        assert_eq!(conversion_test_command(&[]).timeout_seconds, 3600);
+        assert_eq!(conversion_test_command(&["--timeout-seconds", "17"]).timeout_seconds, 17);
+        let invalid = CONVERSION_TEST_ARGS.into_iter().chain(["--timeout-seconds", "0"]);
+        assert!(Cli::try_parse_from(invalid).is_err());
+        let mut input = Cursor::new(b"yes\n");
+        assert_eq!(super::run_convert_command(
+            conversion_test_command(&["--timeout-seconds", "18446744073709551615"]),
+            &mut input, true,
+        ), crate::error::ErrorCode::Usage.as_process_exit());
+        assert_eq!(input.position(), 0, "invalid deadlines never request confirmation");
+    }
+
+    #[test]
+    fn conversion_cancellation_is_terminal_typed_and_precedes_source_io() {
+        use crate::error::ErrorCode;
+        use DecodeCancellationKind as Cause;
+
+        let directory = conversion_recovery_directory("cancelled-admission");
+        for (cause, code) in [
+            (Cause::User, ErrorCode::Cancelled),
+            (Cause::Timeout, ErrorCode::BudgetOrTimeout),
+            (Cause::Deadline, ErrorCode::BudgetOrTimeout),
+            (Cause::PollQuota, ErrorCode::BudgetOrTimeout),
+            (Cause::CostBudget, ErrorCode::BudgetOrTimeout),
+            (Cause::FailFast, ErrorCode::Cancelled),
+            (Cause::RaceLost, ErrorCode::Cancelled),
+            (Cause::ParentCancelled, ErrorCode::Cancelled),
+            (Cause::ResourceUnavailable, ErrorCode::AdmissionOrResourceLimit),
+            (Cause::Shutdown, ErrorCode::Cancelled),
+            (Cause::LinkedExit, ErrorCode::Cancelled),
+        ] {
+            let polls = std::cell::Cell::new(0);
+            let mut control = ConversionControl(|| {
+                polls.set(polls.get() + 1);
+                (polls.get() == 1).then_some(cause)
+            });
+            let mut command = conversion_test_command(&[]);
+            command.source = directory.join("missing-source");
+            command.source_manifest = directory.join("missing-manifest");
+            command.output = directory.join("output.fnlpq");
+            let mut input = Cursor::new(b"yes\n");
+            assert_eq!(super::run_convert_with_control(command, &mut input, true, &mut control),
+                code.as_process_exit(), "original cause {cause:?} survives refusal reporting");
+            assert_eq!(polls.get(), 1, "terminal cancellation must not poll or renew the owner");
+            assert_eq!(input.position(), 0);
+        }
+        assert_eq!(fs::read_dir(directory).expect("untouched conversion directory").count(), 0);
+    }
+
+    #[test]
+    fn conversion_writer_bounds_io_and_observes_cancellation_during_a_write() {
+        struct CancellingWriter<'a> {
+            cancelled: &'a std::cell::Cell<bool>,
+            bytes: Vec<u8>,
+        }
+        impl Write for CancellingWriter<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.bytes.extend_from_slice(bytes);
+                self.cancelled.set(true);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let cancelled = std::cell::Cell::new(false);
+        let mut control = ConversionControl(|| cancelled.get().then_some(DecodeCancellationKind::Deadline));
+        let checks = ConversionCheckpoints::new(&mut control);
+        let mut output = CancellingWriter { cancelled: &cancelled, bytes: Vec::new() };
+        let bytes = vec![0x5a_u8; 150_000];
+        {
+            let mut writer = ConversionWriter { output: &mut output, checks: &checks };
+            let error = writer.write_all(&bytes).expect_err("cancelled write cannot complete");
+            assert_ne!(error.kind(), std::io::ErrorKind::Interrupted,
+                "write_all must not retry terminal cancellation forever");
+            assert!(writer.write_all(b"must not append").is_err());
+            assert!(writer.flush().is_err());
+        }
+        assert_eq!(output.bytes, bytes[..64 * 1024]);
+        assert_eq!(checks.cancellation(), Some(DecodeCancellationKind::Deadline));
+    }
 
     #[test]
     fn schema_dash_uses_the_injected_reader() {
@@ -2917,6 +3226,8 @@ mod tests {
 
     #[test]
     fn conversion_receipt_sidecar_exists_and_parses_after_canonical_write() {
+        let mut control = ConversionControl(|| None);
+        let checks = ConversionCheckpoints::new(&mut control);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("test clock is after Unix epoch")
@@ -2926,7 +3237,7 @@ mod tests {
             std::process::id()
         ));
         let receipt = conversion_receipt_fixture();
-        let written = write_canonical_receipt_sidecar(&output, &receipt)
+        let written = write_canonical_receipt_sidecar(&output, &receipt, &checks)
             .expect("canonical receipt sidecar writes beside explicit output");
         assert!(written.destination.is_file());
         assert!(!written.reused);
@@ -3054,6 +3365,8 @@ mod tests {
 
     #[test]
     fn conversion_recovery_replays_the_canonical_stream_and_preserves_the_artifact() {
+        let mut control = ConversionControl(|| None);
+        let checks = ConversionCheckpoints::new(&mut control);
         let directory = conversion_recovery_directory("canonical");
         let output = directory.join("output.fnlpq");
         let (input, streaming) = conversion_replay_fixture();
@@ -3062,7 +3375,7 @@ mod tests {
         let mut existing = inspect_conversion_destinations(&output)
             .expect("existing artifact is inspectable").expect("artifact retained");
         let replayed = replay_conversion_artifact(
-            &mut existing, &streaming, |section, sink| {
+            &mut existing, &streaming, &checks, |section, sink| {
                 let bytes = &input.sections.iter().find(|item| item.name == section.name)
                     .expect("fixture section exists").bytes;
                 sink.write_all(bytes).map_err(|error| FnlpqWriteError::Io {
@@ -3079,13 +3392,13 @@ mod tests {
             existing.try_clone().expect("clone held artifact"), || None,
         ).expect("replayed artifact reloads through checked reader");
         assert_eq!(reloaded.recipe_id(), streaming.recipe_id);
-        super::verify_staged_file_digests(&reloaded, &replayed).unwrap();
+        super::verify_staged_file_digests(&reloaded, &replayed, &checks).unwrap();
         let mut wrong = replayed.clone();
         wrong.fnlpq_file_sha256[0] ^= 1;
-        assert!(super::verify_staged_file_digests(&reloaded, &wrong).is_err());
+        assert!(super::verify_staged_file_digests(&reloaded, &wrong, &checks).is_err());
         let mut wrong = replayed.clone();
         wrong.fnlpq_framed_sha256[0] ^= 1;
-        assert!(super::verify_staged_file_digests(&reloaded, &wrong).is_err());
+        assert!(super::verify_staged_file_digests(&reloaded, &wrong, &checks).is_err());
         assert!(reloaded.select_packing(ArchTarget::Generic).is_ok());
         drop(reloaded);
         check_conversion_file(&existing, &output, replayed.file_len)
@@ -3097,7 +3410,7 @@ mod tests {
         different_request.recipe_id = "fixture-v2".to_owned();
         let mut emitted = false;
         assert!(replay_conversion_artifact(
-            &mut existing, &different_request, |_, _| { emitted = true; Ok(()) },
+            &mut existing, &different_request, &checks, |_, _| { emitted = true; Ok(()) },
         ).is_err());
         assert!(!emitted, "a changed request is rejected before its section payloads");
         assert_eq!(fs::read(&output).expect("artifact after refusal"), artifact.bytes);
@@ -3126,7 +3439,107 @@ mod tests {
     }
 
     #[test]
+    fn conversion_recovery_and_digest_checks_cancel_without_mutating_a_published_artifact() {
+        let directory = conversion_recovery_directory("cancelled-replay");
+        let output = directory.join("output.fnlpq");
+        let (input, streaming) = conversion_replay_fixture();
+        let artifact = write(&input).expect("canonical fixture writes");
+        fs::write(&output, &artifact.bytes).expect("seed completed artifact");
+        let mut existing = inspect_conversion_destinations(&output)
+            .expect("inspect artifact").expect("retain completed artifact");
+        let in_payload = std::cell::Cell::new(false);
+        let payload_polls = std::cell::Cell::new(0);
+        let mut control = ConversionControl(|| {
+            if !in_payload.get() { return None; }
+            payload_polls.set(payload_polls.get() + 1);
+            (payload_polls.get() >= 3).then_some(DecodeCancellationKind::PollQuota)
+        });
+        let checks = ConversionCheckpoints::new(&mut control);
+        assert!(replay_conversion_artifact(&mut existing, &streaming, &checks, |section, sink| {
+            in_payload.set(section.name == "generic-payload");
+            let bytes = &input.sections.iter().find(|item| item.name == section.name)
+                .expect("fixture section exists").bytes;
+            sink.write_all(bytes).map_err(|error| FnlpqWriteError::Io {
+                operation: "emit cancellation fixture", detail: error.to_string(),
+            })
+        }).is_err());
+        assert_eq!(payload_polls.get(), 3, "the replay stops within its first bounded payload writes");
+        assert_eq!(checks.cancellation(), Some(DecodeCancellationKind::PollQuota));
+        assert_eq!(fs::read(&output).expect("preserved artifact after replay"), artifact.bytes);
+        assert_eq!(fs::read_dir(&directory).expect("no new receipt or stage").count(), 1);
+
+        let written = super::write_streaming(&streaming, &mut std::io::sink(), |section, sink| {
+            let bytes = &input.sections.iter().find(|item| item.name == section.name)
+                .expect("fixture section exists").bytes;
+            sink.write_all(bytes).map_err(|error| FnlpqWriteError::Io {
+                operation: "emit digest fixture", detail: error.to_string(),
+            })
+        }).expect("compute canonical emitted digests");
+        let reloaded = FnlpqRangeReader::from_file_with_checkpoint(existing, || None)
+            .expect("preserved artifact still reloads");
+        let mut digest_polls = 0;
+        let mut digest_control = ConversionControl(|| {
+            digest_polls += 1;
+            (digest_polls >= 3).then_some(DecodeCancellationKind::Shutdown)
+        });
+        let digest_checks = ConversionCheckpoints::new(&mut digest_control);
+        assert!(super::verify_staged_file_digests(&reloaded, &written, &digest_checks).is_err());
+        assert_eq!(digest_checks.cancellation(), Some(DecodeCancellationKind::Shutdown));
+        assert_eq!(fs::read(&output).expect("preserved artifact after digest cancellation"), artifact.bytes);
+    }
+
+    #[test]
+    fn conversion_deadline_between_permissions_and_publication_keeps_the_final_path_absent() {
+        let directory = conversion_recovery_directory("cancelled-publication");
+        let output = directory.join("output.fnlpq");
+        let stage = directory.join("staged-output");
+        let bytes = b"verified staged artifact";
+        fs::write(&stage, bytes).expect("seed verified stage");
+        let mut control = ConversionControl(|| {
+            fs::metadata(&stage).expect("retained stage").permissions().readonly()
+                .then_some(DecodeCancellationKind::Deadline)
+        });
+        let checks = ConversionCheckpoints::new(&mut control);
+        assert!(super::publish_explicit_conversion_stage(&stage, &output, &checks).is_err());
+        assert_eq!(checks.cancellation(), Some(DecodeCancellationKind::Deadline));
+        assert!(!output.exists(), "expired conversion never hard-links the final path");
+        assert_eq!(fs::read(&stage).expect("preserved staged bytes"), bytes);
+    }
+
+    #[test]
+    fn conversion_receipt_deadline_after_publication_preserves_exact_recoverable_output() {
+        let directory = conversion_recovery_directory("cancelled-receipt-publication");
+        let output = directory.join("output.fnlpq");
+        let artifact = [7_u8; 20];
+        fs::write(&output, artifact).expect("seed verified final artifact");
+        let mut receipt = conversion_receipt_fixture();
+        receipt.fnlpq_file_sha256 = hex_lower(&Sha256::digest(artifact));
+        let canonical = receipt.canonical_json().expect("canonical fixture receipt");
+        let receipt_path = conversion_receipt_path(&output).expect("receipt path");
+        let mut control = ConversionControl(|| {
+            receipt_path.exists().then_some(DecodeCancellationKind::Deadline)
+        });
+        let checks = ConversionCheckpoints::new(&mut control);
+        assert!(write_canonical_receipt_sidecar(&output, &receipt, &checks).is_err(),
+            "cancellation after publication cannot report successful completion");
+        assert_eq!(checks.cancellation(), Some(DecodeCancellationKind::Deadline));
+        assert_eq!(fs::read_to_string(&receipt_path).expect("published receipt survives"), canonical);
+        assert_eq!(fs::read(&output).expect("published artifact survives"), artifact);
+        let entries = fs::read_dir(&directory).expect("published siblings").count();
+
+        let mut retry_control = ConversionControl(|| None);
+        let retry_checks = ConversionCheckpoints::new(&mut retry_control);
+        let reused = write_canonical_receipt_sidecar(&output, &receipt, &retry_checks)
+            .expect("an explicit new invocation verifies and reuses the exact receipt");
+        assert!(reused.reused);
+        assert_eq!(reused.sha256, hex_lower(&Sha256::digest(canonical.as_bytes())));
+        assert_eq!(fs::read_dir(&directory).expect("no new staging on reuse").count(), entries);
+    }
+
+    #[test]
     fn conversion_sidecar_failure_is_recoverable_and_exact_reruns_are_idempotent() {
+        let mut control = ConversionControl(|| None);
+        let checks = ConversionCheckpoints::new(&mut control);
         let directory = conversion_recovery_directory("receipt-retry");
         let output = directory.join("output.fnlpq");
         // This transaction fixture isolates sidecar failure from source acquisition.
@@ -3137,7 +3550,7 @@ mod tests {
         fs::create_dir(&receipt_path).expect("block sidecar publication");
         let mut receipt = conversion_receipt_fixture();
         receipt.fnlpq_file_sha256 = hex_lower(&Sha256::digest(&artifact));
-        assert!(write_canonical_receipt_sidecar(&output, &receipt).is_err());
+        assert!(write_canonical_receipt_sidecar(&output, &receipt, &checks).is_err());
         assert_eq!(fs::read(&output).expect("artifact survives receipt refusal"), artifact);
         fs::rename(&receipt_path, directory.join("caller-moved-obstruction"))
             .expect("caller resolves sidecar obstruction");
@@ -3147,11 +3560,11 @@ mod tests {
         replay.write_all(&artifact).expect("rerun compares canonical bytes");
         replay.finish(artifact.len() as u64).expect("rerun verifies EOF");
         check_conversion_file(&file, &output, artifact.len() as u64).expect("artifact path unchanged");
-        let written = write_canonical_receipt_sidecar(&output, &receipt)
+        let written = write_canonical_receipt_sidecar(&output, &receipt, &checks)
             .expect("rerun completes missing receipt");
         assert!(!written.reused);
         let entries = fs::read_dir(&directory).expect("directory after completion").count();
-        let reused = write_canonical_receipt_sidecar(&output, &receipt)
+        let reused = write_canonical_receipt_sidecar(&output, &receipt, &checks)
             .expect("exact completed receipt is reusable");
         assert!(reused.reused);
         assert!(reused.staging_path.is_none());
@@ -3162,10 +3575,12 @@ mod tests {
 
     #[test]
     fn conversion_recovery_refuses_conflicting_or_orphaned_receipts() {
+        let mut control = ConversionControl(|| None);
+        let checks = ConversionCheckpoints::new(&mut control);
         let directory = conversion_recovery_directory("conflicting-receipts");
         let output = directory.join("output.fnlpq");
         let receipt = conversion_receipt_fixture();
-        let written = write_canonical_receipt_sidecar(&output, &receipt).expect("seed orphan receipt");
+        let written = write_canonical_receipt_sidecar(&output, &receipt, &checks).expect("seed orphan receipt");
         assert!(inspect_conversion_destinations(&output).is_err());
         let canonical = fs::read(&written.destination).expect("canonical receipt bytes");
         fs::write(&output, [0_u8; 20]).expect("seed artifact beside receipt");
@@ -3174,14 +3589,14 @@ mod tests {
         let mut changed_digest = receipt.clone();
         changed_digest.fnlpq_file_sha256 = "0".repeat(64);
         for different in [changed_commit, changed_digest] {
-            assert!(write_canonical_receipt_sidecar(&output, &different).is_err());
+            assert!(write_canonical_receipt_sidecar(&output, &different, &checks).is_err());
             assert_eq!(fs::read(&written.destination).expect("receipt after refusal"), canonical);
         }
 
         let corrupt_output = directory.join("corrupt.fnlpq");
         let corrupt_receipt = conversion_receipt_path(&corrupt_output).expect("corrupt receipt path");
         fs::write(&corrupt_receipt, b"{broken").expect("seed corrupt sidecar");
-        assert!(write_canonical_receipt_sidecar(&corrupt_output, &receipt).is_err());
+        assert!(write_canonical_receipt_sidecar(&corrupt_output, &receipt, &checks).is_err());
         assert_eq!(fs::read(corrupt_receipt).expect("preserved corrupt sidecar"), b"{broken");
     }
 
