@@ -68,6 +68,8 @@ fn sampled_plans_and_guarded_results_cross_the_one_owned_team_boundary() {
     let _serial = NlpEngine::execute_int4_sampled_sentiment;
     let _team = NlpEngine::execute_int4_sampled_sentiment_with_threads;
     let _prefill = NlpEngine::execute_int4_sampled_sentiment_layer_major;
+    let _team_prefill = NlpEngine::execute_int4_sampled_sentiment_layer_major_with_threads;
+    let _team_reuse = NlpEngine::execute_int4_sampled_sentiment_reusing_layer_major_prefill_with_threads;
 }
 
 #[test]
@@ -357,6 +359,26 @@ fn native_sampled_bundles_keep_every_sample_across_physical_team_widths() {
             assert_eq!(host.resources().outstanding_closure_snapshot().active_closures, 0);
             drop(scheduled);
             drained();
+            for threads in [2, 4] {
+                let team = host.execute_int4_sampled_sentiment_layer_major_with_threads(&model, make(),
+                    Arc::clone(&vocabulary), limits, PackedInt4Kernel::scalar(), threads, prefill,
+                    CancellationToken::default()).unwrap();
+                assert_eq!(crate::canonjson::canonical_bytes(team.result()).unwrap(), expected);
+                assert_eq!(team.compute().compute_threads, threads);
+                assert!(team.compute().completed_worker_rows > 0);
+                assert_eq!(host.resources().outstanding_closure_snapshot().active_closures, 0);
+                drop(team);
+                drained();
+                let reused = host.execute_int4_sampled_sentiment_reusing_layer_major_prefill_with_threads(
+                    &model, make(), Arc::clone(&vocabulary), limits, PackedInt4Kernel::scalar(), threads,
+                    prefill, CancellationToken::default()).unwrap();
+                check_reused(reused.result());
+                assert_eq!(reused.compute().compute_threads, threads);
+                assert!(reused.compute().completed_worker_rows > 0);
+                assert_eq!(host.resources().outstanding_closure_snapshot().active_closures, 0);
+                drop(reused);
+                drained();
+            }
         }
         for rows in [0, 65] {
             assert!(host.execute_int4_sampled_sentiment_layer_major(&model, make(),

@@ -1,5 +1,6 @@
 //! One admission and physical ownership boundary for complete native tasks.
 use super::*;
+use std::sync::Mutex;
 
 /// Values are produced by the existing task-specific admission functions.
 /// Team scratch is separate and reserved by the sealed-team dispatcher.
@@ -14,6 +15,17 @@ pub(in crate::hosted::grouped_int4) struct TaskMemory {
 // Keep the entire preparation owner intact through native finalization. In
 // particular, early refusal drops its storage before its optional host charge.
 struct AdmittedInput<P> { prepared: P, _memory: Option<CommittedMemory> }
+
+// The dispatcher retains this owner outside its scoped callback. Even an
+// error or unwind cannot release input/native claims before physical join.
+// Field order drops private input before its preparation and native charges.
+struct TaskState<P> {
+    input: AdmittedInput<P>,
+    _kv: CommittedMemory,
+    _scratch: CommittedMemory,
+    _output: Arc<Mutex<Option<Pending>>>,
+    _lease: EngineLease,
+}
 
 /// The callback may borrow the native engine and request, but cannot return
 /// either borrow. Every task uses its ordinary exact driver/finalizer; this
@@ -40,33 +52,31 @@ where P: Send + 'static, T: Send + 'static,
     let input_memory = memory.preparation_bytes.map(|bytes|
         Pending::reserve(&lease, MemoryClass::JobBuffers, bytes)?.commit()).transpose()?;
     let input = AdmittedInput { prepared, _memory: input_memory };
-    let kv = Pending::reserve(&lease, MemoryClass::KvPages, memory.required.kv_bytes)?;
-    let scratch = Pending::reserve(&lease, MemoryClass::ActivationScratch, scratch_bytes)?;
-    let output = output_claim(&lease, memory.output_bytes, memory.output_tokens)?;
-    dispatch::run_int4_prefill_team(host, native.run, cancellation, model.clone(), compute_threads,
-        kernel, max_batch_rows, move |weights, control, team| {
-            // Whole-aggregate capture preserves storage-before-charge drop
-            // order even if a queued request is discarded before invocation.
-            let input = input;
-            let mut engine = allocate_native(kv, scratch, || {
-                StrictInt4Engine::new(weights, native.context_tokens, Int4MemoryBudget {
+    let kv = Pending::reserve(&lease, MemoryClass::KvPages, memory.required.kv_bytes)?.commit()?;
+    let scratch = Pending::reserve(&lease, MemoryClass::ActivationScratch, scratch_bytes)?.commit()?;
+    // The result is built against this reservation, then committed only after
+    // the complete scoped team has joined. On every error the state still
+    // owns a clone, including when the cancelled caller returns before work.
+    let output = Arc::new(Mutex::new(Some(output_claim(&lease, memory.output_bytes, memory.output_tokens)?)));
+    let state = TaskState { input, _kv: kv, _scratch: scratch,
+        _output: Arc::clone(&output), _lease: lease };
+    let (result, compute) = dispatch::run_int4_prefill_team_with_state(host, native.run, cancellation,
+        model.clone(), compute_threads, kernel, max_batch_rows, state, move |weights, state, control, team| {
+            let mut engine = StrictInt4Engine::new(weights, native.context_tokens, Int4MemoryBudget {
                     max_kv_bytes: memory.required.kv_bytes,
                     max_rope_bytes: memory.required.rope_bytes,
                     max_scratch_payload_bytes: memory.required.scratch_payload_bound,
                 }).map_err(native_error)?.with_kernel(kernel)
-                    .with_projection_executor(team).map_err(native_error)
-            })?;
-            let result = allocate(output, || {
-                let result = execute(&input.prepared, &mut engine.value, control)?;
-                checkpoint(control)?;
-                Ok(result)
-            })?;
+                    .with_projection_executor(team).map_err(native_error)?;
+            let result = execute(&state.input.prepared, &mut engine, control)?;
+            checkpoint(control)?;
             drop(engine);
-            drop(input);
             let compute = team.stats().into();
-            drop(lease);
-            Ok(HostedInt4TeamResult { output: GuardedOutput::new(result.value, result._memory), compute })
-        })
+            Ok((result, compute))
+        })?;
+    let claim = output.lock().map_err(|_| HostedError::Panicked)?.take()
+        .ok_or(HostedError::CompletionMissing)?.commit()?;
+    Ok(HostedInt4TeamResult { output: GuardedOutput::new(result, claim), compute })
 }
 
 #[cfg(test)]

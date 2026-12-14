@@ -97,7 +97,7 @@ pub(super) fn host_failure(error: HostedError) -> Failure {
 pub(super) fn execute(args: Int4Args, command: SampledArgs, _admitted: Int4Limits,
     input: &mut impl Read, output: &mut impl Write) -> Result<(), Failure> {
     let started = Instant::now();
-    let limits = command.validate(&args)?;
+    let limits = command.validate_one_shot(&args)?;
     let deadline = Duration::from_secs(args.timeout_seconds);
     let remaining = || deadline.checked_sub(started.elapsed()).filter(|time| !time.is_zero())
         .ok_or(CandidateError::Timeout);
@@ -166,12 +166,15 @@ pub(super) fn execute(args: Int4Args, command: SampledArgs, _admitted: Int4Limit
         mask_limits: command.masks(), max_mask_node_visits: command.max_mask_node_visits,
     };
     let result = if limits.compute.threads > 1 {
-        if command.reuse_prefill {
-            engine.execute_int4_sampled_sentiment_reusing_prefill_with_threads(&model, prepared,
-                vocabulary, host, limits.kernel, limits.compute.threads, cancellation)
-        } else {
-            engine.execute_int4_sampled_sentiment_with_threads(&model, prepared, vocabulary,
-                host, limits.kernel, limits.compute.threads, cancellation)
+        match (command.reuse_prefill, limits.prefill) {
+            (false, None) => engine.execute_int4_sampled_sentiment_with_threads(&model, prepared,
+                vocabulary, host, limits.kernel, limits.compute.threads, cancellation),
+            (true, None) => engine.execute_int4_sampled_sentiment_reusing_prefill_with_threads(&model,
+                prepared, vocabulary, host, limits.kernel, limits.compute.threads, cancellation),
+            (false, Some(prefill)) => engine.execute_int4_sampled_sentiment_layer_major_with_threads(
+                &model, prepared, vocabulary, host, limits.kernel, limits.compute.threads, prefill, cancellation),
+            (true, Some(prefill)) => engine.execute_int4_sampled_sentiment_reusing_layer_major_prefill_with_threads(
+                &model, prepared, vocabulary, host, limits.kernel, limits.compute.threads, prefill, cancellation),
         }.map(compute::Completion::Team)
     } else if command.reuse_prefill {
         engine.execute_int4_sampled_sentiment_reusing_prefill(&model, prepared, vocabulary,

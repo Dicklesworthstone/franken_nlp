@@ -114,7 +114,8 @@ stay admitted; selecting fewer rows grants no memory discount. Existing native
 and mask ceilings remain scoped to the complete request, document, stream or
 job lifetime. Prefix reuse retains conservative cold-work admission. Compact
 input and each existing physical schedule remain available under their current
-limits, including the exclusion between nonserial teams and layer-major prefill.
+limits. The one-request `sentiment-sampled` command composes persistent teams
+and layer-major prefill; population routes retain their separate schedules.
 
 Public CLI metadata adds `max_selected_rows` only when requested; full-head
 defaults retain their existing shape and recipes. Raw seeds, request bindings
@@ -182,13 +183,16 @@ For both single-document and resident-population commands, `--prefill-rows N`
 selects bounded layer-major prompt execution. By default this runs for every
 independent sample; `--reuse-prefill` runs it once per document and axis.
 N is an explicit maximum morsel width from 1 through 64.
-Use this option with serial compute (`--compute-threads 1`, the default); a
-larger compute team and prompt morsels are mutually exclusive schedules.
-Compact input can be combined with either schedule. The source conversion,
+The one-request `sentiment-sampled` command can combine this option with
+`--compute-threads 2..64`. One team serves prompt morsels and generated tokens
+across every axis and sample. Coordinator prompt buffers and packed worker
+buffers are separate simultaneous charges, admitted before private IO.
+Resident populations and durable jobs still require serial compute when
+prefill morsels are selected. Compact input combines with either schedule. The source conversion,
 snapshot load and optional snapshot-save routes accept the same choices.
 
-For example, replace `--compute-threads 4` in the compact-input command above
-with `--prefill-rows 4`. The host reserves the full declared prompt workspace
+For example, add `--prefill-rows 4` to the single-request compact-input command
+above with `--compute-threads 4`. The host reserves the full declared prompt workspace
 once for the entire invocation, even if a prompt contains fewer than four rows.
 In the corpus route, the reservation remains in place across every record and
 flush; it does not multiply by document, axis or sample count.
@@ -200,7 +204,12 @@ Generation after the prompt remains sequential.
 The native API exposes `decode_json_int4_sampled_layer_major`; prepared tasks
 expose `execute_layer_major_with_control`; the hosted entry point is
 `execute_int4_sampled_sentiment_layer_major`. The sampled result shape and
-semantic identity are unchanged. The corpus wrapper reports the selected
+semantic identity are unchanged. Hosted callers compose a team through
+`execute_int4_sampled_sentiment_layer_major_with_threads` or combine team,
+prompt morsels and axis-local reuse through
+`execute_int4_sampled_sentiment_reusing_layer_major_prefill_with_threads`.
+Both retain input and native/output reservations through physical worker join,
+including cancellation and coordinator failure. The corpus wrapper reports the selected
 prompt schedule separately. Exact same-recipe result parity and performance
 remain controller model gates; no speedup is claimed from source inspection.
 
@@ -209,8 +218,9 @@ remain controller model gates; no speedup is claimed from source inspection.
 For any of the three commands, add `--reuse-prefill` to avoid repeatedly
 forwarding the same axis prompt. This works with byte fallback or compact BPE,
 source conversion or pinned snapshots, and either serial compute, one persistent
-numerical team, or serial layer-major prefill. The existing restriction against
-combining multiple compute threads with `--prefill-rows` still applies. Batch
+numerical team, or layer-major prefill. The single-request command supports
+combining prompt morsels with multiple compute threads; batch and durable
+population routes retain their separate prompt/team schedules. Batch
 execution fixes this policy for the invocation. Retained jobs authenticate it
 at creation and require the same choice on every resume.
 
@@ -323,7 +333,7 @@ The seed and document-dependent identity hashes are omitted from normal output.
 | `--max-tokenizer-pair-checks` | 4194304 for one complete source encoding; compact mode only |
 | `--max-tokenizer-pair-bytes` | 67108864 examined bytes for that same encoding; compact mode only |
 | `--compute-threads` | 1; explicit coordinator-plus-worker width 1–64 |
-| `--prefill-rows` | Omitted; explicit layer-major prompt morsels of 1–64 rows, with serial compute |
+| `--prefill-rows` | Omitted; explicit layer-major prompt morsels of 1–64 rows; single requests also support persistent compute teams |
 | `--reuse-prefill` | Off; document-and-axis-local prompt reuse in one-off, batch and durable modes, preserving conservative cold-work admission |
 
 For the single-document command, all five native-work flags—`--max-forward-positions`,

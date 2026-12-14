@@ -11,7 +11,7 @@ const PREPARATION: u64 = 8192;
 const OUTPUT: u64 = 2048 * 4 + 32 * 8 + 4096;
 
 #[derive(Default)]
-struct Observation { dropped: AtomicUsize, job_bytes_at_drop: AtomicU64 }
+struct Observation { dropped: AtomicUsize, job_bytes_at_drop: AtomicU64, native_bytes_at_drop: AtomicU64 }
 struct Tracked { resources: Arc<EngineResources>, observation: Arc<Observation> }
 impl Drop for Tracked {
     fn drop(&mut self) {
@@ -19,6 +19,10 @@ impl Drop for Tracked {
         let bytes = snapshot.by_class.get(&MemoryClass::JobBuffers)
             .map_or(0, |charge| charge.committed_bytes + charge.reserved_bytes);
         self.observation.job_bytes_at_drop.store(bytes, Ordering::SeqCst);
+        let native = [MemoryClass::KvPages, MemoryClass::ActivationScratch].into_iter()
+            .map(|class| snapshot.by_class.get(&class)
+                .map_or(0, |charge| charge.committed_bytes + charge.reserved_bytes)).sum();
+        self.observation.native_bytes_at_drop.store(native, Ordering::SeqCst);
         self.observation.dropped.fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -78,6 +82,7 @@ fn complete_delivery_refusal_and_late_cancellation_keep_storage_charged_until_dr
         }).unwrap();
     assert_eq!(input_observed.dropped.load(Ordering::SeqCst), 1);
     assert!(input_observed.job_bytes_at_drop.load(Ordering::SeqCst) >= PREPARATION);
+    assert!(input_observed.native_bytes_at_drop.load(Ordering::SeqCst) > 0);
     assert_eq!(output_observed.dropped.load(Ordering::SeqCst), 0);
     assert_eq!(result.compute().compute_threads, 3);
     assert_eq!(result.compute().completed_projections, 0);
@@ -96,6 +101,17 @@ fn complete_delivery_refusal_and_late_cancellation_keep_storage_charged_until_dr
     assert!(matches!(error, HostedError::Int4(Int4HostError::Judge(Int4JudgeError::Accounting))));
     assert_eq!(observed.dropped.load(Ordering::SeqCst), 1);
     assert!(observed.job_bytes_at_drop.load(Ordering::SeqCst) >= PREPARATION);
+    assert!(observed.native_bytes_at_drop.load(Ordering::SeqCst) > 0);
+    drained(&host, baseline);
+
+    let (input, observed) = tracked(&host);
+    assert!(execute_task(&host, &model, input, native, PackedInt4Kernel::scalar(), 3,
+        memory(native), prefill, CancellationToken::default(), |_, _, _| -> Result<(), HostedError> {
+            panic!("synthetic task failure during the admitted callback")
+        }).is_err());
+    assert_eq!(observed.dropped.load(Ordering::SeqCst), 1);
+    assert!(observed.job_bytes_at_drop.load(Ordering::SeqCst) >= PREPARATION);
+    assert!(observed.native_bytes_at_drop.load(Ordering::SeqCst) > 0);
     drained(&host, baseline);
 
     let (input, input_observed) = tracked(&host);
@@ -108,6 +124,7 @@ fn complete_delivery_refusal_and_late_cancellation_keep_storage_charged_until_dr
     assert!(matches!(error, HostedError::Stopped { stop: RunStop { kind: DecodeCancellationKind::Deadline, .. }, .. }));
     assert_eq!(input_observed.dropped.load(Ordering::SeqCst), 1);
     assert_eq!(output_observed.dropped.load(Ordering::SeqCst), 1);
+    assert!(input_observed.native_bytes_at_drop.load(Ordering::SeqCst) > 0);
     assert!(output_observed.job_bytes_at_drop.load(Ordering::SeqCst) >= OUTPUT);
     drained(&host, baseline);
 

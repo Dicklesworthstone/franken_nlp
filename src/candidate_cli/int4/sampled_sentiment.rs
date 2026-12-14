@@ -72,13 +72,13 @@ pub(super) struct SampledArgs {
 pub(super) fn definition() -> clap::Command {
     let mut command = Int4Args::augment_args(clap::Command::new("sentiment-sampled")
         .about("Generate independently sampled affect scores and explanations")
-        .long_about("For each requested valence, arousal, dominance or approach axis, generate --samples independent addressed JSON scores in [-100,100] with bounded explanations. --seed is required. Every generation is constrained and independently validated; one failure returns no bundle. Results retain all samples and descriptive aggregates, not calibrated confidence or psychological measurements. Input is {document,axes?}; omitted axes selects all four. Byte fallback remains the default. --input-encoding safe-bpe-v1 preserves the complete document bytes while excluding template controls and compacting ordinary text under one bounded encoding allowance; that token sequence may change model output. --compute-threads 2..64 uses one persistent numerical row team across every axis and independent sample. Alternatively, --prefill-rows 1..64 selects bounded layer-major prompt execution; it cannot combine with multiple compute threads. --reuse-prefill explicitly retains only the current axis's private causal prompt prefix across samples, preserving the complete prompt and addressed seeds without copying KV. Default execution starts every sample with empty logical KV. Reuse works with serial, threaded or layer-major execution, reports actual native work and retains conservative cold-work admission. Encoder, worker and prompt workspace are admitted before private IO. Work, masks and deadlines are shared across the whole bundle. Uses explicitly selected local sources or a digest-pinned snapshot. This candidate has no quality or speed certification, sampling of distribution-mode labels, parse-repair retry, thinking, tools or cohorts."))
+        .long_about("For each requested valence, arousal, dominance or approach axis, generate --samples independent addressed JSON scores in [-100,100] with bounded explanations. --seed is required. Every generation is constrained and independently validated; one failure returns no bundle. Results retain all samples and descriptive aggregates, not calibrated confidence or psychological measurements. Input is {document,axes?}; omitted axes selects all four. Byte fallback remains the default. --input-encoding safe-bpe-v1 preserves the complete document bytes while excluding template controls and compacting ordinary text under one bounded encoding allowance; that token sequence may change model output. --compute-threads 2..64 uses one persistent numerical row team across every axis and independent sample. For this single-request command, --prefill-rows 1..64 composes bounded layer-major prompts with that same team; coordinator and worker prompt buffers are separately admitted before private IO. --reuse-prefill explicitly retains only the current axis's private causal prompt prefix across samples, preserving the complete prompt and addressed seeds without copying KV. Default execution starts every sample with empty logical KV. Reuse works with serial, threaded and layer-major execution, including combined team/prefill execution, reports actual native work and retains conservative cold-work admission. All workers join before successful completion. Work, masks and deadlines are shared across the whole bundle. Uses explicitly selected local sources or a digest-pinned snapshot. This candidate has no quality or speed certification, sampling of distribution-mode labels, parse-repair retry, thinking, tools or cohorts."))
         .mut_arg("input", |arg| arg.help("Bounded sentiment JSON object; '-' reads stdin"))
         .mut_arg("seed", |arg| arg.required(true))
         .mut_arg("max_new_tokens", |arg| arg.default_value("256")
             .help("Per-sample constrained tokens INCLUDING terminal EOS"))
         .mut_arg("prefill_rows", |arg| arg.hide(false)
-            .help("Bounded layer-major prompt execution, 1..=64 rows; with --reuse-prefill only the first sample per axis prefills; incompatible with --compute-threads greater than 1"))
+            .help("Bounded layer-major prompts, 1..=64 rows; the single-request command also supports --compute-threads. With --reuse-prefill only the first sample per axis prefills. Population routes keep separate schedules"))
         .mut_arg("preparation_mib", |arg| arg.default_value("1024"));
     for &id in UNSUPPORTED { command = command.mut_arg(id, |arg| arg.hide(true)); }
     SampledArgs::augment_args(command)
@@ -135,6 +135,18 @@ impl SampledArgs {
     }
 
     pub(super) fn validate(self, args: &Int4Args) -> Result<Int4Limits, CandidateError> {
+        self.validate_scheduled(args, false)
+    }
+
+    /// Only the one-request route has a packed numerical team. Population
+    /// adapters keep their existing schedule until their own drain and
+    /// admission paths compose the two physical modes.
+    fn validate_one_shot(self, args: &Int4Args) -> Result<Int4Limits, CandidateError> {
+        self.validate_scheduled(args, true)
+    }
+
+    fn validate_scheduled(self, args: &Int4Args, threaded_prefill: bool)
+        -> Result<Int4Limits, CandidateError> {
         self.selected_rows()?;
         self.options(args)?;
         self.task_limits(args).validate().map_err(|_| CandidateError::Arguments)?;
@@ -164,11 +176,11 @@ impl SampledArgs {
         let extra = sum(&[512 * MIB, self.max_forward_positions * 32,
             self.max_result_bytes as u64 * 16, u64::from(self.max_grammar_states) * 64,
             self.max_sample_json_bytes as u64 * 16])?;
-        let mut limits = args.validate_storage(self.max_result_bytes, total_tokens,
-            args.context_tokens - args.max_new_tokens + 1, sampler, extra)?;
+        let mut limits = args.validate_storage_with_team_prefill(self.max_result_bytes, total_tokens,
+            args.context_tokens - args.max_new_tokens + 1, sampler, extra, None, threaded_prefill)?;
         // Common storage admission includes the declared encoder workspace and
-        // numerical team or prompt workspace at the complete execution peak,
-        // before any private IO. Combined team/prefill schedules are refused.
+        // both coordinator prompt and packed numerical-team workspace at the
+        // complete execution peak, before any private IO.
         // Caller preparation remains charged while the host owns the sealed
         // plans, vocabulary and output. These are separate simultaneous owners.
         limits.minimum_memory_bytes = sum(&[limits.minimum_memory_bytes, limits.preparation_bytes])?;
@@ -225,7 +237,7 @@ impl SampledArgs {
     }
     pub(super) fn execute(self, args: Int4Args, input: &mut impl Read, output: &mut impl Write)
         -> Result<(), Failure> {
-        let limits = self.validate(&args)?;
+        let limits = self.validate_one_shot(&args)?;
         #[cfg(feature = "asupersync-runtime")]
         { runtime::execute(args, self, limits, input, output) }
         #[cfg(not(feature = "asupersync-runtime"))]

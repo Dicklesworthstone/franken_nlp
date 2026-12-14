@@ -125,7 +125,8 @@ where T: Send + 'static,
         -> Result<T, HostedError> + Send + 'static {
     // Existing callers retain their exact checkpoint schedule and return their
     // guarded result only after physical join, as before.
-    run_int4_team_then(engine, limits, cancellation, model, width, kernel, 1, work,
+    run_int4_team_then(engine, limits, cancellation, model, width, kernel, 1, (),
+        move |weights, _, control, team| work(weights, control, team),
         |value, _, _| Ok(value))
 }
 
@@ -139,8 +140,22 @@ pub(in crate::hosted) fn run_int4_prefill_team<T, F>(engine: &NlpEngine, limits:
 where T: Send + 'static,
     F: FnOnce(&Int4ModelWeights, &mut RunControl, &mut dyn Int4ProjectionExecutor)
         -> Result<T, HostedError> + Send + 'static {
+    run_int4_prefill_team_with_state(engine, limits, cancellation, model, width, kernel,
+        max_batch_rows, (), move |weights, _, control, team| work(weights, control, team))
+}
+
+/// Retain admitted input and native/output claims outside the scoped callback.
+/// The state survives cancellation, coordinator failure and worker unwinding
+/// until every physical child has joined, including when no result is produced.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::hosted) fn run_int4_prefill_team_with_state<S, T, F>(engine: &NlpEngine,
+    limits: RunLimits, cancellation: CancellationToken, model: ResidentInt4, width: usize,
+    kernel: PackedInt4Kernel, max_batch_rows: usize, state: S, work: F) -> Result<T, HostedError>
+where S: Send + 'static, T: Send + 'static,
+    F: FnOnce(&Int4ModelWeights, &mut S, &mut RunControl, &mut dyn Int4ProjectionExecutor)
+        -> Result<T, HostedError> + Send + 'static {
     run_int4_team_then(engine, limits, cancellation, model, width, kernel, max_batch_rows,
-        work, |value, _, _| Ok(value))
+        state, work, |value, _, _| Ok(value))
 }
 
 /// Publish a terminal result after the team joins, inside the same tracked
@@ -169,16 +184,17 @@ where T: Send + 'static, U: Send + 'static,
     F: FnOnce(&Int4ModelWeights, &mut RunControl, &mut dyn Int4ProjectionExecutor)
         -> Result<T, HostedError> + Send + 'static,
     G: FnOnce(T, &mut RunControl) -> Result<U, HostedError> + Send + 'static {
-    run_int4_team_then(engine, limits, cancellation, model, width, kernel, max_batch_rows, work,
+    run_int4_team_then(engine, limits, cancellation, model, width, kernel, max_batch_rows, (),
+        move |weights, _, control, team| work(weights, control, team),
         move |value, cx, shared| finalize_after_join(cx, shared, value, finalize))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_int4_team_then<T, U, F, G>(engine: &NlpEngine, limits: RunLimits,
+fn run_int4_team_then<S, T, U, F, G>(engine: &NlpEngine, limits: RunLimits,
     cancellation: CancellationToken, model: ResidentInt4, width: usize, kernel: PackedInt4Kernel,
-    max_batch_rows: usize, work: F, finalize: G) -> Result<U, HostedError>
-where T: Send + 'static, U: Send + 'static,
-    F: FnOnce(&Int4ModelWeights, &mut RunControl, &mut dyn Int4ProjectionExecutor)
+    max_batch_rows: usize, state: S, work: F, finalize: G) -> Result<U, HostedError>
+where S: Send + 'static, T: Send + 'static, U: Send + 'static,
+    F: FnOnce(&Int4ModelWeights, &mut S, &mut RunControl, &mut dyn Int4ProjectionExecutor)
         -> Result<T, HostedError> + Send + 'static,
     G: FnOnce(T, &Cx, &Arc<RunShared>) -> Result<U, HostedError> + Send + 'static {
     preflight_int4_team(engine, limits, width)?;
@@ -192,10 +208,12 @@ where T: Send + 'static, U: Send + 'static,
         // Keep the charged aggregate whole: its fields drop storage before
         // reservation even when setup or the coordinator unwinds.
         let mut workspace = workspace;
+        let mut state = state;
         let weights = model.weights();
         let physical = run_scope(&blocking_cx, weights, &mut workspace.value, width, kernel,
-            Arc::clone(&shared), work)
+            Arc::clone(&shared), |weights, control, team| work(weights, &mut state, control, team))
             .and_then(|value| finalize(value, &blocking_cx, &shared));
+        drop(state);
         drop(workspace);
         drop(model);
         drop(lease);

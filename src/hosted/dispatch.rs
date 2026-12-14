@@ -9,7 +9,7 @@ pub(super) use team::{int8_team_workspace_bytes, int8_prefill_team_workspace_byt
     preflight_int8_team, run_int8_prefill_team, run_int8_prefill_team_with_finalize};
 pub(super) use team::{int4_team_workspace_bytes, int4_prefill_team_workspace_bytes,
     preflight_int4_team, run_int4_team, run_int4_prefill_team, run_int4_team_with_finalize,
-    run_int4_prefill_team_with_finalize};
+    run_int4_prefill_team_with_finalize, run_int4_prefill_team_with_state};
 
 thread_local! { static INSIDE_NATIVE: Cell<bool> = const { Cell::new(false) }; }
 struct NativeEntry;

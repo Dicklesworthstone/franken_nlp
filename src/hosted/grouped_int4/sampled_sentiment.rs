@@ -147,7 +147,20 @@ impl NlpEngine {
         limits: SampledSentimentHostLimits, kernel: PackedInt4Kernel, compute_threads: usize,
         cancellation: CancellationToken) -> Result<HostedInt4TeamResult<SampledSentimentRun>, HostedError> {
         self.execute_int4_sampled_sentiment_threads_scheduled(model, prepared, vocabulary,
-            limits, kernel, compute_threads, false, cancellation)
+            limits, kernel, compute_threads, None, false, cancellation)
+    }
+
+    /// Keep the same numerical team across bounded causal prompt morsels and
+    /// every independently addressed sample. Coordinator prompt storage and
+    /// packed worker storage are admitted together before native execution.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_int4_sampled_sentiment_layer_major_with_threads(&self, model: &ResidentInt4,
+        prepared: PreparedSampledSentiment, vocabulary: Arc<SampledSentimentVocabulary>,
+        limits: SampledSentimentHostLimits, kernel: PackedInt4Kernel, compute_threads: usize,
+        prefill: Int4PrefillLimits, cancellation: CancellationToken)
+        -> Result<HostedInt4TeamResult<SampledSentimentRun>, HostedError> {
+        self.execute_int4_sampled_sentiment_threads_scheduled(model, prepared, vocabulary,
+            limits, kernel, compute_threads, Some(prefill), false, cancellation)
     }
 
     /// Keep one numerical row team and one axis-local causal prompt prefix
@@ -159,14 +172,28 @@ impl NlpEngine {
         limits: SampledSentimentHostLimits, kernel: PackedInt4Kernel, compute_threads: usize,
         cancellation: CancellationToken) -> Result<HostedInt4TeamResult<SampledSentimentRun>, HostedError> {
         self.execute_int4_sampled_sentiment_threads_scheduled(model, prepared, vocabulary,
-            limits, kernel, compute_threads, true, cancellation)
+            limits, kernel, compute_threads, None, true, cancellation)
+    }
+
+    /// Prefill each axis once in bounded morsels on the persistent team, then
+    /// retain only that private causal prefix for its independent samples.
+    /// Cold-work admission, addressed draws and complete-result validation
+    /// are the same as the corresponding sequential prompt-reuse route.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_int4_sampled_sentiment_reusing_layer_major_prefill_with_threads(&self,
+        model: &ResidentInt4, prepared: PreparedSampledSentiment,
+        vocabulary: Arc<SampledSentimentVocabulary>, limits: SampledSentimentHostLimits,
+        kernel: PackedInt4Kernel, compute_threads: usize, prefill: Int4PrefillLimits,
+        cancellation: CancellationToken) -> Result<HostedInt4TeamResult<SampledSentimentRun>, HostedError> {
+        self.execute_int4_sampled_sentiment_threads_scheduled(model, prepared, vocabulary,
+            limits, kernel, compute_threads, Some(prefill), true, cancellation)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn execute_int4_sampled_sentiment_threads_scheduled(&self, model: &ResidentInt4,
         prepared: PreparedSampledSentiment, vocabulary: Arc<SampledSentimentVocabulary>,
         limits: SampledSentimentHostLimits, kernel: PackedInt4Kernel, compute_threads: usize,
-        reuse_prefill: bool, cancellation: CancellationToken)
+        prefill: Option<Int4PrefillLimits>, reuse_prefill: bool, cancellation: CancellationToken)
         -> Result<HostedInt4TeamResult<SampledSentimentRun>, HostedError> {
         dispatch::preflight_int4_team(self, limits.native.run, compute_threads)?;
         if !Arc::ptr_eq(self.resources(), model.resources()) {
@@ -190,8 +217,8 @@ impl NlpEngine {
             preparation_bytes: Some(limits.preparation_reserve_bytes),
         };
         parallel::execute_task(self, model, (prepared, vocabulary), limits.native,
-            kernel, compute_threads, memory, None, cancellation, move |input, engine, control| {
-                execute_prepared(&input.0, &input.1, engine, limits, required.kv_bytes, work, None,
+            kernel, compute_threads, memory, prefill, cancellation, move |input, engine, control| {
+                execute_prepared(&input.0, &input.1, engine, limits, required.kv_bytes, work, prefill,
                     reuse_prefill, control)
             })
     }

@@ -30,7 +30,9 @@ fn selected_rows_preserve_exact_sampling_and_full_memory_on_every_single_request
     for compact in [false, true] { for route in 0..3 {
         for schedule in [&[][..], &["--reuse-prefill"][..], &["--compute-threads", "4"][..],
             &["--reuse-prefill", "--compute-threads", "4"][..], &["--prefill-rows", "4"][..],
-            &["--reuse-prefill", "--prefill-rows", "4"][..]] {
+            &["--reuse-prefill", "--prefill-rows", "4"][..],
+            &["--compute-threads", "4", "--prefill-rows", "4"][..],
+            &["--reuse-prefill", "--compute-threads", "4", "--prefill-rows", "4"][..]] {
             let mut flags = schedule.to_vec();
             if compact { flags.extend(["--input-encoding", "safe-bpe-v1"]); }
             let (mut args, dense) = command(&flags);
@@ -42,8 +44,8 @@ fn selected_rows_preserve_exact_sampling_and_full_memory_on_every_single_request
             }
             flags.extend(["--max-selected-rows", "4096"]);
             let (_, selected) = command(&flags);
-            let baseline = dense.validate(&args).unwrap();
-            let admitted = selected.validate(&args).unwrap();
+            let baseline = dense.validate_one_shot(&args).unwrap();
+            let admitted = selected.validate_one_shot(&args).unwrap();
             assert_eq!(dense.selected_rows().unwrap(), None);
             assert_eq!(selected.selected_rows().unwrap(), Some(Int4JsonSparseLimits { max_rows_per_step: 4096 }));
             assert_eq!(selected.options(&args).unwrap(), dense.options(&args).unwrap());
@@ -94,6 +96,9 @@ fn every_sampled_family_refuses_invalid_selected_policy_before_any_private_io() 
             &["--max-selected-rows", "18446744073709551615"][..],
             &["--max-selected-rows", "18446744073709551616"][..],
             &["--max-selected-rows", "4096", "--compute-threads", "2", "--prefill-rows", "4"][..]] {
+            // The one-request path now composes these schedules; population
+            // paths must still refuse rather than silently ignore a flag.
+            if task == "sentiment-sampled" && flags.contains(&"--compute-threads") { continue; }
             let mut invalid = words.clone(); invalid.extend_from_slice(flags);
             if let Ok(matches) = crate::candidate_cli::definition().try_get_matches_from(invalid) {
                 let CandidateCommand::SourceInt4(command) = CandidateCommand::from_matches(&matches).unwrap()
@@ -257,6 +262,47 @@ fn sampled_prefill_admits_full_declared_workspace_and_preserves_each_samples_pol
 }
 
 #[test]
+fn sampled_team_prefill_prices_both_workspaces_and_preserves_sample_semantics() {
+    use crate::native_engine::strict_int4::projection::int4_prefill_team_workspace_bytes;
+    for reuse in [false, true] {
+        for rows in ["1", "4", "64"] { for threads in ["2", "4", "64"] {
+            let mut flags = vec!["--input-encoding", "safe-bpe-v1", "--max-selected-rows", "4096"];
+            if reuse { flags.push("--reuse-prefill"); }
+            let (base_args, base) = command(&flags);
+            let baseline = base.validate_one_shot(&base_args).unwrap();
+            flags.extend(["--prefill-rows", rows, "--compute-threads", threads]);
+            let (mut args, sampled) = command(&flags);
+            let admitted = sampled.validate_one_shot(&args).unwrap();
+            let prefill = admitted.prefill.unwrap();
+            let width = threads.parse::<usize>().unwrap();
+            let workers = int4_prefill_team_workspace_bytes(width, args.group_width,
+                prefill.max_batch_rows).unwrap();
+            assert_eq!(admitted.compute.workspace_bytes, workers);
+            assert_eq!(admitted.compute.threads, width);
+            assert_eq!(admitted.minimum_memory_bytes,
+                baseline.minimum_memory_bytes + prefill.max_extra_scratch_bytes + workers);
+            assert_eq!(admitted.native, baseline.native);
+            assert_eq!(admitted.preparation_bytes, baseline.preparation_bytes);
+            assert_eq!(sampled.options(&args).unwrap(), base.options(&base_args).unwrap());
+            assert_eq!(sampled.budget(&args, admitted, 4).unwrap(), base.budget(&base_args, baseline, 4).unwrap());
+            assert_eq!(sampled.work_ceiling(), base.work_ceiling());
+            assert_eq!(sampled.masks(), base.masks());
+            assert_eq!(sampled.prefill_reuse_execution(), base.prefill_reuse_execution());
+            // No population adapter can accidentally inherit one-request
+            // support while omitting its own packed worker reservation.
+            assert!(sampled.validate(&args).is_err());
+            args.memory_mib = (admitted.minimum_memory_bytes - 1) / MIB;
+            let mut output = Vec::new();
+            assert_eq!(sampled.execute(args.clone(), &mut NoRead, &mut output).unwrap_err().exit,
+                ErrorCode::Usage);
+            assert!(output.is_empty());
+            args.memory_mib = admitted.minimum_memory_bytes.div_ceil(MIB);
+            sampled.validate_one_shot(&args).unwrap();
+        } }
+    }
+}
+
+#[test]
 fn sampled_prefill_does_not_double_count_a_larger_source_loading_peak() {
     let (mut base_args, base) = command(&[]);
     base_args.source_preparation_mib = 16384;
@@ -268,15 +314,21 @@ fn sampled_prefill_does_not_double_count_a_larger_source_loading_peak() {
     let admitted = sampled.validate(&args).unwrap();
     assert!(admitted.prefill.unwrap().max_extra_scratch_bytes > 0);
     assert_eq!(admitted.minimum_memory_bytes, original.minimum_memory_bytes);
+    let (mut threaded, sampled) = command(&["--prefill-rows", "64", "--compute-threads", "4"]);
+    threaded.source_preparation_mib = base_args.source_preparation_mib;
+    threaded.memory_mib = base_args.memory_mib;
+    let combined = sampled.validate_one_shot(&threaded).unwrap();
+    assert!(combined.compute.workspace_bytes > 0);
+    assert_eq!(combined.minimum_memory_bytes, original.minimum_memory_bytes);
 }
 
 #[test]
-fn sampled_prefill_refuses_invalid_rows_and_team_combinations_before_private_io() {
+fn sampled_prefill_refuses_invalid_rows_or_team_width_before_private_io() {
     for flags in [
         &["--prefill-rows", "0"][..], &["--prefill-rows", "65"][..],
         &["--prefill-rows", "18446744073709551615"][..],
-        &["--prefill-rows", "1", "--compute-threads", "2"][..],
-        &["--prefill-rows", "64", "--compute-threads", "4", "--input-encoding", "safe-bpe-v1"][..],
+        &["--prefill-rows", "1", "--compute-threads", "0"][..],
+        &["--prefill-rows", "64", "--compute-threads", "65", "--input-encoding", "safe-bpe-v1"][..],
     ] {
         let (args, sampled) = command(flags);
         let mut output = Vec::new();
