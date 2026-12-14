@@ -23,9 +23,13 @@ impl MapCommand {
         self.entities.limits(&self.task, self.max_map_result_bytes)?;
         self.summary.validate(&self.task, self.max_map_result_bytes)?;
         self.keyphrases.validate(&self.task, self.max_map_result_bytes)?;
+        if self.summary.synthesis.synthesize_summary {
+            self.summary.synthesis.check_planning(self.host.planning())?;
+        }
         if !(1..=MAX_BATCH_ROWS).contains(&width) || width > self.max_chunks
-            || self.extraction.prefill()?.is_some() || self.summary.synthesis.synthesize_summary
-            || self.question.synthesis.synthesize_answer
+            || self.extraction.prefill()?.is_some()
+            || self.summary.synthesis.hierarchy.limits(self.summary.synthesis.synthesize_summary)?.is_some()
+            || self.question.synthesis.hierarchy.limits(self.question.synthesis.synthesize_answer)?.is_some()
             || (self.task == "extract" && self.options.is_some()) {
             return Err(CandidateError::Arguments);
         }
@@ -43,12 +47,26 @@ impl MapCommand {
         -> Result<Option<Int8ExtractionMapCohortRequirement>, CandidateError> {
         if self.cohort_selection()?.is_none() { return Ok(None); }
         let budget = self.host.task_budget(limits);
-        Int8ExtractionMapCohortMemoryLimits {
+        let mut required = Int8ExtractionMapCohortMemoryLimits {
             max_chunks: self.cohort_chunks.ok_or(CandidateError::Arguments)?,
             context_tokens: self.host.context_tokens,
             max_output_tokens_per_chunk: u64::from(budget.max_output_tokens),
             max_result_bytes_per_chunk: budget.max_output_bytes,
-        }.requirements().map(Some).map_err(|_| CandidateError::Arguments)
+        }.requirements().map_err(|_| CandidateError::Arguments)?;
+        if self.summary.synthesis.synthesize_summary || self.question.synthesis.synthesize_answer {
+            // Discovery and final synthesis never coexist as native engines.
+            // The continuation still owns one full scalar context and the
+            // original per-task KV allowance, independent of discovery size.
+            let phases = crate::tasks::source_planning::quantized::long::cohort::Int8SourceMapCohortRequirement {
+                native: required.native, workspace_bytes: required.workspace_bytes,
+                max_result_bytes: required.max_result_bytes,
+            }.with_synthesis_context(self.host.context_tokens, budget.max_kv_bytes)
+                .map_err(|_| CandidateError::Arguments)?;
+            required.native = phases.native;
+            required.workspace_bytes = phases.workspace_bytes;
+            required.max_result_bytes = phases.max_result_bytes;
+        }
+        Ok(Some(required))
     }
 }
 

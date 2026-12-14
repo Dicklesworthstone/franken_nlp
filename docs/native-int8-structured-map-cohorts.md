@@ -244,8 +244,9 @@ cause while cleanup and worker joining proceed.
 
 ## Standalone map CLI
 
-The explicit `--cohort-chunks` schedule composes with `--reduce-summary` and
-`--reduce-keyphrases`. For example, with a locally prepared candidate model
+The explicit `--cohort-chunks` schedule composes with `--reduce-summary`,
+`--reduce-keyphrases`, flat `--synthesize-summary` and flat
+`--synthesize-answer`. For example, with a locally prepared candidate model
 and a memory allowance appropriate to the declared context and chunk limits:
 
 ```sh
@@ -284,9 +285,33 @@ exhausted whole-document allowance or failed aggregate verification refuses
 the complete result. The JSON envelope contains the reduced document plus its
 cohort counters and, when requested, compute and source-encoding reports.
 
-Neural `--synthesize-summary` and `--synthesize-answer` still have their own
-schedules and cannot be combined with `--cohort-chunks`. Packed prompt prefill
-also remains a mutually exclusive schedule. Durable job and corpus adapters
-are unchanged. Existing summary/keyphrase occurrence scans retain their
-preexisting internal cancellation boundaries; bounded cancellation latency
-inside those scans has not been established by this change.
+Flat synthesis uses discovery cohorts followed by the existing evidence-only
+scalar continuation:
+
+```sh
+fnlp candidate map document.txt --task summarize \
+  --model candidate.fnlpq --memory-mib 32768 \
+  --synthesize-summary --cohort-chunks 3 --compute-threads 4
+
+fnlp candidate map document.txt --task answer --question question.txt \
+  --model candidate.fnlpq --memory-mib 32768 \
+  --synthesize-answer --cohort-chunks 3 --compute-threads 4 \
+  --input-encoding safe-bpe-v1
+```
+
+The CLI validates flat synthesis selection and the complete phase-memory
+quote before private source/question IO. It plans selected discovery and
+preflights every actual row against authenticated model metadata before
+weights load, while retaining the full dense continuation reserve. The same
+planner and cumulative compact-input ledger then pass to hosted execution.
+The original CLI preflight verifies the complete synthesis result and its
+discovery-only schedule before guarded output serialization, writing and
+flushing. The result separates `document` from `discovery_cohorts`; synthesis work
+is not added to the discovery counters.
+
+Hierarchical synthesis still requires its dedicated schedule and refuses
+`--cohort-chunks`. Packed prompt prefill also remains a mutually exclusive
+schedule. Durable job and corpus adapters are unchanged. Existing
+summary/keyphrase occurrence scans retain their preexisting internal
+cancellation boundaries; bounded cancellation latency inside those scans
+has not been established by this change.

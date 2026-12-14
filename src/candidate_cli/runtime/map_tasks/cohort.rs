@@ -3,6 +3,7 @@
 use super::*;
 mod object;
 mod question;
+mod synthesis;
 use super::super::extraction as compiler;
 use crate::{
     batch::extract::{ExtractionBatchArgs, quantized::Int8ExtractionBatchPlanner,
@@ -64,6 +65,10 @@ fn publication_cap(command: &MapCommand) -> Result<usize, CandidateError> {
 pub(super) fn execute(command: MapCommand, args: CandidateArgs, limits: Limits,
     input: &mut impl Read, output: &mut impl Write) -> Result<(), CandidateError> {
     match command.kind()? {
+        crate::tasks::BuiltInTask::Summarize if command.summary.synthesis.synthesize_summary =>
+            synthesis::summary(command, args, limits, input, output),
+        crate::tasks::BuiltInTask::Answer if command.question.synthesis.synthesize_answer =>
+            synthesis::answer(command, args, limits, input, output),
         crate::tasks::BuiltInTask::Answer => question::execute(command, args, limits, input, output),
         crate::tasks::BuiltInTask::Extract if command.extraction.reconcile_object =>
             object::execute(command, args, limits, input, output),

@@ -46,7 +46,10 @@ fn runtime_rechecks_changed_task_semantics_before_private_io() {
         let mut command = selected(if corrupt == 0 { "answer" } else { "extract" });
         let (args, limits) = command.validate().unwrap();
         match corrupt {
-            0 => command.question.synthesis.synthesize_answer = true,
+            0 => {
+                command.question.synthesis.synthesize_answer = true;
+                command.summary.synthesis.synthesize_summary = true;
+            }
             1 => command.options = Some("private-options.json".into()),
             2 => command.task = "answer".to_owned(),
             _ => command.task = "ner".to_owned(),

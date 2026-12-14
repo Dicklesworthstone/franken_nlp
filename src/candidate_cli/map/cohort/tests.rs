@@ -89,8 +89,8 @@ fn invalid_geometry_and_incompatible_global_modes_refuse_before_io() {
         assert_eq!(selected.execute(&mut NoIo, &mut NoIo), Err(CandidateError::Arguments));
     }
     for (task, flags) in [
-        ("summarize", vec!["--synthesize-summary"]),
-        ("answer", vec!["--synthesize-answer"]),
+        ("summarize", vec!["--synthesize-summary", "--hierarchical-summary"]),
+        ("answer", vec!["--synthesize-answer", "--hierarchical-answer"]),
     ] {
         assert_eq!(selected(task, &flags).execute(&mut NoIo, &mut NoIo),
             Err(CandidateError::Arguments));
@@ -237,4 +237,63 @@ fn question_peak_prices_the_actual_complete_citation_and_occurrence_allowances()
     assert_eq!(small.cohort_requirements(small_limits).unwrap(), large.cohort_requirements(large_limits).unwrap());
     assert_eq!(small.work_ceiling(), large.work_ceiling());
     assert_eq!(small.max_total_mask_node_visits, large.max_total_mask_node_visits);
+}
+
+#[test]
+fn flat_neural_synthesis_composes_with_discovery_cohorts_and_original_task_grants() {
+    for (task, flag) in [("summarize", "--synthesize-summary"), ("answer", "--synthesize-answer")] {
+        let plain = selected(task, &[]);
+        let (_, plain_limits) = plain.validate().unwrap();
+        for width in [1, 3] {
+            for threads in ["1", "4"] {
+                for compact in [false, true] {
+                    let mut flags = vec![flag, "--compute-threads", threads, "--max-selected-rows", "256"];
+                    if compact { flags.extend(["--input-encoding", "safe-bpe-v1"]); }
+                    let mut command = selected(task, &flags);
+                    command.cohort_chunks = Some(width);
+                    let (args, limits) = command.validate().unwrap();
+                    assert_eq!(args.compute.admit_cohort_rows(width).unwrap(), limits.compute);
+                    assert_eq!(command.host.task_budget(limits), plain.host.task_budget(plain_limits));
+                    assert_eq!(command.work_ceiling(), plain.work_ceiling());
+                    assert_eq!(command.max_total_mask_node_visits, plain.max_total_mask_node_visits);
+                    assert_eq!(command.cohort_selection().unwrap().unwrap().max_rows_per_step, 256);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn synthesis_cohort_peak_retains_full_scalar_context_and_complete_evidence_storage() {
+    for (task, flag) in [("summarize", "--synthesize-summary"), ("answer", "--synthesize-answer")] {
+        let mut command = selected(task, &[flag, "--compute-threads", "4"]);
+        let (args, mut limits) = command.validate().unwrap();
+        let required = command.cohort_requirements(limits).unwrap().unwrap();
+        let scalar = crate::native_engine::strict_int8::Int8MemoryRequirement::for_context(command.host.context_tokens).unwrap();
+        assert!(required.native.kv_bytes >= scalar.kv_bytes);
+        assert!(required.native.rope_bytes >= scalar.rope_bytes);
+        assert!(required.native.scratch_payload_bound >= scalar.scratch_payload_bound);
+        let peak = command.extraction.schedule_peak_bytes(&command, &args, limits).unwrap();
+        let plain = selected(task, &["--compute-threads", "4"]);
+        let (plain_args, plain_limits) = plain.validate().unwrap();
+        assert!(peak > plain.extraction.schedule_peak_bytes(&plain, &plain_args, plain_limits).unwrap());
+        command.max_selected_rows = Some(1);
+        assert_eq!(command.cohort_requirements(limits).unwrap().unwrap(), required);
+        assert_eq!(command.extraction.schedule_peak_bytes(&command, &args, limits).unwrap(), peak);
+        limits.memory_bytes = peak;
+        command.extraction.check_schedule_memory(&command, &args, limits).unwrap();
+        limits.memory_bytes -= 1;
+        assert_eq!(command.extraction.check_schedule_memory(&command, &args, limits), Err(CandidateError::Arguments));
+    }
+}
+
+#[test]
+fn changed_synthesis_task_cannot_drop_or_reinterpret_requested_discovery() {
+    for (task, flag, foreign) in [("summarize", "--synthesize-summary", "keyphrases"),
+        ("answer", "--synthesize-answer", "ner")] {
+        let mut command = selected(task, &[flag]);
+        command.validate().unwrap();
+        command.task = foreign.to_owned();
+        assert_eq!(command.cohort_selection().err(), Some(CandidateError::Arguments));
+    }
 }
