@@ -279,6 +279,11 @@ then `NlpEngine::corpus_int4_semantic_source_documents` or
 claimed by only one invocation; it retains the current original/prepared
 input through physical completion.
 
+For authenticated retained populations, use the matching
+[`summarize-semantic-map-job` and `answer-semantic-map-job` commands](int4-semantic-source-document-jobs.md).
+They preserve the same complete combined result, authenticate the fixed
+question and review policy, and retain lifetime work across explicit resume.
+
 Existing single-context [summary/QA review](source-semantic.md) and
 [retained source-review jobs](source-semantic-jobs.md) keep their own evidence
 and persistence contracts.

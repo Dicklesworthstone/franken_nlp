@@ -11,6 +11,7 @@ mod runtime;
 #[cfg(feature = "asupersync-runtime")]
 mod population;
 pub(in crate::candidate_cli::int4) mod corpus;
+pub(in crate::candidate_cli::int4) mod jobs;
 #[cfg(test)]
 mod tests;
 

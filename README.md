@@ -4545,6 +4545,15 @@ and flushes; they default to one document's allowance. Require `run_complete`
 and exit zero for complete-population success. The guide describes the
 record format, cumulative `--max-run-*` flags and admission contract.
 
+The matching `summarize-semantic-map-job start|resume` and
+`answer-semantic-map-job start|resume` commands retain complete reviewed
+documents in the explicit authenticated job store. Resume binds the original
+population, fixed private question, generation/review policies and immutable
+lifetime budgets; only pending records run. A failed review cannot commit a
+generation-only result. See the
+[retained INT4 complete-document review guide](docs/int4-semantic-source-document-jobs.md)
+for input retention, metadata-only completion, materialization and embedding APIs.
+
 The single-request summary and answer review commands also accept
 `--prefill-rows 1..64` for generation and every complete-statement review.
 This composes with `--compute-threads` and compact input. Coordinator prompt

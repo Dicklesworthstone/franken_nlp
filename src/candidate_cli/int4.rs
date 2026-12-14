@@ -167,6 +167,7 @@ enum Int4Task {
     SourceSemantic(crate::candidate_cli::source::Kind, source_semantic::SemanticSourceArgs),
     SourceSemanticDocument(source_semantic::document::DocumentArgs),
     SourceSemanticDocumentCorpus(source_semantic::document::corpus::CorpusArgs),
+    SourceSemanticDocumentJob,
     SourceSemanticBatch(source_semantic::corpus::BatchArgs),
     SourceSemanticJob,
     SourceBatch(source_batch::BatchArgs),
@@ -206,6 +207,7 @@ enum Int4JobCommand {
     Semantic(semantic::jobs::JobCommand),
     SemanticObjectDocument(semantic::document::jobs::JobCommand),
     SourceSemantic(source_semantic::jobs::JobCommand),
+    SourceSemanticDocument(source_semantic::document::jobs::JobCommand),
     ExtractionDocument(extract_document_job::JobCommand),
     Scored(scored_job::JobCommand),
     ClassificationDocument(classify_document_job::JobCommand),
@@ -273,6 +275,7 @@ pub(super) fn definition() -> clap::Command {
         .subcommands(source_semantic::definitions().into_iter().map(prefill::definition))
         .subcommands(source_semantic::document::definitions())
         .subcommands(source_semantic::document::corpus::definitions())
+        .subcommands(source_semantic::document::jobs::definitions())
         .subcommands(source_semantic::corpus::definitions().into_iter().map(prefill::definition))
         .subcommands(source_semantic::jobs::definitions())
         .subcommand(compute::definition(extract_batch::definition()))
@@ -333,6 +336,14 @@ impl Int4Command {
             let (job, args) = semantic::document::jobs::JobCommand::from_matches(matches)?;
             return Ok(Self { task: Int4Task::SemanticObjectDocumentJob, args, batch: None,
                 job: Some(Int4JobCommand::SemanticObjectDocument(job)) });
+        }
+        if matches!(name, "summarize-semantic-map-job" | "answer-semantic-map-job") {
+            let kind = crate::candidate_cli::source::Kind::named(name.trim_end_matches("-semantic-map-job"))
+                .ok_or_else(|| clap::Error::raw(clap::error::ErrorKind::InvalidSubcommand,
+                    "semantic source document job task refused"))?;
+            let (job, args) = source_semantic::document::jobs::JobCommand::from_matches(kind, matches)?;
+            return Ok(Self { task: Int4Task::SourceSemanticDocumentJob, args, batch: None,
+                job: Some(Int4JobCommand::SourceSemanticDocument(job)) });
         }
         if matches!(name, "summarize-semantic-job" | "answer-semantic-job") {
             let kind = crate::candidate_cli::source::Kind::named(name.trim_end_matches("-semantic-job"))
@@ -545,6 +556,9 @@ impl Int4Command {
             Self { task: Int4Task::SemanticObjectDocumentJob, args, batch: None,
                 job: Some(Int4JobCommand::SemanticObjectDocument(job)) } =>
                 return job.run_owned(args, input, &mut output, diagnostics),
+            Self { task: Int4Task::SourceSemanticDocumentJob, args, batch: None,
+                job: Some(Int4JobCommand::SourceSemanticDocument(job)) } =>
+                return job.run_owned(args, input, &mut output, diagnostics),
             Self { task: Int4Task::SourceSemanticJob, args, batch: None,
                 job: Some(Int4JobCommand::SourceSemantic(job)) } =>
                 return job.run_owned(args, input, &mut output, diagnostics),
@@ -608,6 +622,7 @@ impl Int4Command {
         // These executable routes use the typed task failure boundary above.
         if matches!(self.task, Int4Task::SemanticObjectMap(_) | Int4Task::SemanticObjectCorpus(_)
             | Int4Task::SourceSemanticDocument(_) | Int4Task::SourceSemanticDocumentCorpus(_)
+            | Int4Task::SourceSemanticDocumentJob
             | Int4Task::SemanticObjectDocumentJob) {
             return Err(CandidateError::Arguments);
         }
@@ -662,7 +677,7 @@ impl Int4Command {
         }
         let limits = match &self.task {
             Int4Task::SemanticJob | Int4Task::SourceSemanticJob | Int4Task::SourceSemanticDocument(_)
-                | Int4Task::SourceSemanticDocumentCorpus(_)
+                | Int4Task::SourceSemanticDocumentCorpus(_) | Int4Task::SourceSemanticDocumentJob
                 | Int4Task::SemanticObjectMap(_) | Int4Task::SemanticObjectCorpus(_)
                 | Int4Task::SemanticObjectDocumentJob => return Err(CandidateError::Arguments),
             Int4Task::SampledSentiment(_) | Int4Task::SampledSentimentMap(_) | Int4Task::SampledSentimentCorpus(_) | Int4Task::SampledSentimentBatch(_) | Int4Task::SampledSentimentJob | Int4Task::SampledSentimentDocumentJob => return Err(CandidateError::Arguments),
