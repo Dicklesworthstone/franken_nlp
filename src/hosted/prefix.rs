@@ -11,6 +11,10 @@
 
 use std::{error::Error, fmt, sync::Arc};
 
+mod generation;
+pub use generation::{int8_prefix_generation_requirements, Int8PrefixGenerationLimits,
+    Int8PrefixGenerationRequirements};
+
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -174,6 +178,7 @@ pub enum HostedPrefixError {
     Hosted(HostedError),
     Int8(Int8PrefixError),
     Int4(Int4PrefixError),
+    Generation(crate::native_engine::generation::quantized::Int8GenerationError),
     Input,
     Memory,
     WorkMismatch,
@@ -186,6 +191,7 @@ impl fmt::Display for HostedPrefixError {
             Self::Hosted(_) => "hosted prefix admission or physical execution failed",
             Self::Int8(_) => "hosted strict INT8 prefix preparation or continuation failed",
             Self::Int4(_) => "hosted strict INT4 prefix preparation or continuation failed",
+            Self::Generation(_) => "hosted INT8 private-prefix generation failed",
             Self::Input => "invalid hosted prefix or continuation input",
             Self::Memory => "hosted prefix memory envelope refused",
             Self::WorkMismatch => "hosted prefix continuation work did not match its admitted plan",
@@ -206,6 +212,7 @@ impl Error for HostedPrefixError {
             Self::Hosted(error) => Some(error),
             Self::Int8(error) => Some(error),
             Self::Int4(error) => Some(error),
+            Self::Generation(error) => Some(error),
             _ => None,
         }
     }
@@ -219,6 +226,11 @@ impl From<Int8PrefixError> for HostedPrefixError {
 }
 impl From<Int4PrefixError> for HostedPrefixError {
     fn from(error: Int4PrefixError) -> Self { Self::Int4(error) }
+}
+impl From<crate::native_engine::generation::quantized::Int8GenerationError> for HostedPrefixError {
+    fn from(error: crate::native_engine::generation::quantized::Int8GenerationError) -> Self {
+        Self::Generation(error)
+    }
 }
 
 // Value fields drop before the corresponding committed charge in Charged.

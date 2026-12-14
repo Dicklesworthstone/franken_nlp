@@ -28,6 +28,24 @@ impl<'a> Cursor<'a> {
         Ok(Self { plan, output, prompt_cursor: 0, done: false, awaiting_selection: false, marker_consumed: false,
             workspace: policy::Workspace::for_generation(&plan.prompt, p)? })
     }
+    /// Resume only after the native owner authenticates these exact leading
+    /// prompt positions. The sampler still sees the entire original prompt.
+    /// Work describes this invocation, so retained forwards are never charged
+    /// again. A completely retained prompt needs one head projection before
+    /// any feedback token can be appended.
+    pub fn resume_retained_prompt(&mut self, positions: usize) -> Result<bool, GenerationError> {
+        if positions == 0 || positions > self.plan.prompt.len() || self.prompt_cursor != 0
+            || self.done || self.awaiting_selection || self.output.native_work != GenerationWork::default() {
+            return Err(GenerationError::Contract("retained prompt cursor"));
+        }
+        self.prompt_cursor = positions;
+        let needs_selection = positions == self.plan.prompt.len();
+        if needs_selection {
+            self.output.native_work.projected_logits = NANBEIGE_VOCAB_SIZE as u64;
+            self.awaiting_selection = true;
+        }
+        Ok(needs_selection)
+    }
     /// The boolean is true precisely when this forward must select a token.
     pub fn next_token(&self) -> Result<(u32, bool), GenerationError> {
         if self.done || self.awaiting_selection { return Err(GenerationError::Contract("cursor forward phase")); }

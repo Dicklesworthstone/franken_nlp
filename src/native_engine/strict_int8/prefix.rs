@@ -197,6 +197,29 @@ fn check_work(work: Int8Work, budget: Int8RunBudget) -> Result<(), StrictInt8Err
 }
 
 impl<'weights> StrictInt8Engine<'weights> {
+    /// Closed generation drivers must bind their full prompt to the imported
+    /// prefix before opening a session. A matching length is insufficient:
+    /// authenticate exact tokens, roles, namespace, identity and kernel route.
+    pub(crate) fn validate_prefix_input<C: DecodeStepControl>(
+        &self, identity: &ExecutionIdentity, input: PrefixInput<'_>, control: &mut C,
+    ) -> Result<usize, StrictInt8Error> {
+        let prefix = self.prefix.as_ref().ok_or(StrictInt8Error::Prefix)?;
+        let positions = prefix.positions();
+        if self.state.active || self.state.poisoned {
+            return Err(StrictInt8Error::EngineUnavailable);
+        }
+        if self.cache.prefix_positions() != positions || !self.cache.all_slots_have_len(positions) {
+            return Err(StrictInt8Error::Cache);
+        }
+        let kernel = Int8Kernel::detect(self.weights.kernel_kind()).map_err(|_| StrictInt8Error::Prefix)?;
+        prefix.0.key.check(identity, PrefixRoute::strict_int8(kernel), input,
+            self.cache.capacity_positions(), control).map_err(|error| match error {
+                PrefixError::Cancelled(cause) => StrictInt8Error::Cancelled(cause),
+                _ => StrictInt8Error::Prefix,
+            })?;
+        Ok(positions)
+    }
+
     /// Revalidate authority before allocation, retain shared immutable state,
     /// and allocate only the continuation's private KV capacity.
     #[allow(clippy::too_many_arguments)]

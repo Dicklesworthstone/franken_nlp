@@ -195,4 +195,6 @@ impl<C: DecodeStepControl> Driver for Int8Session<'_, '_, C> {
 
 #[cfg(test)] mod tests;
 mod prefill;
+mod prefix;
+pub use prefix::{Int8PrefixGenerationBudget, INT8_PREFIX_GENERATION_VERSION};
 pub mod cohort;

@@ -1,4 +1,5 @@
 //! Real compiler/cursor/driver wiring with synthetic logits; no model parity.
+mod prefix;
 use super::*;
 use super::super::tests::{BoundaryCancellation, CANCELLATION_KINDS, CancellingDecoder, CancellingSink};
 

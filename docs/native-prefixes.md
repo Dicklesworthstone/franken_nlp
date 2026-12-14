@@ -22,6 +22,8 @@ also does not establish model parity, task quality, or a measured speedup.
 | Process-admitted preparation | `NlpEngine::prepare_int4_prefix` | `NlpEngine::prepare_int8_prefix` |
 | Process-retained handle | `ResidentInt4Prefix` | `ResidentInt8Prefix` |
 | Hosted selected next-token logits | `NlpEngine::execute_int4_prefix_logits` | `NlpEngine::execute_int8_prefix_logits` |
+| Explicit native generation | Not yet exposed | `Int8GenerationPlan::execute_from_prefix` and `execute_from_prefix_with_sink` |
+| Hosted buffered generation | Not yet exposed | `NlpEngine::execute_int8_prefix_generation` |
 
 Native types live under `native_engine::strict_int4` or
 `native_engine::strict_int8`; the hosted types live under `hosted::prefix`.
@@ -155,6 +157,99 @@ The analogous INT8 APIs use `Int8PrefixBudget`, `Int8MemoryBudget`,
 `Int8RunBudget` and `Int8Kernel`. They bind the checked INT8 artifact identity
 rather than the INT4 source-candidate recipe.
 
+## INT8 generation from a retained prompt
+
+Compile the **complete prompt** with `Int8GenerationPlan::compile` first.
+Prepare its leading token IDs and exact roles with a `PrefixRequest` whose
+identity is `plan.execution_identity().clone()`. The prepared prefix may cover
+part or all of the prompt. Keep the same opaque `ResidentInt8Prefix` to generate
+additional independent samples; each invocation owns a private continuation.
+
+The canonical prefix identity includes the full prompt digest. Repeating the
+same prompt with a different item, sample index or sampling policy can reuse
+its prepared prefix when the existing identity projection permits it. Changing
+the complete prompt requires fresh preparation even if its leading tokens are
+unchanged. Callers must not rewrite the identity to force a match.
+
+The following function consumes an already compiled plan and a matching
+resident prefix. It quotes the complete additional invocation reservation
+before execution, including the transferred plan's allocated capacities.
+
+```rust
+use franken_nlp::{NlpEngine, hosted::{CancellationToken, HostedOutput}};
+use franken_nlp::hosted::prefix::{
+    HostedPrefixError, Int8PrefixGenerationLimits, PrefixHostLimits,
+    ResidentInt8Prefix, int8_prefix_generation_requirements,
+};
+use franken_nlp::native_engine::{
+    generation::quantized::{Int8GenerationPlan, Int8GenerationRun},
+    strict_int8::{Int8MemoryBudget, Int8RunBudget},
+};
+
+fn generate_from_prefix(
+    engine: &NlpEngine,
+    prefix: &ResidentInt8Prefix,
+    plan: Int8GenerationPlan,
+    request_seq: u64,
+    host: PrefixHostLimits,
+    cancellation: CancellationToken,
+) -> Result<HostedOutput<Int8GenerationRun>, HostedPrefixError> {
+    let work = plan.prefix_work(prefix.positions())?;
+    let suffix_capacity = usize::try_from(work.forward_positions)
+        .map_err(|_| HostedPrefixError::Memory)?;
+    let memory = prefix.continuation_requirements(suffix_capacity)?;
+    let limits = Int8PrefixGenerationLimits {
+        suffix_capacity,
+        memory: Int8MemoryBudget {
+            max_kv_bytes: memory.kv_bytes,
+            max_rope_bytes: memory.rope_bytes,
+            max_scratch_payload_bytes: memory.scratch_payload_bound,
+        },
+        native: Int8RunBudget::exact(work),
+        max_sampler_bytes: plan.sampler_bytes(),
+        host,
+    };
+    let _additional_process_bytes =
+        int8_prefix_generation_requirements(&plan, prefix.positions(), limits)?
+            .total_bytes()?;
+    // The hosted call reserves this same quote in its installed resource domain.
+    engine.execute_int8_prefix_generation(prefix, plan, request_seq, limits, cancellation)
+}
+```
+
+`request_seq` is nonzero. `suffix_capacity` includes every remaining prompt
+position plus at most `max_new_tokens - 1` generated feedback positions. A
+fully retained prompt with `max_new_tokens = 1` therefore admits **zero private
+KV and zero decoder forwards**, while still paying for one complete head
+projection, the sampler, output and full-context scratch. No placeholder token
+is fed back to obtain that first decision.
+
+Generation uses the existing cursor and resident model's pinned byte decoder.
+The complete prompt remains in repetition/presence/frequency history. Seeded
+draw addresses, greedy tie handling, stop suffixes, EOS, byte limits and optional
+full-vocabulary raw logprobs retain their cold-generation semantics. The result
+is an `Int8GenerationRun` with raw generated content bytes and the distinct
+`INT8_PREFIX_GENERATION_VERSION`; it does not apply chat-specific finalization.
+Its native work reports only this continuation's physical work. Preparation
+work remains available separately on the prefix handle.
+
+Direct native users import with `StrictInt8Engine::from_prefix`, then call
+`preflight_from_prefix`, `execute_from_prefix` or
+`execute_from_prefix_with_sink` with the original `PrefixInput`, full plan
+identity and an `Int8PrefixGenerationBudget`. The last method uses the existing
+two-phase token sink. A failed decoder, sink, native operation or cancellation
+aborts the private engine and never retries a token. Existing cold generation
+entry points continue to reject imported engines.
+
+The hosted route retains its shared prefix/model owner and private reservations
+inside the owned blocking invocation. Native state retires before its scratch
+claims; the caller receives a guarded result only after physical completion.
+Cancellation preserves the typed native or hosted stop and cannot publish a
+successful terminal result while work is still active. The prefix's resident
+charges are separate from the additional quote and remain live until its last
+owner retires. These modeled commitments include caller-supplied allocator
+headroom and do not claim a measured RSS bound.
+
 ## Native session lifecycle
 
 For direct native use, call `prepare_int4_prefix` or `prepare_int8_prefix` with
@@ -226,6 +321,14 @@ not fabricated saved work or a performance receipt.
 unpadded retention, invalid geometry, saturating public quote arithmetic,
 absolute-position attention work, and final-head work. The separate
 `tests/kv_prefix.rs` suite covers page addressing and eager-attention readers.
+
+The private `generation/quantized/tests/prefix.rs` definitions compare cold and
+retained-prefix cursor behavior for empty/nonempty prompt suffixes, full prompt
+history, addressed sampling, raw logprobs, stops, every cancellation cause,
+native failure and exact absolute-position work. Hosted generation definitions
+check zero-private-KV admission, every work/memory/sampler axis, spare allocated
+capacities, output retention and arithmetic refusal. These synthetic and pure
+quote definitions do not compare actual INT8 model outputs.
 
 The ignored `real_int4_prefix_matches_complete_prefill_and_resets_each_divergent_suffix`
 fixture loads one existing digest-pinned INT4 snapshot and compares real
