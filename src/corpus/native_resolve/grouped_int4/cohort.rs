@@ -7,6 +7,7 @@ use super::*;
 use crate::native_engine::{int4::PackedInt4Kernel,
     strict_int4::{Int4MemoryBudget, Int4MemoryRequirement, Int4ModelWeights,
         cohort::{Int4CohortEngine, MAX_INT4_SEQUENCES},
+        projection::Int4ProjectionExecutor,
         scoring::cohort::{self as native, CompiledRequest, Int4CandidateCohortRun,
             Int4ScoredCohort, Int4ScoringCohortBudget}}};
 
@@ -115,7 +116,26 @@ impl PreparedInt4Resolution<'_, '_, '_> {
         weights: &Int4ModelWeights, kernel: PackedInt4Kernel, cohort_pairs: usize,
         budget: Int4ResolutionCohortBudget, control: &mut C)
         -> Result<Int4ResolutionCohortRun, Int4ResolveError> {
+        self.execute_cohorts_with_executor(admitted, weights, kernel, cohort_pairs, budget, control, None)
+    }
+
+    /// The caller owns one fixed team across all windows and dependent phases.
+    /// Only a short reborrow enters a native window; no new work allowance or
+    /// projection capacity is created at a pair boundary.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_cohorts_with_executor<C: DecodeStepControl>(self, admitted: &[ExecutionIdentity],
+        weights: &Int4ModelWeights, kernel: PackedInt4Kernel, cohort_pairs: usize,
+        budget: Int4ResolutionCohortBudget, control: &mut C,
+        mut projection: Option<&mut dyn Int4ProjectionExecutor>)
+        -> Result<Int4ResolutionCohortRun, Int4ResolveError> {
         self.check_cohort_model(admitted, weights.identity(), control)?;
+        check_pairs(cohort_pairs)?;
+        if let Some(team) = projection.as_ref() {
+            if team.model_identity() != weights.identity() || team.kernel_kind() != kernel.kind()
+                || team.max_batch_rows() < cohort_pairs * 2 {
+                return Err(StrictInt4Error::ProjectionExecutor.into());
+            }
+        }
         let planner = self.inner.planner;
         let task = self.task_budget();
         let width = self.group_width;
@@ -125,6 +145,9 @@ impl PreparedInt4Resolution<'_, '_, '_> {
                 resolve::checkpoint(control)?;
                 let requests = compiled_requests(pairs, &window.schedules, planner, task)?;
                 let mut engine = Int4CohortEngine::new(weights, &window.contexts, budget.memory)?.with_kernel(kernel);
+                if let Some(team) = projection.as_mut() {
+                    engine = engine.with_projection_executor(&mut **team)?;
+                }
                 let run = native::execute_compiled_with(&mut engine, &requests, window.budget(budget), control,
                     |run, control| finish_window(run, window, progress, width, planner.eos, expected,
                         budget.max_output_bytes.min(MAX_OUTPUT_BYTES), control))?;

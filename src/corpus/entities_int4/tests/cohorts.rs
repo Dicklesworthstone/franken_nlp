@@ -52,6 +52,18 @@ fn vocabulary() -> ExtractionVocabulary {
 }
 
 #[test]
+fn persistent_team_capacity_contains_both_pair_orders_and_each_discovery_phase() {
+    for (ner, pairs, rows) in [(None, None, 1), (Some(5), None, 5), (None, Some(1), 2),
+        (Some(3), Some(4), 8), (Some(9), Some(2), 9), (Some(64), Some(32), 64)] {
+        assert_eq!(schedule(ner, pairs).max_projection_rows().unwrap(), rows);
+    }
+    for (ner, pairs) in [(Some(0), None), (Some(65), None), (None, Some(0)),
+        (None, Some(33)), (Some(1), Some(usize::MAX))] {
+        assert!(matches!(schedule(ner, pairs).max_projection_rows(), Err(Int4EntityError::InvalidLimits)));
+    }
+}
+
+#[test]
 fn independently_selected_native_phases_quote_the_peak_instead_of_summing_engines() {
     let c = config();
     let serial = schedule(None, None).requirements(&c, CONTEXT, PREPARATION, 32).unwrap();

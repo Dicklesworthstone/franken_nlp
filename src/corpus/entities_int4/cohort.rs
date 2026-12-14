@@ -7,7 +7,7 @@ use crate::{
         constrained_int4::cohort::Int4JsonCohortBudget,
         int4::PackedInt4Kernel,
         strict_int4::{Int4MemoryBudget, Int4MemoryRequirement, Int4ModelWeights,
-            cohort::{Int4CohortEngine, MAX_INT4_SEQUENCES}},
+            cohort::{Int4CohortEngine, MAX_INT4_SEQUENCES}, projection::Int4ProjectionExecutor},
     },
     tasks::{extract::grouped_int4::cohort::Int4ExtractCohortBudget,
         source_planning::grouped_int4::{
@@ -82,6 +82,15 @@ impl Int4EntitySchedule {
         Ok(())
     }
 
+    /// Fixed projection capacity for the complete invocation. Discovery and
+    /// resolution run in separate phases; both presentation orders occupy a
+    /// row for every selected pair. An ungrouped phase needs one row.
+    pub fn max_projection_rows(self) -> Result<usize, Int4EntityError> {
+        self.validate()?;
+        Ok(self.ner_cohort_chunks.unwrap_or(1).max(
+            self.pair_cohort_pairs.map_or(1, |pairs| pairs * 2)))
+    }
+
     /// No source/model IO or native allocation. Each source row and pair head
     /// keeps its original single-context budget. The two native phases never
     /// overlap, so the native and cursor quotes use componentwise maxima.
@@ -147,12 +156,30 @@ impl PreparedInt4EntityCorpus {
         vocabulary: &ExtractionVocabulary, kernel: PackedInt4Kernel,
         schedule: Int4EntitySchedule, budget: Int4EntityCohortBudget, control: &mut C)
         -> Result<Int4EntityCohortRun, Int4EntityError> {
+        self.execute_cohorts_with_executor(weights, vocabulary, kernel, schedule, budget, control, None)
+    }
+
+    /// Reuse the caller's admitted team through discovery, both scoring
+    /// orders and serial fallback phases, without renewing a phase budget.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_cohorts_with_executor<C: DecodeStepControl>(self, weights: &Int4ModelWeights,
+        vocabulary: &ExtractionVocabulary, kernel: PackedInt4Kernel,
+        schedule: Int4EntitySchedule, budget: Int4EntityCohortBudget, control: &mut C,
+        mut projection: Option<&mut dyn Int4ProjectionExecutor>)
+        -> Result<Int4EntityCohortRun, Int4EntityError> {
         resolve::checkpoint(control)?;
         if schedule.ner_cohort_chunks.is_none() && schedule.pair_cohort_pairs.is_none() {
             return Err(Int4EntityError::InvalidLimits);
         }
         validate(&self.config, &self.source, &self.source_identity, &self.resolution_identity, weights.identity())?;
         if weights.identity() != &self.model { return Err(Int4EntityError::Identity); }
+        let rows = schedule.max_projection_rows()?;
+        if let Some(team) = projection.as_ref() {
+            if team.model_identity() != weights.identity() || team.kernel_kind() != kernel.kind()
+                || team.max_batch_rows() < rows {
+                return Err(StrictInt4Error::ProjectionExecutor.into());
+            }
+        }
         let required = schedule.requirements(&self.config, budget.context_tokens,
             budget.preparation_reserve_bytes, self.group_width())?;
         check_budget(required, budget)?;
@@ -165,7 +192,8 @@ impl PreparedInt4EntityCorpus {
         let maps = if let Some(count) = schedule.ner_cohort_chunks {
             collect_windows(inputs, &config, width, count, control, |requests, control| {
                 let run = execute_discovery_window(requests, &source, &source_identity,
-                    &config, weights, vocabulary, kernel, budget, required.max_ner_result_bytes, control)?;
+                    &config, weights, vocabulary, kernel, budget, required.max_ner_result_bytes, control,
+                    projection.as_mut().map(|team| &mut **team as &mut dyn Int4ProjectionExecutor))?;
                 discovery.add(&run, requests.len())?;
                 Ok(run.sequences)
             })?
@@ -174,6 +202,9 @@ impl PreparedInt4EntityCorpus {
         } else {
             let row = Int4MemoryRequirement::for_context(budget.context_tokens, width)?;
             let mut engine = StrictInt4Engine::new(weights, budget.context_tokens, memory_budget(row))?.with_kernel(kernel);
+            if let Some(team) = projection.as_mut() {
+                engine = engine.with_projection_executor(&mut **team)?;
+            }
             let maps = collect(inputs, &config, width, control, |text, chunk, control| {
                 let plan = source_plan(text, &source, &source_identity, &config, width, control)?;
                 check_rebuilt(chunk, &plan)?;
@@ -203,10 +234,11 @@ impl PreparedInt4EntityCorpus {
         }
         let (resolution, pair_cohorts, pair_group_steps, pair_projection_groups) =
             if let Some(count) = schedule.pair_cohort_pairs {
-                let run = prepared.execute_cohorts_with_control(&admitted, weights, kernel, count,
+                let run = prepared.execute_cohorts_with_executor(&admitted, weights, kernel, count,
                     Int4ResolutionCohortBudget { native: Int4RunBudget::exact(pair_work),
                         memory: budget.native_memory, max_task_workspace_bytes: budget.max_workspace_bytes,
-                        max_output_bytes: required.max_pair_result_bytes }, control)?;
+                        max_output_bytes: required.max_pair_result_bytes }, control,
+                    projection.as_mut().map(|team| &mut **team as &mut dyn Int4ProjectionExecutor))?;
                 if run.schema_version != 1 || run.execution != INT4_RESOLUTION_COHORT_EXECUTION
                     || run.pair_cohorts != pair_count.div_ceil(count) {
                     return Err(Int4EntityError::Accounting);
@@ -217,6 +249,9 @@ impl PreparedInt4EntityCorpus {
             } else {
                 let row = Int4MemoryRequirement::for_context(budget.context_tokens, width)?;
                 let mut engine = StrictInt4Engine::new(weights, budget.context_tokens, memory_budget(row))?.with_kernel(kernel);
+                if let Some(team) = projection.as_mut() {
+                    engine = engine.with_projection_executor(&mut **team)?;
+                }
                 let output = prepared.execute_with_control(&admitted, &mut engine,
                     Int4ScoringBudget { native: Int4RunBudget::exact(pair_work),
                         max_kv_bytes: config.scoring.planning.per_head.max_kv_bytes }, control)?;
@@ -282,7 +317,8 @@ pub(super) fn preflight_discovery<C: DecodeStepControl>(compiled: &CompiledInput
 fn execute_discovery_window<C: DecodeStepControl>(rows: &[ChunkRequest<'_>], source: &SourceTaskPlanner,
     identity: &ExecutionIdentity, config: &Int4EntityConfig, weights: &Int4ModelWeights,
     vocabulary: &ExtractionVocabulary, kernel: PackedInt4Kernel, budget: Int4EntityCohortBudget,
-    max_result_bytes: u64, control: &mut C) -> Result<Int4SourceCohortRun, Int4EntityError> {
+    max_result_bytes: u64, control: &mut C, projection: Option<&mut dyn Int4ProjectionExecutor>)
+    -> Result<Int4SourceCohortRun, Int4EntityError> {
     if rows.is_empty() || rows.len() > MAX_INT4_SEQUENCES { return Err(Int4EntityError::InvalidLimits); }
     let mut plans = reserved(rows.len())?;
     let mut contexts = [0; MAX_INT4_SEQUENCES];
@@ -307,6 +343,9 @@ fn execute_discovery_window<C: DecodeStepControl>(rows: &[ChunkRequest<'_>], sou
     }
     let masks = mul(config.masks.max_visits_per_item, rows.len() as u64)?;
     let mut engine = Int4CohortEngine::new(weights, &contexts[..rows.len()], memory_budget(required))?.with_kernel(kernel);
+    if let Some(team) = projection {
+        engine = engine.with_projection_executor(team)?;
+    }
     let result = source_group::execute(&mut engine, &requests, vocabulary,
         Int4ExtractCohortBudget { decode: Int4JsonCohortBudget { native: Int4RunBudget::exact(work),
             max_kv_bytes: required.kv_bytes, max_mask_node_visits: masks, max_result_bytes },
