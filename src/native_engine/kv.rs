@@ -9,6 +9,12 @@ use std::{array, cell::RefCell, rc::Rc};
 
 use super::tensor::Bf16;
 
+mod prefix;
+pub use prefix::{
+    KV_PREFIX_VERSION, KvCacheAllocation, KvPrefix, KvPrefixBudget, KvPrefixError,
+    KvPrefixRequirements,
+};
+
 /// Physical decoder layers shared by the two logical passes.
 pub const PHYSICAL_LAYER_COUNT: usize = 22;
 /// Logical decoder passes per token.
@@ -435,11 +441,15 @@ impl KvSlot {
 pub struct KvCache {
     slots: [KvSlot; KV_SLOT_COUNT],
     capacity_positions: usize,
+    prefix: Option<KvPrefix>,
 }
 
 impl KvCache {
     /// Preallocates K and V vectors for every slot through `max_positions`.
     pub fn try_with_capacity(max_positions: usize) -> Result<Self, KvCacheError> {
+        max_positions.checked_mul(KV_BYTES_PER_TOKEN).ok_or(
+            KvCacheError::CapacityOverflow { positions: max_positions },
+        )?;
         let element_capacity = max_positions.checked_mul(KV_ELEMENTS_PER_POSITION).ok_or(
             KvCacheError::CapacityOverflow {
                 positions: max_positions,
@@ -465,6 +475,56 @@ impl KvCache {
         Ok(Self {
             slots,
             capacity_positions: max_positions,
+            prefix: None,
+        })
+    }
+
+    /// Retain immutable prefix pages and provision only a private continuation.
+    /// No prefix payload or partial final page is copied during this fork.
+    pub fn try_with_prefix(prefix: &KvPrefix, suffix_capacity: usize) -> Result<Self, KvCacheError> {
+        let capacity_positions = prefix.positions().checked_add(suffix_capacity)
+            .filter(|&n| n.checked_mul(KV_BYTES_PER_TOKEN).is_some())
+            .ok_or(KvCacheError::CapacityOverflow { positions: suffix_capacity })?;
+        let mut cache = Self::try_with_capacity(suffix_capacity)?;
+        cache.capacity_positions = capacity_positions;
+        cache.prefix = Some(prefix.clone());
+        Ok(cache)
+    }
+
+    /// Immutable baseline visible in every slot of this continuation.
+    #[must_use]
+    pub fn prefix_positions(&self) -> usize {
+        self.prefix.as_ref().map_or(0, KvPrefix::positions)
+    }
+
+    /// Positions reserved solely for this cache's private continuation.
+    #[must_use]
+    pub fn private_suffix_capacity(&self) -> usize {
+        self.capacity_positions - self.prefix_positions()
+    }
+
+    /// Report actual Vec capacities separately from shared page ownership.
+    pub fn allocation(&self) -> Result<KvCacheAllocation, KvCacheError> {
+        let overflow = || KvCacheError::CapacityOverflow { positions: self.capacity_positions };
+        let mut private_payload_bytes = 0_u64;
+        for slot in &self.slots {
+            let bytes = slot.keys.capacity().checked_add(slot.values.capacity())
+                .and_then(|n| n.checked_mul(size_of::<u16>()))
+                .and_then(|n| u64::try_from(n).ok())
+                .ok_or_else(overflow)?;
+            private_payload_bytes = private_payload_bytes.checked_add(bytes).ok_or_else(overflow)?;
+        }
+        let (shared_payload_bytes, shared_metadata_bytes) = self.prefix.as_ref().map_or(
+            (0, 0), |prefix| {
+                let memory = prefix.memory_requirements();
+                (memory.payload_bytes, memory.metadata_bytes)
+            },
+        );
+        Ok(KvCacheAllocation {
+            shared_payload_bytes,
+            shared_metadata_bytes,
+            private_payload_bytes,
+            private_metadata_bytes: u64::try_from(size_of::<Self>()).map_err(|_| overflow())?,
         })
     }
 
@@ -538,8 +598,9 @@ impl KvCache {
             });
         }
 
+        let prefix_positions = self.prefix_positions();
         let target = &mut self.slots[slot];
-        let expected_position = target.len_positions();
+        let expected_position = prefix_positions + target.len_positions();
         if position != expected_position {
             return Err(KvCacheError::NonAppendPosition {
                 slot,
@@ -550,8 +611,21 @@ impl KvCache {
         Ok(target)
     }
 
-    /// Removes all logical positions while retaining the engine-build buffers.
+    /// Remove all logical positions and release an imported shared prefix.
+    /// Private buffers remain reserved. A formerly prefixed cache now has only
+    /// its private suffix capacity; an ordinary cache keeps its full capacity.
+    /// Session retirement uses reset_to_prefix instead when the baseline is reusable.
     pub fn clear(&mut self) {
+        let private_capacity = self.private_suffix_capacity();
+        self.reset_to_prefix();
+        self.prefix = None;
+        self.capacity_positions = private_capacity;
+    }
+
+    /// Discard all private positions, including an interrupted partial forward,
+    /// while retaining the immutable baseline and every private reservation.
+    /// This is the infallible session-retirement path; it never edits a page.
+    pub fn reset_to_prefix(&mut self) {
         for slot in &mut self.slots {
             slot.keys.clear();
             slot.values.clear();
@@ -562,7 +636,9 @@ impl KvCache {
     /// a completed prefix of this length in all 44 slots before starting.
     /// A cancellation can leave a different subset of slots one row ahead.
     pub(super) fn discard_incomplete_forward(&mut self, completed_positions: usize) {
-        let keep = completed_positions * KV_ELEMENTS_PER_POSITION;
+        let private_positions = completed_positions.checked_sub(self.prefix_positions())
+            .expect("a failed forward starts at or after the immutable baseline");
+        let keep = private_positions * KV_ELEMENTS_PER_POSITION;
         for slot in &mut self.slots {
             debug_assert!(slot.keys.len() >= keep && slot.values.len() >= keep);
             slot.keys.truncate(keep);
@@ -574,22 +650,26 @@ impl KvCache {
     pub fn len_for_slot(&self, slot: usize) -> Result<usize, KvCacheError> {
         self.slots
             .get(slot)
-            .map(KvSlot::len_positions)
+            .map(|values| self.prefix_positions() + values.len_positions())
             .ok_or(KvCacheError::InvalidSlot { slot })
     }
 
     /// Total `(slot, position)` pairs populated across all 44 slots.
     #[must_use]
     pub fn occupied_slot_positions(&self) -> usize {
-        self.slots.iter().map(KvSlot::len_positions).sum()
+        self.prefix_positions() * KV_SLOT_COUNT
+            + self.slots.iter().map(KvSlot::len_positions).sum::<usize>()
     }
 
     /// Whether every logical slot contains exactly `positions` entries.
     #[must_use]
     pub fn all_slots_have_len(&self, positions: usize) -> bool {
+        let Some(private_positions) = positions.checked_sub(self.prefix_positions()) else {
+            return false;
+        };
         self.slots
             .iter()
-            .all(|slot| slot.len_positions() == positions)
+            .all(|slot| slot.len_positions() == private_positions)
     }
 
     /// Reads the K vector at one logical slot and token position.
@@ -612,7 +692,8 @@ impl KvCache {
             .slots
             .get(slot)
             .ok_or(KvCacheError::InvalidSlot { slot })?;
-        let available_positions = source.len_positions();
+        let prefix_positions = self.prefix_positions();
+        let available_positions = prefix_positions + source.len_positions();
         if position >= available_positions {
             return Err(KvCacheError::NonAppendPosition {
                 slot,
@@ -620,7 +701,12 @@ impl KvCache {
                 received_position: position,
             });
         }
-        let start = position * KV_ELEMENTS_PER_POSITION;
+        if position < prefix_positions {
+            return Ok(self.prefix.as_ref()
+                .expect("a visible prefix retains its immutable pages")
+                .vector_at(slot, position, vector));
+        }
+        let start = (position - prefix_positions) * KV_ELEMENTS_PER_POSITION;
         let end = start + KV_ELEMENTS_PER_POSITION;
         Ok(match vector {
             KvVector::Key => &source.keys[start..end],
@@ -1497,12 +1583,14 @@ impl Drop for KvSlabCache {
 pub enum KvRewindError {
     IncompletePosition { slot: usize },
     BeyondCompleted { requested: usize, completed: usize },
+    BeforePrefix { requested: usize, prefix_positions: usize },
 }
 impl std::fmt::Display for KvRewindError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::IncompletePosition { .. } => f.write_str("cannot rewind an incomplete 44-slot position"),
             Self::BeyondCompleted { .. } => f.write_str("cannot rewind beyond completed KV positions"),
+            Self::BeforePrefix { .. } => f.write_str("cannot rewind before the immutable KV baseline"),
         }
     }
 }
@@ -1526,13 +1614,17 @@ impl KvCache {
                 return Err(KvRewindError::IncompletePosition { slot });
             }
         }
-        let completed = elements / KV_ELEMENTS_PER_POSITION;
+        let prefix_positions = self.prefix_positions();
+        let completed = prefix_positions + elements / KV_ELEMENTS_PER_POSITION;
         if positions > completed {
             return Err(KvRewindError::BeyondCompleted { requested: positions, completed });
         }
-        // positions <= completed proves this multiplication cannot exceed the
-        // existing Vec length; it is not an unchecked allocation calculation.
-        let keep = positions * KV_ELEMENTS_PER_POSITION;
+        if positions < prefix_positions {
+            return Err(KvRewindError::BeforePrefix { requested: positions, prefix_positions });
+        }
+        // The checked logical range proves the private element count cannot
+        // exceed the existing Vec length; immutable pages are never truncated.
+        let keep = (positions - prefix_positions) * KV_ELEMENTS_PER_POSITION;
         for slot in &mut self.slots {
             slot.keys.truncate(keep);
             slot.values.truncate(keep);
