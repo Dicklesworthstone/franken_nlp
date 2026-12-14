@@ -2,7 +2,7 @@
 //! Input/plans and publication staging remain charged through write and flush.
 use super::*;
 use std::{fs::File, io::BufReader, time::{Duration, Instant}};
-use crate::{NlpEngine, ResourceHostConfig, RuntimePreset, LeakResponsePolicy, MemoryClass,
+use crate::{NlpEngine, MemoryClass,
     hosted::{CancellationToken, Int4LoadLimits, RunLimits, ResidentInt4,
         grouped_int4::batch::{Int4BatchHostLimits, Int4ChatBatchMember}},
     native_engine::{decode::{DecodeCancellationKind, DecodeStepControl},
@@ -17,17 +17,14 @@ pub(super) fn execute(args: Int4Args, batch: BatchArgs, limits: BatchLimits,
     let fresh = batch.validate(&args)?;
     if fresh.common.minimum_memory_bytes != limits.common.minimum_memory_bytes
         || fresh.publication_bytes != limits.publication_bytes
+        || fresh.common.compute != limits.common.compute
         || !super::super::prefill::matches(&args, limits.common)?
         || limits.common.kernel.kind() != args.kernel { return Err(CandidateError::Arguments); }
     let limits = fresh;
     let started = Instant::now(); let deadline = Duration::from_secs(args.timeout_seconds);
     let remaining = || deadline.checked_sub(started.elapsed()).filter(|d| !d.is_zero()).ok_or(CandidateError::Timeout);
-    let engine = NlpEngine::builder().resource_config(ResourceHostConfig {
-        runtime_preset: RuntimePreset::CurrentThread, runtime_workers: 1,
-        max_blocking_coordinators: 1, scoped_cpu_children_per_coordinator: 0,
-        helper_threads: 0, thread_ceiling: 2, memory_ceiling_bytes: limits.common.memory_bytes,
-        leak_response_policy: LeakResponsePolicy::RecordAndEscalate,
-    }).build().map_err(|_| CandidateError::Runtime)?;
+    let engine = NlpEngine::builder().resource_config(compute::resource_config(limits.common))
+        .build().map_err(|_| CandidateError::Runtime)?;
     let lease = engine.resources().acquire_lease();
     let _preparation = lease.reserve(MemoryClass::JobBuffers, limits.common.preparation_bytes)
         .map_err(|_| CandidateError::Memory)?.commit().map_err(|_| CandidateError::Memory)?;
@@ -66,10 +63,19 @@ pub(super) fn execute(args: Int4Args, batch: BatchArgs, limits: BatchLimits,
             file_bytes: limits.common.snapshot_need.file_bytes });
     }
     host_limits.run.max_elapsed = remaining()?;
-    let result = match limits.common.prefill {
-        None => engine.execute_int4_chat_batch(&model, members, host_limits, limits.common.kernel, cancellation),
-        Some(prefill) => engine.execute_int4_chat_batch_packed(&model, members, host_limits,
-            limits.common.kernel, prefill, cancellation),
+    let result = if limits.common.compute.threads == 1 {
+        match limits.common.prefill {
+            None => engine.execute_int4_chat_batch(&model, members, host_limits, limits.common.kernel, cancellation),
+            Some(prefill) => engine.execute_int4_chat_batch_packed(&model, members, host_limits,
+                limits.common.kernel, prefill, cancellation),
+        }.map(compute::Completion::serial)
+    } else {
+        match limits.common.prefill {
+            None => engine.execute_int4_chat_batch_with_threads(&model, members, host_limits,
+                limits.common.kernel, limits.common.compute.threads, cancellation),
+            Some(prefill) => engine.execute_int4_chat_batch_packed_with_threads(&model, members, host_limits,
+                limits.common.kernel, prefill, limits.common.compute.threads, cancellation),
+        }.map(compute::Completion::Team)
     }.map_err(|_| CandidateError::Execution)?;
     remaining()?;
     // The guard is live while its result is borrowed for serialization. No
@@ -85,6 +91,7 @@ pub(super) fn execute(args: Int4Args, batch: BatchArgs, limits: BatchLimits,
     };
     let response = input_encoding::Response { response: &response,
         input_encoding: input_encoding::reported_policy(planner.document_encoding()) };
+    let response = compute::Response { response: &response, compute: result.compute() };
     publish_checked(&response, limits.publication_bytes, output, &|| remaining().map(|_| ()))
 }
 

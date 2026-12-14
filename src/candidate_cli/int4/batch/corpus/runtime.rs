@@ -3,9 +3,9 @@
 use super::*;
 use super::super::runtime as batch_runtime;
 use std::{fs::File, io::BufReader, time::{Duration, Instant}};
-use crate::{NlpEngine, ResourceHostConfig, RuntimePreset, LeakResponsePolicy, MemoryClass,
+use crate::{NlpEngine, MemoryClass,
     execution_identity::ExecutionIdentity,
-    hosted::{CancellationToken, HostedOutput, ResidentInt4,
+    hosted::{CancellationToken, ResidentInt4,
         grouped_int4::batch::{Int4BatchHostLimits, Int4ChatBatchMember}},
     native_engine::strict_int4::weights::snapshot::INT4_SNAPSHOT_VERSION,
     tokenizer::untrusted::UntrustedEncoding,
@@ -17,16 +17,13 @@ pub(super) fn execute(args: Int4Args, options: CorpusArgs, quoted: CorpusLimits,
     let limits = options.validate(&args)?;
     if limits.window.common.minimum_memory_bytes != quoted.window.common.minimum_memory_bytes
         || limits.frame_bytes != quoted.frame_bytes
+        || limits.window.common.compute != quoted.window.common.compute
         || !crate::candidate_cli::int4::prefill::matches(&args, quoted.window.common)?
         || quoted.window.common.kernel.kind() != args.kernel { return Err(CandidateError::Arguments); }
     let input_encoding = args.input_encoding.policy(args.max_input_bytes, limits.window.common.max_prompt_tokens)?;
     let started = Instant::now(); let deadline = Duration::from_secs(args.timeout_seconds);
-    let engine = NlpEngine::builder().resource_config(ResourceHostConfig {
-        runtime_preset: RuntimePreset::CurrentThread, runtime_workers: 1,
-        max_blocking_coordinators: 1, scoped_cpu_children_per_coordinator: 0,
-        helper_threads: 0, thread_ceiling: 2, memory_ceiling_bytes: limits.window.common.memory_bytes,
-        leak_response_policy: LeakResponsePolicy::RecordAndEscalate,
-    }).build().map_err(|_| CandidateError::Runtime)?;
+    let engine = NlpEngine::builder().resource_config(compute::resource_config(limits.window.common))
+        .build().map_err(|_| CandidateError::Runtime)?;
     let lease = engine.resources().acquire_lease();
     // The finite whole-run ID set, current input/plans and publication staging
     // remain charged through the footer's external write and flush.
@@ -63,7 +60,7 @@ struct NativePrepared {
     identity: ExecutionIdentity, limits: Int4BatchHostLimits,
 }
 struct NativeCompleted {
-    result: HostedOutput<Int4ChatBatchResult>, items: Vec<batch_runtime::Item>, identity: ExecutionIdentity,
+    result: compute::Completion<Int4ChatBatchResult>, items: Vec<batch_runtime::Item>, identity: ExecutionIdentity,
     source_root: String, group_width: usize, kernel: &'static str, snapshot: Option<batch_runtime::Snapshot>,
     input_encoding: UntrustedEncoding,
 }
@@ -80,8 +77,9 @@ impl Serialize for NativeCompleted {
             quant_recipe: &self.identity.quant_recipe, group_width: self.group_width, integer_kernel: self.kernel,
             items: &self.items, output: self.result.result(), snapshot: self.snapshot,
         };
-        input_encoding::Response { response: &response,
-            input_encoding: input_encoding::reported_policy(&self.input_encoding) }.serialize(serializer)
+        let response = input_encoding::Response { response: &response,
+            input_encoding: input_encoding::reported_policy(&self.input_encoding) };
+        compute::Response { response: &response, compute: self.result.compute() }.serialize(serializer)
     }
 }
 impl stream::Processor for NativeWindows<'_> {
@@ -139,15 +137,30 @@ impl stream::Processor for NativeWindows<'_> {
             self.first_execution = false;
         }
         prepared.limits.run.max_elapsed = self.remaining()?;
-        let result = match (self.active_rows, self.limits.common.prefill) {
-            (Some(active), Some(prefill)) => self.engine.execute_int4_chat_refilling(model, prepared.members,
-                prepared.limits, self.limits.common.kernel, active.min(prepared.items.len()), prefill,
-                self.cancellation.clone()),
-            (Some(_), None) => return Err(CandidateError::Arguments),
-            (None, None) => self.engine.execute_int4_chat_batch(model, prepared.members, prepared.limits,
-                self.limits.common.kernel, self.cancellation.clone()),
-            (None, Some(prefill)) => self.engine.execute_int4_chat_batch_packed(model, prepared.members, prepared.limits,
-                self.limits.common.kernel, prefill, self.cancellation.clone()),
+        let result = if self.limits.common.compute.threads == 1 {
+            match (self.active_rows, self.limits.common.prefill) {
+                (Some(active), Some(prefill)) => self.engine.execute_int4_chat_refilling(model, prepared.members,
+                    prepared.limits, self.limits.common.kernel, active.min(prepared.items.len()), prefill,
+                    self.cancellation.clone()),
+                (Some(_), None) => return Err(CandidateError::Arguments),
+                (None, None) => self.engine.execute_int4_chat_batch(model, prepared.members, prepared.limits,
+                    self.limits.common.kernel, self.cancellation.clone()),
+                (None, Some(prefill)) => self.engine.execute_int4_chat_batch_packed(model, prepared.members, prepared.limits,
+                    self.limits.common.kernel, prefill, self.cancellation.clone()),
+            }.map(compute::Completion::serial)
+        } else {
+            let threads = self.limits.common.compute.threads;
+            match (self.active_rows, self.limits.common.prefill) {
+                (Some(active), Some(prefill)) => self.engine.execute_int4_chat_refilling_with_threads(model,
+                    prepared.members, prepared.limits, self.limits.common.kernel,
+                    active.min(prepared.items.len()), prefill, threads, self.cancellation.clone()),
+                (Some(_), None) => return Err(CandidateError::Arguments),
+                (None, None) => self.engine.execute_int4_chat_batch_with_threads(model, prepared.members,
+                    prepared.limits, self.limits.common.kernel, threads, self.cancellation.clone()),
+                (None, Some(prefill)) => self.engine.execute_int4_chat_batch_packed_with_threads(model,
+                    prepared.members, prepared.limits, self.limits.common.kernel, prefill,
+                    threads, self.cancellation.clone()),
+            }.map(compute::Completion::Team)
         }.map_err(|_| CandidateError::Execution)?;
         self.remaining()?;
         let planned = result.result().planned_work; let actual = result.result().model_work;

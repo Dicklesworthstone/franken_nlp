@@ -35,8 +35,8 @@ pub(super) fn definition() -> clap::Command {
         .about("Execute one bounded NDJSON generate/chat cohort on a shared INT4 model"))))
         .mut_arg("input", |arg| arg.help("NDJSON file, or '-' for stdin; the complete nonempty cohort is read before model loading"))
         .mut_arg("prefill_rows", |arg| arg.help("Explicit packed prompt/decode schedule: at most this many TOTAL tokens per pass, 1..=64; extra workspace is admitted"))
-        .long_about("Explicit non-certified fixed-cohort INT4 execution. Input is 1..=max-records NDJSON records: {\"id\":\"unique\",\"prompt\":\"...\"} for generate; chat uses a messages array. Optional sample_index is a u64. Shared CLI generation options apply independently to each row; IDs, not row order, address seeded draws. --context-tokens is the allocated per-row capacity and --max-input-bytes includes one line's JSON/newlines. All rows, samplers and retained results are admitted together. --input-encoding safe-bpe-v1 explicitly selects byte-preserving, control-excluding BPE; tokenizer work caps cover each complete transcript and never renew between its messages. One transient encoder workspace is admitted alongside all retained row plans; the complete policy is bound to prompt identity and reported with the batch. Byte fallback remains the default. --max-checkpoints covers the entire native cohort, never each row or pack. By default advance one prompt/feedback token per unfinished sequence per tick. --prefill-rows N instead bounds TOTAL prompt/decode tokens per layer-major pack; it rotates fairly even when N is smaller than the cohort and never batches unsampled feedback. Read, validate and plan the entire input before one shared-model execution; emit one completed JSON batch only after every task finalizes. No provisional token events, successful-prefix result, automatic refill or retry. Sources/snapshot pins and optional save behavior match the single-request source-int4 commands. Blocking IO is cooperative, not preemptible.");
-    generation_policy::sampling(command)
+        .long_about("Explicit non-certified fixed-cohort INT4 execution. Input is 1..=max-records NDJSON records: {\"id\":\"unique\",\"prompt\":\"...\"} for generate; chat uses a messages array. Optional sample_index is a u64. Shared CLI generation options apply independently to each row; IDs, not row order, address seeded draws. --context-tokens is the allocated per-row capacity and --max-input-bytes includes one line's JSON/newlines. All rows, samplers and retained results are admitted together. --input-encoding safe-bpe-v1 explicitly selects byte-preserving, control-excluding BPE; tokenizer work caps cover each complete transcript and never renew between its messages. One transient encoder workspace is admitted alongside all retained row plans; the complete policy is bound to prompt identity and reported with the batch. Byte fallback remains the default. --max-checkpoints covers the entire native cohort, never each row or pack. By default advance one prompt/feedback token per unfinished sequence per tick. --prefill-rows N instead bounds TOTAL prompt/decode tokens per layer-major pack; it rotates fairly even when N is smaller than the cohort and never batches unsampled feedback. --compute-threads N selects one persistent numerical team for the entire cohort, with separately admitted worker buffers sized for both live heads and prompt packs. Read, validate and plan the entire input before one shared-model execution; emit one completed JSON batch only after every task finalizes. No provisional token events, successful-prefix result, automatic refill or retry. Sources/snapshot pins and optional save behavior match the single-request source-int4 commands. Blocking IO is cooperative, not preemptible.");
+    generation_policy::sampling(compute::definition(command))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -67,22 +67,31 @@ impl BatchArgs {
     // Corpus windows retain a bounded whole-run ID set and their framing in
     // the same preparation reservation; they do not enlarge native row counts.
     fn validate_with_preparation(self, args: &Int4Args, extra_preparation: u64) -> Result<BatchLimits, CandidateError> {
+        self.validate_with_active_rows(args, extra_preparation, self.max_records)
+    }
+    // Refilling windows retain every plan/output but allocate only live KV and
+    // sampler slots. Apply the final memory ceiling after that complete quote.
+    fn validate_with_active_rows(self, args: &Int4Args, extra_preparation: u64, active_rows: usize)
+        -> Result<BatchLimits, CandidateError> {
         if self.max_records == 0 || self.max_records > MAX_INT4_SEQUENCES
+            || active_rows == 0 || active_rows > self.max_records
             || self.max_total_input_bytes == 0 || self.max_total_input_bytes > 64 * MIB {
             return Err(CandidateError::Arguments);
         }
         // Retain source/snapshot exclusivity, real CPU checks and policy bounds.
-        let mut common = args.validate()?;
+        let mut common = args.validate_text_compute()?;
         let rows = self.max_records as u64;
         let contexts = [args.context_tokens; MAX_INT4_SEQUENCES];
-        let native = Int4MemoryRequirement::for_cohort(&contexts[..self.max_records], args.group_width)
+        let native = Int4MemoryRequirement::for_cohort(&contexts[..active_rows], args.group_width)
             .map_err(|_| CandidateError::Arguments)?;
         // TOTAL token width is independent of document count. These packed
         // rails coexist with the ordinary cohort, not one extra copy per row.
         let extra = common.prefill.map(Int4PrefillLimits::validate).transpose()
             .map_err(|_| CandidateError::Arguments)?.unwrap_or(0);
         let native_payload = sum(&[native.kv_bytes, native.rope_bytes, native.scratch_payload_bound, extra])?;
-        let sampler = times(rows, SAMPLER_BYTES)?;
+        let team_rows = active_rows.max(common.prefill.map(|limits| limits.max_batch_rows).unwrap_or(1));
+        common.compute = args.compute.admit_cohort_rows(args.group_width, team_rows)?;
+        let sampler = times(active_rows as u64, SAMPLER_BYTES)?;
         let tokens = times(rows, args.max_new_tokens as u64)?;
         let raw_per_row = sum(&[times(args.max_output_bytes as u64, 3)?,
             times(args.max_new_tokens as u64, if args.logprobs { 12 } else { 8 })?, 4096])?;
@@ -106,7 +115,8 @@ impl BatchArgs {
             else { sum(&[common.source_preparation_bytes, common.load.scratch_payload_bytes])? };
         let saving = if args.save_snapshot.is_some() { common.snapshot_need.scratch_bytes } else { 0 };
         let output_charge = sum(&[times(result_bytes, 4)?, times(tokens, 8)?, 4096])?;
-        let execution = sum(&[native_payload, sampler, raw_output, ALLOCATOR_BYTES, output_charge])?;
+        let execution = sum(&[native_payload, sampler, raw_output, ALLOCATOR_BYTES, output_charge,
+            common.compute.workspace_bytes])?;
         common.minimum_memory_bytes = sum(&[common.preparation_bytes, resident,
             loading.max(saving).max(execution), CLEANUP_BYTES])?;
         if common.minimum_memory_bytes > common.memory_bytes { return Err(CandidateError::Arguments); }

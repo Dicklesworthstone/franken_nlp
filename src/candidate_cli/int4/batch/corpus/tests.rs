@@ -2,6 +2,11 @@
 use super::*;
 use std::io::{BufReader, Cursor};
 
+struct NoRead;
+impl Read for NoRead {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> { panic!("refused corpus read input"); }
+}
+
 fn parsed(extra: &[&str]) -> (CorpusArgs, Int4Args) {
     let mut argv = vec!["text-corpus", "--source-dir", "not-a-local-model",
         "--source-manifest", "not-a-local-manifest", "--memory-mib", "65536",
@@ -11,6 +16,7 @@ fn parsed(extra: &[&str]) -> (CorpusArgs, Int4Args) {
     let matches = definition().try_get_matches_from(argv).unwrap();
     let mut args = Int4Args::from_arg_matches(&matches).unwrap();
     args.input_encoding = input_encoding::InputEncodingArgs::from_matches(&matches).unwrap();
+    args.compute = compute::Args::from_matches(&matches).unwrap();
     (CorpusArgs::from_arg_matches(&matches).unwrap(), args)
 }
 
@@ -198,10 +204,6 @@ fn real_empty_corpus_path_keeps_bpe_policy_without_opening_missing_model_files()
 
 #[test]
 fn invalid_bpe_corpus_admission_never_reads_private_input() {
-    struct NoRead;
-    impl Read for NoRead {
-        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> { panic!("invalid BPE corpus read input"); }
-    }
     for flag in ["--max-tokenizer-pair-checks", "--max-tokenizer-pair-bytes"] {
         let (options, args) = parsed(&["--input-encoding", "safe-bpe-v1", flag, "0"]);
         let mut bytes = Vec::new();
@@ -308,4 +310,77 @@ fn active_rows_is_a_bounded_subset_of_each_corpus_window() {
     }
     opts.active_rows = None;
     assert!(opts.check().is_ok());
+}
+
+#[test]
+fn refilling_teams_fit_the_live_slot_floor_without_discounting_the_whole_window() {
+    use crate::native_engine::strict_int4::projection::int4_prefill_team_workspace_bytes;
+    for snapshot in [false, true] {
+        let (mut options, mut args) = parsed(&["--cohort-rows", "64", "--prefill-rows", "4", "--compute-threads", "4"]);
+        args.context_tokens = 4096;
+        if snapshot {
+            args.source_dir = None; args.source_manifest = None;
+            args.snapshot = Some("independently-pinned.int4snap".into());
+            args.expected_model_sha256 = Some("ab".repeat(32));
+        }
+        let full = options.validate(&args).unwrap();
+        assert!(full.window.common.minimum_memory_bytes <= 65536 * MIB);
+        options.active_rows = Some(2);
+        let refill = options.validate(&args).unwrap();
+        let native = Int4MemoryRequirement::for_cohort(&[args.context_tokens; 2], args.group_width).unwrap();
+        let prefill = refill.window.common.prefill.unwrap();
+        assert_eq!(refill.window.generation.max_native_payload_bytes,
+            native.kv_bytes + native.rope_bytes + native.scratch_payload_bound + prefill.validate().unwrap());
+        assert_eq!(refill.window.generation.max_sampler_payload_bytes, 2 * SAMPLER_BYTES);
+        assert_eq!(full.window.generation.max_sampler_payload_bytes, 64 * SAMPLER_BYTES);
+        assert_eq!(refill.window.common.compute.workspace_bytes,
+            int4_prefill_team_workspace_bytes(4, args.group_width, 4).unwrap());
+        assert_eq!(full.window.common.compute.workspace_bytes,
+            int4_prefill_team_workspace_bytes(4, args.group_width, 64).unwrap());
+        assert_eq!(refill.window.generation.max_output_payload_bytes, full.window.generation.max_output_payload_bytes);
+        assert_eq!(refill.window.generation.native.max_forward_positions, full.window.generation.native.max_forward_positions);
+        assert_eq!(refill.window.generation.native.max_attention_pairs, full.window.generation.native.max_attention_pairs);
+        assert_eq!(refill.window.generation.native.max_projection_work, full.window.generation.native.max_projection_work);
+        assert_eq!(refill.window.common.preparation_bytes, full.window.common.preparation_bytes);
+        assert_eq!(refill.window.common.max_prompt_tokens, full.window.common.max_prompt_tokens);
+        assert_eq!(refill.window.result_bytes, full.window.result_bytes);
+        assert_eq!(refill.frame_bytes, full.frame_bytes);
+        assert_eq!(refill.window.common.snapshot_pin.is_some(), snapshot);
+        let floor = refill.window.common.minimum_memory_bytes.div_ceil(MIB);
+        assert!(floor < full.window.common.minimum_memory_bytes.div_ceil(MIB));
+        args.memory_mib = floor;
+        // The old validator rejected this valid request while first pricing
+        // all 64 live slots, before replacing that quote with two active slots.
+        let admitted = options.validate(&args).unwrap();
+        assert_eq!(admitted.window.common.minimum_memory_bytes, refill.window.common.minimum_memory_bytes);
+        let mut full_options = options; full_options.active_rows = None;
+        assert!(matches!(full_options.validate(&args), Err(CandidateError::Arguments)));
+        args.memory_mib -= 1;
+        let mut output = Vec::new();
+        assert_eq!(options.execute(args, &mut NoRead, &mut output), Err(CandidateError::Arguments));
+        assert!(output.is_empty());
+    }
+}
+
+#[test]
+fn invalid_corpus_teams_refuse_before_private_input_or_publication() {
+    for threads in ["0", "65"] {
+        let (options, args) = parsed(&["--compute-threads", threads, "--prefill-rows", "4", "--active-rows", "2"]);
+        let mut output = Vec::new();
+        assert_eq!(options.execute(args, &mut NoRead, &mut output), Err(CandidateError::Arguments));
+        assert!(output.is_empty());
+    }
+}
+
+#[cfg(feature = "asupersync-runtime")]
+#[test]
+fn stale_corpus_team_admission_refuses_even_when_total_memory_is_unchanged() {
+    for axis in 0..2 {
+        let (options, args) = parsed(&["--compute-threads", "4", "--prefill-rows", "4", "--active-rows", "2"]);
+        let mut quote = options.validate(&args).unwrap();
+        match axis { 0 => quote.window.common.compute.threads = 2, _ => quote.window.common.compute.workspace_bytes -= 1 }
+        let mut output = Vec::new();
+        assert_eq!(runtime::execute(args, options, quote, &mut NoRead, &mut output), Err(CandidateError::Arguments));
+        assert!(output.is_empty());
+    }
 }

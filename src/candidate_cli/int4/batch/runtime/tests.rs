@@ -18,6 +18,7 @@ fn fixture_with_flags(extra: &[&str]) -> (BatchArgs, Int4Args, BatchLimits, Int4
     let batch = BatchArgs::from_arg_matches(&matches).unwrap();
     let mut args = Int4Args::from_arg_matches(&matches).unwrap();
     args.input_encoding = input_encoding::InputEncodingArgs::from_matches(&matches).unwrap();
+    args.compute = compute::Args::from_matches(&matches).unwrap();
     let limits = batch.validate(&args).unwrap();
     let d = Sha256Digest::of_bytes(b"synthetic-cli-int4-not-model-evidence");
     let packed = canonjson::canonical_bytes(&(INT4_SOURCE_FORMAT,
@@ -194,24 +195,52 @@ fn cancellation_inside_one_bpe_transcript_preserves_the_original_checkpoint_erro
 }
 #[test]
 fn declared_cli_budget_covers_real_host_quote_without_borrowing_per_member_capacity() {
-    let (_, args, limits, planner) = fixture();
-    let (members, _) = prepare(records(&["a", "b"]), &planner, &args, limits.common, 1, || Ok(())).unwrap();
-    let host = Int4BatchHostLimits { task: Int4ChatBatchLimits { generation: limits.generation,
-        max_result_bytes: limits.result_bytes }, allocator_reserve_bytes: ALLOCATOR_BYTES,
-        run: stage_run(Duration::from_secs(1), 1_000_000) };
-    let quote = host.requirements(&members).unwrap();
-    assert!(quote.generation.native_payload_bytes <= limits.generation.max_native_payload_bytes);
-    assert!(quote.generation.sampler_payload_bytes <= limits.generation.max_sampler_payload_bytes);
-    assert!(quote.generation.output_payload_upper_bytes <= limits.generation.max_output_payload_bytes);
-    assert_eq!(quote.max_output_tokens, 2 * args.max_new_tokens as u64);
-    let actual = sum(&[quote.generation.native.kv_bytes, quote.workspace_bytes,
-        limits.result_bytes * 4, quote.max_output_tokens * 8, 4096]).unwrap();
-    let always = limits.common.preparation_bytes + limits.common.load.weight_payload_bytes + ALLOCATOR_BYTES + CLEANUP_BYTES;
-    assert!(always + actual <= limits.common.minimum_memory_bytes);
-    let mut short = host; short.task.generation.max_sampler_payload_bytes = quote.generation.sampler_payload_bytes - 1;
-    assert!(short.requirements(&members).is_err());
-    let mut short = host; short.task.max_result_bytes = 2 * limits.common.result_bytes as u64 + 16_384 - 1;
-    assert!(short.requirements(&members).is_err());
+    use crate::native_engine::strict_int4::projection::int4_prefill_team_workspace_bytes;
+    let (_, mut base_args, base_limits, base_planner) = fixture(); base_args.seed = Some("ab".repeat(32));
+    let (baseline, base_ids) = prepare(records(&["a", "b"]), &base_planner, &base_args,
+        base_limits.common, 1, || Ok(())).unwrap();
+    for prompt in [None, Some("1"), Some("4")] {
+        for threads in [1, 2, 4, 64] {
+            let text = threads.to_string();
+            let mut flags = vec!["--compute-threads", text.as_str()];
+            if let Some(prompt) = prompt { flags.extend_from_slice(&["--prefill-rows", prompt]); }
+            let (_, mut args, limits, planner) = fixture_with_flags(&flags); args.seed = Some("ab".repeat(32));
+            let (members, ids) = prepare(records(&["a", "b"]), &planner, &args, limits.common, 1, || Ok(())).unwrap();
+            for (member, expected) in members.iter().zip(&baseline) {
+                assert_eq!(member.prepared.execution_identity(), expected.prepared.execution_identity());
+                assert!(member.prepared.native_plan().options() == expected.prepared.native_plan().options());
+                assert_eq!(member.prepared.planned_work(), expected.prepared.planned_work());
+            }
+            for (id, expected) in ids.iter().zip(&base_ids) {
+                assert_eq!((&id.id, id.sample_index, id.request_seq),
+                    (&expected.id, expected.sample_index, expected.request_seq));
+            }
+            let host = Int4BatchHostLimits { task: Int4ChatBatchLimits { generation: limits.generation,
+                max_result_bytes: limits.result_bytes }, allocator_reserve_bytes: ALLOCATOR_BYTES,
+                run: stage_run(Duration::from_secs(1), 1_000_000) };
+            let quote = match limits.common.prefill {
+                None => host.requirements(&members),
+                Some(prefill) => host.requirements_packed(&members, prefill),
+            }.unwrap();
+            assert!(quote.generation.native_payload_bytes <= limits.generation.max_native_payload_bytes);
+            assert!(quote.generation.sampler_payload_bytes <= limits.generation.max_sampler_payload_bytes);
+            assert!(quote.generation.output_payload_upper_bytes <= limits.generation.max_output_payload_bytes);
+            assert_eq!(quote.max_output_tokens, 2 * args.max_new_tokens as u64);
+            let rows = members.len().max(limits.common.prefill.map_or(1, |prefill| prefill.max_batch_rows));
+            let workers = if threads == 1 { 0 } else {
+                int4_prefill_team_workspace_bytes(threads, args.group_width, rows).unwrap()
+            };
+            assert!(workers <= limits.common.compute.workspace_bytes);
+            let actual = sum(&[quote.generation.native.kv_bytes, quote.workspace_bytes, workers,
+                limits.result_bytes * 4, quote.max_output_tokens * 8, 4096]).unwrap();
+            let always = limits.common.preparation_bytes + limits.common.load.weight_payload_bytes + ALLOCATOR_BYTES + CLEANUP_BYTES;
+            assert!(always + actual <= limits.common.minimum_memory_bytes);
+            let mut short = host; short.task.generation.max_sampler_payload_bytes = quote.generation.sampler_payload_bytes - 1;
+            assert!(short.requirements(&members).is_err());
+            let mut short = host; short.task.max_result_bytes = 2 * limits.common.result_bytes as u64 + 16_384 - 1;
+            assert!(short.requirements(&members).is_err());
+        }
+    }
 }
 #[test]
 fn a_late_planning_or_deadline_failure_cannot_return_a_prepared_prefix() {

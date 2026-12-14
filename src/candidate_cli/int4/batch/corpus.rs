@@ -54,8 +54,8 @@ pub(in crate::candidate_cli::int4) fn definition() -> clap::Command {
         .mut_arg("input", |arg| arg.help("NDJSON file or '-' for stdin; read only one bounded cohort at a time"))
         .mut_arg("max_checkpoints", |arg| arg.help("Native checkpoint allowance per window; charged in full to max-total-execution-checkpoints before execution"))
         .mut_arg("prefill_rows", |arg| arg.help("Optional maximum TOTAL prompt/decode token rows per packed pass; 1..=64, independently admitted"))
-        .long_about("Non-certified source/snapshot INT4 corpus execution. Generate records have unique id, prompt and optional sample_index; chat uses messages. One model is loaded lazily and reused across bounded --cohort-rows windows. --max-records bounds the entire invocation and its seen-ID set; IDs never reset across windows. The current window must parse, plan and pass cumulative work/output admission before saving or inference. Each window uses the existing ordinary or --prefill-rows packed batch host and all independent task finalizers. --input-encoding safe-bpe-v1 explicitly selects byte-preserving, control-excluding BPE with one admitted transient encoder workspace. Tokenizer work caps cover each complete transcript, never each message; record/input/deadline bounds limit the invocation rather than a shared global tokenizer-work counter. The complete policy is bound to prompt identity and reported in completed batches and the corpus footer, including empty input. Byte fallback remains the default. Emit canonical window_complete NDJSON only after a whole window succeeds; require the final corpus_complete frame AND process exit 0 for whole-corpus success. Later failures leave earlier completed windows but never emit a success footer or retry. Global input/output, forward/head/attention/group-dot/MAC and reserved checkpoint ceilings never renew per window. Empty input completes without loading or saving a model. Source/snapshot exclusivity and independent pins are unchanged. --active-rows N (with --prefill-rows) reuses N physical KV/sampler slots within each already-bounded window; immutable per-request work remains charged for the whole window. No per-record policy overrides, durable resume, inference network or tools. Blocking IO is cooperative, not preemptible.");
-    generation_policy::sampling(command)
+        .long_about("Non-certified source/snapshot INT4 corpus execution. Generate records have unique id, prompt and optional sample_index; chat uses messages. One model is loaded lazily and reused across bounded --cohort-rows windows. --max-records bounds the entire invocation and its seen-ID set; IDs never reset across windows. The current window must parse, plan and pass cumulative work/output admission before saving or inference. Each window uses the existing ordinary or --prefill-rows packed batch host and all independent task finalizers. --input-encoding safe-bpe-v1 explicitly selects byte-preserving, control-excluding BPE with one admitted transient encoder workspace. Tokenizer work caps cover each complete transcript, never each message; record/input/deadline bounds limit the invocation rather than a shared global tokenizer-work counter. The complete policy is bound to prompt identity and reported in completed batches and the corpus footer, including empty input. Byte fallback remains the default. Emit canonical window_complete NDJSON only after a whole window succeeds; require the final corpus_complete frame AND process exit 0 for whole-corpus success. Later failures leave earlier completed windows but never emit a success footer or retry. Global input/output, forward/head/attention/group-dot/MAC and reserved checkpoint ceilings never renew per window. Empty input completes without loading or saving a model. Source/snapshot exclusivity and independent pins are unchanged. --active-rows N (with --prefill-rows) reuses N physical KV/sampler slots within each already-bounded window; immutable per-request work remains charged for the whole window. --compute-threads N forms one persistent numerical team per bounded window; it spans every packed pass and slot refill, and joins before that window is published. No per-record policy overrides, durable resume, inference network or tools. Blocking IO is cooperative, not preemptible.");
+    generation_policy::sampling(compute::definition(command))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -97,32 +97,12 @@ impl CorpusArgs {
         self.check()?;
         if args.max_checkpoints > self.max_total_execution_checkpoints { return Err(CandidateError::Arguments); }
         // One bounded input window and two frame stages, plus the full finite
-        // seen-ID population. Native/KV/sampler charges scale with cohort_rows,
+        // seen-ID population. Native/KV/sampler charges scale with live slots,
         // NOT max_records. The ID-set allowance is modeled payload, not RSS.
         let extra = sum(&[times(self.max_records, 1024)?, (2 * FRAME_ALLOWANCE + 8192) as u64])?;
-        let mut window = self.window_args().validate_with_preparation(args, extra)?;
-        if let Some(active) = self.active_rows {
-            let prefill = window.common.prefill.ok_or(CandidateError::Arguments)?;
-            let contexts = [args.context_tokens; MAX_INT4_SEQUENCES];
-            let native = Int4MemoryRequirement::for_cohort(&contexts[..active], args.group_width)
-                .map_err(|_| CandidateError::Arguments)?;
-            let native_payload = sum(&[native.kv_bytes, native.rope_bytes,
-                native.scratch_payload_bound, prefill.validate().map_err(|_| CandidateError::Arguments)?])?;
-            let sampler = times(active as u64, SAMPLER_BYTES)?;
-            window.generation.max_native_payload_bytes = native_payload;
-            window.generation.max_sampler_payload_bytes = sampler;
-            let tokens = times(self.cohort_rows as u64, args.max_new_tokens as u64)?;
-            let output_charge = sum(&[times(window.result_bytes, 4)?, times(tokens, 8)?, 4096])?;
-            let resident = sum(&[window.common.load.weight_payload_bytes, ALLOCATOR_BYTES])?;
-            let loading = if window.common.snapshot_pin.is_some() { window.common.snapshot_need.scratch_bytes }
-                else { sum(&[window.common.source_preparation_bytes, window.common.load.scratch_payload_bytes])? };
-            let saving = if args.save_snapshot.is_some() { window.common.snapshot_need.scratch_bytes } else { 0 };
-            let execution = sum(&[native_payload, sampler, window.generation.max_output_payload_bytes,
-                ALLOCATOR_BYTES, output_charge])?;
-            window.common.minimum_memory_bytes = sum(&[window.common.preparation_bytes, resident,
-                loading.max(saving).max(execution), CLEANUP_BYTES])?;
-            if window.common.minimum_memory_bytes > window.common.memory_bytes { return Err(CandidateError::Arguments); }
-        }
+        if self.active_rows.is_some() && args.prefill()?.is_none() { return Err(CandidateError::Arguments); }
+        let window = self.window_args().validate_with_active_rows(args, extra,
+            self.active_rows.unwrap_or(self.cohort_rows))?;
         let frame_bytes = window.publication_bytes.checked_add(FRAME_ALLOWANCE).ok_or(CandidateError::Arguments)?;
         Ok(CorpusLimits { window, frame_bytes })
     }

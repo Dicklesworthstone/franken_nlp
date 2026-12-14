@@ -11,7 +11,8 @@ The existing `text-batch` command remains a single aggregate-result operation.
 fnlp candidate source-int4 text-corpus requests.ndjson --task generate \
   --snapshot model.int4snap --expected-model-sha256 "$MODEL_SHA256" \
   --memory-mib 8192 --context-tokens 512 --max-new-tokens 32 \
-  --cohort-rows 8 --active-rows 4 --max-records 1000 --prefill-rows 32
+  --cohort-rows 8 --active-rows 4 --max-records 1000 --prefill-rows 32 \
+  --compute-threads 4
 ```
 
 Use the existing `asupersync-runtime` build. `MODEL_SHA256` is an independently
@@ -51,7 +52,24 @@ result order, or per-request work ceilings. A short final window uses at most it
 actual membership. Windows reuse the same model/planner, not each other's KV state.
 All per-request generation options, task ceilings, numerical profiles, kernel
 checks and finalizers remain unchanged. `--kernel` is explicit; scalar stays the
-default. There is no dynamic slot refill or per-record policy override.
+default. Slots are refilled only within the current preplanned window; there is
+no cross-window refill or per-record policy override.
+
+## Persistent numerical workers
+
+`--compute-threads N` accepts 1..64 and counts the coordinator. Width 1 preserves
+serial execution. A larger width forms one persistent numerical team per window,
+including every prompt pack, decode step and active-slot refill. Workers join
+before the completed window is serialized; a later window forms its own team
+against the same resident model and resource domain.
+
+Both ordinary and packed windows support this option, including compact input
+encoding and independently pinned snapshot loading. Worker capacity is
+`max(active rows, prefill rows)`, using `cohort rows` when refill is absent.
+Those buffers coexist with ordinary native scratch and the additional prompt
+packing workspace. Retained plans, raw/final outputs, and reserved work still
+cover every member of the window. Refilling a slot never grants more work,
+checkpoints, output transport or sampling entropy.
 
 ## Completion protocol
 
@@ -60,7 +78,9 @@ NDJSON `window_complete` frame contains `window`, `first_request_seq`, `records`
 and `batch`. The nested `batch` retains the existing fixed-batch response shape,
 including public model metadata, `items`, finalized `output.results`, actual
 kernel and execution schedule. `batch.items[i]` maps to `batch.output.results[i]`.
-Snapshot operation metadata is present only on the first completed window.
+Threaded windows additionally report the observed numerical `batch.compute`
+receipt; width 1 omits it. Snapshot operation metadata is present only on the
+first completed window.
 No new filesystem path, private prompt digest, or private-content checksum is
 emitted. This remains an explicitly non-authoritative candidate protocol.
 
@@ -89,7 +109,10 @@ corpus size. With `--active-rows`, KV and sampler residency scale with that live
 slot count while retained raw/final result bounds and logical work still cover
 the complete preplanned window. Current-window byte staging and optional
 packed rails retain their existing independent reservations. Declared capacities
-are admitted even for a shorter final window. Preparation and allocator reserves
+are admitted even for a shorter final window. Refill admission checks the final
+live-slot quote directly, so it can succeed below the memory needed by a fixed
+window with all members resident. It still charges full-window plans and outputs.
+Preparation and allocator reserves
 are modeled commitments, not measured or operating-system-enforced RSS limits.
 
 `--max-total-input-bytes` and `--max-total-output-bytes` each default to 64 MiB
@@ -115,6 +138,14 @@ checks. Blocking IO remains cooperative, not preemptible. No window creates a
 new resource domain or renews the whole-run budget.
 
 ## Validation and remaining scope
+
+The numerical-team extension adds focused admission coverage for widths above
+and below window/prompt capacity, stale compute quotations, source and snapshot
+loading, and unchanged work/sample identity. The reduced-memory refill regression
+uses 64 queued records with two live slots and verifies both its own exact
+rounded memory floor and rejection one MiB below that floor. The definitions
+remain unexecuted pending the controller's DSR checkpoint.
+
 
 Eleven new Rust regression functions cover the window reader and cumulative
 ledger: more-than-64-record traversal, delivery positions, byte/EOF boundaries,

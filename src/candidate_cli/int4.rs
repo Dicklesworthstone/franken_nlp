@@ -397,6 +397,7 @@ impl Int4Command {
         if let Some(batch) = batch {
             let mut args = Int4Args::from_arg_matches(matches)?;
             args.input_encoding = input_encoding::InputEncodingArgs::from_matches(matches)?;
+            args.compute = compute::Args::from_matches(matches)?;
             return Ok(Self { task: Int4Task::Text(batch.task()), args, batch: Some(batch), job: None });
         }
         let task = match name {

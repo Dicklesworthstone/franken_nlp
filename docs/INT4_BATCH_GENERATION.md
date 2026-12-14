@@ -9,13 +9,15 @@ an explicitly detected `PackedInt4Kernel`.
 
 ## Execution semantics
 
-Each scheduling tick advances exactly one token in every unfinished row.
+In ordinary fixed-cohort mode, each scheduling tick advances exactly one token
+in every unfinished row.
 Short prompts may begin decoding while longer prompts are still prefilling.
 Only a final-prompt or feedback position projects the full vocabulary head;
 intermediate prompt positions do not. EOS, suffix completion, token-limit
 completion and a byte-refused proposal retire their row without extra feedback.
 Finished rows are not padded, forwarded or sampled while their neighbors run.
-All rows begin together; membership is fixed for the lifetime of the cohort.
+All rows begin together in this mode; packed and bounded refilling schedules
+reuse the same task finalizers through their explicit entrypoints.
 
 The shared `Cursor` still owns sampling, penalties, byte decoding, logprobs,
 stop rules and two-phase token-event delivery. No second sampler was added.
@@ -82,6 +84,45 @@ until physical completion. Native buffers drain before the guarded aggregate
 output is published. The hosted API returns a complete result; provisional
 streaming is available at the native/task library layers.
 
+## Persistent CPU-team entrypoints
+
+The hosted numerical-team variants are:
+
+| Schedule | Method |
+|---|---|
+| Fixed ragged cohort | `execute_int4_chat_batch_with_threads` |
+| Packed prompt/decode cohort | `execute_int4_chat_batch_packed_with_threads` |
+| Packed finite epoch with reusable live slots | `execute_int4_chat_refilling_with_threads` |
+
+They return `HostedInt4TeamResult<Int4ChatBatchResult>`, retaining the guarded
+task result alongside its observed compute receipt. The explicit compute width
+counts the coordinator; runtime threads are accounted for separately.
+
+One fixed team serves the entire admitted cohort or refilling epoch. All seven
+layer projections use the existing batched numerical executor. Vocabulary
+projection reserves every requested head's work before any child dispatch, then
+reuses each worker's f32 stripe in sequence order. This preserves the existing
+scalar reduction order without allocating an additional vocabulary-sized child
+buffer for every live sequence.
+
+The host owns formation and physical drain. Prepared requests, native KV and
+scratch claims, the pending output reservation, and their resource lease remain
+owned outside the scoped callback through join, including early refusal,
+cancellation, and coordinator or worker unwinding. Guarded output becomes
+available only after that physical invocation returns.
+
+| Component | Admission basis |
+|---|---|
+| KV, resident cohort scratch, simultaneous samplers | Live slots |
+| Additional packed prompt scratch | Declared total prompt rows |
+| Persistent worker buffers | Larger of live slots and prompt rows |
+| Prepared plans, raw/final results, native work | Complete cohort or queued epoch |
+
+The serial API remains unchanged. These variants reuse the same task drivers,
+causal caches, sampling addresses, work ledger and finalizers. They are explicit
+candidate functionality, with model parity and performance still awaiting their
+named qualification gates.
+
 ## Admission and resource boundaries
 
 All requests are checked before a native session opens. Each row has its own
@@ -109,10 +150,12 @@ refuses before native allocation or execution.
 
 ## Scope and validation status
 
-This is explicit fixed-cohort generation and chat, not automatic daemon
-batching, dynamic refill, a heterogeneous grammar scheduler or a new public
-model release. There is no new CLI batching flag. The native single-sequence
-and explicit prompt-prefill APIs remain available. No ISA body, unsafe policy,
+These are explicit candidate generation and chat schedules. Fixed batches and
+finite corpus windows, including bounded active-slot refill and numerical teams,
+are exposed by `candidate source-int4 text-batch` and `text-corpus`. Automatic
+daemon scheduling, cross-window refill, heterogeneous grammar scheduling and a
+new public model release remain outside these entrypoints. The native
+single-sequence and explicit prompt-prefill APIs remain available. No ISA body, unsafe policy,
 weight recipe, dependency, thread-spawning implementation or automatic dispatch
 preference changed.
 

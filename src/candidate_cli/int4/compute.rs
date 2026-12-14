@@ -15,6 +15,19 @@ impl Args {
     pub(super) fn admit(self, group_width: usize) -> Result<Admission, CandidateError> {
         self.admit_with_prefill(group_width, None)
     }
+    /// A finite text cohort can project all live heads simultaneously even
+    /// when its prompt pack is narrower. Price the largest live row rail.
+    pub(super) fn admit_cohort_rows(self, group_width: usize, rows: usize)
+        -> Result<Admission, CandidateError> {
+        if !(1..=crate::native_engine::strict_int4::cohort::MAX_INT4_SEQUENCES).contains(&rows) {
+            return Err(CandidateError::Arguments);
+        }
+        let workspace_bytes = if self.threads == 1 { 0 } else {
+            int4_prefill_team_workspace_bytes(self.threads, group_width, rows)
+                .map_err(|_| CandidateError::Arguments)?
+        };
+        Ok(Admission { threads: self.threads, workspace_bytes })
+    }
     pub(super) fn admit_with_prefill(self, group_width: usize, prefill: Option<Int4PrefillLimits>)
         -> Result<Admission, CandidateError> {
         let workspace_bytes = if self.threads == 1 { 0 }
@@ -31,7 +44,7 @@ pub(super) struct Admission { pub threads: usize, pub workspace_bytes: u64 }
 pub(super) fn definition(command: clap::Command) -> clap::Command {
     command.arg(clap::Arg::new("compute_threads").long("compute-threads")
         .value_name("N").value_parser(clap::value_parser!(usize)).default_value("1")
-        .help("Coordinator plus persistent INT4 row workers, 1..=64; 1 is serial. One team serves the complete request or supported resident batch across all documents, heads, tokens and flushes. One-shot generate/chat/classify/sentiment/judge/extract/ner/keyphrases/summarize/answer/redact, redact-document/redact-corpus/redact-job, NER/keyphrase maps and exact reducers, independent answer maps, live text streams, score-batch, independent extraction/source streams and retained text/scored/extraction/source jobs can also use --prefill-rows. Dependent source synthesis, hierarchies and general document populations keep their separate prompt schedules. Cannot combine with --cohort-heads, --cohort-documents, --cohort-chunks or --cohort-hierarchy-groups. Runtime threads are additional. Worker scratch is admitted before IO"))
+        .help("Coordinator plus persistent INT4 row workers, 1..=64; 1 is serial. One team serves the complete request or supported resident batch across all documents, heads, tokens and flushes. One-shot generate/chat/classify/sentiment/judge/extract/ner/keyphrases/summarize/answer/redact, redact-document/redact-corpus/redact-job, NER/keyphrase maps and exact reducers, independent answer maps, live text streams, finite text-batch/text-corpus windows (including active-slot refill), score-batch, independent extraction/source streams and retained text/scored/extraction/source jobs can also use --prefill-rows. Dependent source synthesis, hierarchies and general document populations keep their separate prompt schedules. Cannot combine with --cohort-heads, --cohort-documents, --cohort-chunks or --cohort-hierarchy-groups. Runtime threads are additional. Worker scratch is admitted before IO"))
 }
 
 /// The same admitted team width determines the process envelope for every

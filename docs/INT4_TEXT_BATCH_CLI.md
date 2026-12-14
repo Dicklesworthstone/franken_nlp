@@ -81,7 +81,30 @@ and delivery `request_seq` never replace the semantic sampling key. No second
 sampler, numerical profile, kernel or worker implementation is added. Use
 `--kernel ID` for an explicit hardware-checked integer leaf, or omit it for
 scalar. The single-request `generate`/`chat` prompt-prefill behavior is unchanged;
-classification still rejects `--prefill-rows`.
+their task-specific admission remains independent of the batch declaration.
+
+## Persistent CPU workers
+
+`--compute-threads N` accepts 1..64, counting the coordinator. The default
+of 1 keeps the serial route. An explicit width above 1 uses one fixed numerical
+team for the complete cohort, across every layer, both decoder passes, prompt
+packs and generation steps. It works with ordinary or `--prefill-rows` execution,
+source conversion or a pinned snapshot, and byte or `safe-bpe-v1` input.
+
+For example, add `--compute-threads 4` to the packed invocation above. The
+runtime thread is additional, giving a declared process envelope of N+1 threads.
+This is an explicit execution option; no host-dependent automatic width is chosen.
+
+Worker buffers are admitted separately from coordinator scratch, KV, samplers
+and retained results. Their row capacity is the larger of the declared cohort
+and prompt-pack widths. The complete load/save/execute phase maximum is checked
+before input or model IO. A width change does not change work allowances,
+sampling addresses, task identities or finalization rules.
+
+Threaded responses add a `compute` receipt recording the executed numerical
+schedule. The guarded result remains live through serialization and external
+write/flush, and no response is published before physical worker join. Width 1
+omits that optional receipt and preserves the existing response shape.
 
 ## Complete output, not successful prefixes
 
@@ -148,12 +171,23 @@ adds `requirements_packed`, `execute_packed` and `execute_packed_with_sink` with
 the same pinned decoder and independent finalizers.
 
 The charged embedding API is `NlpEngine::execute_int4_chat_batch_packed`, with
-`Int4BatchHostLimits::requirements_packed` for a pure quote. Model/domain checks,
+`Int4BatchHostLimits::requirements_packed` for a pure quote. Threaded embeddings
+use `execute_int4_chat_batch_with_threads` or
+`execute_int4_chat_batch_packed_with_threads`, returning
+`HostedInt4TeamResult<Int4ChatBatchResult>`. Model/domain checks,
 all component reservations and the single supervised blocking invocation are
 shared with the ordinary method. The model, plans and guards remain owned until
 physical completion; temporary native buffers drain before aggregate publication.
 
 ## Validation status and remaining work
+
+The CPU-team extension adds source-level regression coverage for exact worker
+capacity, unchanged complete-cohort work and sample identities, pre-IO refusal,
+stale compute quotations, and actual scoped-worker ownership through join on
+success, refusal, cancellation and panic. These test definitions have not been
+executed; compilation, model parity, and performance remain pending the
+controller's authorized DSR checkpoint.
+
 
 The packed extension adds 18 Rust regression-test functions across native causal
 attention/address checks, generation scheduling, pinned task finalization, host
@@ -172,6 +206,7 @@ Rust tests, real-model packed-versus-ordinary parity, production cancellation
 interleavings and performance benchmarks have not run. Controller-owned DSR and
 model/task qualification remain outstanding; no speedup or parity is asserted.
 
-Automatic corpus windows, dynamic refill, per-record generation overrides,
-dedicated SIGINT integration for this route and heterogeneous grammar scheduling
-remain separate work. No default execution strategy or kernel preference changes.
+For bounded corpus windows and active-slot refill, use `source-int4 text-corpus`.
+Per-record generation overrides, dedicated SIGINT integration for this route and
+heterogeneous grammar scheduling remain separate work. No default execution
+strategy or kernel preference changes.

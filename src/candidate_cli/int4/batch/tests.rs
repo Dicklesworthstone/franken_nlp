@@ -9,6 +9,7 @@ fn parsed(extra: &[&str]) -> (BatchArgs, Int4Args) {
     let matches = definition().try_get_matches_from(argv).unwrap();
     let mut args = Int4Args::from_arg_matches(&matches).unwrap();
     args.input_encoding = input_encoding::InputEncodingArgs::from_matches(&matches).unwrap();
+    args.compute = compute::Args::from_matches(&matches).unwrap();
     (BatchArgs::from_arg_matches(&matches).unwrap(), args)
 }
 fn read(options: BatchArgs, text: &[u8], cap: usize) -> Result<Vec<Record>, CandidateError> {
@@ -141,12 +142,19 @@ fn invalid_width_prefill_or_undersized_preparation_refuses_before_reading() {
 }
 #[test]
 fn snapshot_source_exclusivity_and_independent_content_pins_survive_batch_parsing() {
-    let valid = ["text-batch", "--snapshot", "model.int4snap", "--expected-model-sha256",
-        "abababababababababababababababababababababababababababababababab", "--memory-mib", "8192"];
-    let matches = definition().try_get_matches_from(valid).unwrap();
-    let options = BatchArgs::from_arg_matches(&matches).unwrap();
-    let args = Int4Args::from_arg_matches(&matches).unwrap();
-    assert!(options.validate(&args).unwrap().common.snapshot_pin.is_some());
+    for threads in ["1", "2", "4", "64"] {
+        let valid = ["text-batch", "--snapshot", "model.int4snap", "--expected-model-sha256",
+            "abababababababababababababababababababababababababababababababab",
+            "--memory-mib", "65536", "--preparation-mib", "4096",
+            "--compute-threads", threads, "--prefill-rows", "4"];
+        let matches = definition().try_get_matches_from(valid).unwrap();
+        let options = BatchArgs::from_arg_matches(&matches).unwrap();
+        let mut args = Int4Args::from_arg_matches(&matches).unwrap();
+        args.compute = compute::Args::from_matches(&matches).unwrap();
+        let admitted = options.validate(&args).unwrap();
+        assert!(admitted.common.snapshot_pin.is_some());
+        assert_eq!(admitted.common.compute.threads, threads.parse::<usize>().unwrap());
+    }
     assert!(definition().try_get_matches_from(["text-batch", "--snapshot", "file", "--memory-mib", "8192"]).is_err());
 }
 
@@ -177,13 +185,15 @@ fn both_batch_routes_parse_the_explicit_whole_transcript_policy() {
                 "candidate", "source-int4", route, "--task", task, "--source-dir", "source",
                 "--source-manifest", "manifest", "--memory-mib", "8192",
                 "--input-encoding", "safe-bpe-v1", "--max-tokenizer-pair-checks", "12345",
-                "--max-tokenizer-pair-bytes", "67890",
+                "--max-tokenizer-pair-bytes", "67890", "--compute-threads", "3", "--prefill-rows", "4",
             ]).unwrap();
             let CandidateCommand::SourceInt4(command) = CandidateCommand::from_matches(&matches).unwrap()
                 else { panic!("wrong route") };
             assert!(command.batch.is_some());
             assert_eq!(command.task, Int4Task::Text(if task == "chat" { Task::Chat } else { Task::Generate }));
-            let common = command.args.validate().unwrap();
+            let common = command.args.validate_text_compute().unwrap();
+            assert_eq!(common.compute.threads, 3);
+            assert_eq!(common.prefill.unwrap().max_batch_rows, 4);
             let UntrustedEncoding::SafeBpeV1(policy) = command.args.input_encoding
                 .policy(command.args.max_input_bytes, common.max_prompt_tokens).unwrap() else { panic!("BPE policy lost"); };
             assert_eq!(policy.max_pair_checks, 12345);
@@ -234,6 +244,60 @@ fn packed_width_prices_one_total_token_workspace_without_changing_semantic_optio
         }
     }
 }
+#[test]
+fn teams_price_live_heads_and_prompt_packs_without_changing_semantic_budgets() {
+    use crate::native_engine::strict_int4::projection::int4_prefill_team_workspace_bytes;
+    for rows in [1, 4, 64] {
+        let rows_text = rows.to_string();
+        for prompt in [None, Some("1"), Some("4"), Some("64")] {
+            let mut flags = vec!["--max-records", rows_text.as_str()];
+            if let Some(prompt) = prompt { flags.extend_from_slice(&["--prefill-rows", prompt]); }
+            let (base, base_args) = parsed(&flags);
+            let serial = base.validate(&base_args).unwrap();
+            let semantic = base_args.options(166_101).unwrap();
+            for threads in [1, 2, 4, 64] {
+                let threads_text = threads.to_string();
+                let mut flags = flags.clone();
+                flags.extend_from_slice(&["--compute-threads", threads_text.as_str()]);
+                let (batch, args) = parsed(&flags);
+                let quote = batch.validate(&args).unwrap();
+                let rail = rows.max(quote.common.prefill.map_or(1, |prefill| prefill.max_batch_rows));
+                let workspace = if threads == 1 { 0 } else {
+                    int4_prefill_team_workspace_bytes(threads, args.group_width, rail).unwrap()
+                };
+                assert_eq!(quote.common.compute.threads, threads);
+                assert_eq!(quote.common.compute.workspace_bytes, workspace);
+                assert_eq!(quote.generation.max_native_payload_bytes, serial.generation.max_native_payload_bytes);
+                assert_eq!(quote.generation.max_sampler_payload_bytes, serial.generation.max_sampler_payload_bytes);
+                assert_eq!(quote.generation.max_output_payload_bytes, serial.generation.max_output_payload_bytes);
+                assert_eq!(quote.generation.native.max_forward_positions, serial.generation.native.max_forward_positions);
+                assert_eq!(quote.generation.native.max_attention_pairs, serial.generation.native.max_attention_pairs);
+                assert_eq!(quote.generation.native.max_projection_work, serial.generation.native.max_projection_work);
+                assert_eq!(quote.common.max_prompt_tokens, serial.common.max_prompt_tokens);
+                assert_eq!(quote.result_bytes, serial.result_bytes);
+                assert_eq!(quote.publication_bytes, serial.publication_bytes);
+                assert!(args.options(166_101).unwrap() == semantic);
+            }
+        }
+    }
+}
+#[test]
+fn invalid_team_widths_and_short_memory_refuse_before_input_or_publication() {
+    for threads in ["0", "65"] {
+        let (batch, args) = parsed(&["--compute-threads", threads, "--prefill-rows", "4"]);
+        let mut output = Vec::new();
+        assert_eq!(batch.execute(args, &mut NoRead, &mut output), Err(CandidateError::Arguments));
+        assert!(output.is_empty());
+    }
+    let (batch, mut args) = parsed(&["--max-records", "64", "--compute-threads", "4", "--prefill-rows", "4"]);
+    let quote = batch.validate(&args).unwrap();
+    args.memory_mib = quote.common.minimum_memory_bytes.div_ceil(MIB);
+    batch.validate(&args).unwrap();
+    args.memory_mib -= 1;
+    let mut output = Vec::new();
+    assert_eq!(batch.execute(args, &mut NoRead, &mut output), Err(CandidateError::Arguments));
+    assert!(output.is_empty());
+}
 #[cfg(feature = "asupersync-runtime")]
 #[test]
 fn stale_packed_quote_is_rejected_before_input_even_when_load_phase_dominates_memory() {
@@ -244,5 +308,17 @@ fn stale_packed_quote_is_rejected_before_input_even_when_load_phase_dominates_me
             1 => quote.common.prefill.as_mut().unwrap().max_batch_rows = 1,
             _ => quote.common.prefill.as_mut().unwrap().max_extra_scratch_bytes -= 1 }
         assert_eq!(super::runtime::execute(args, batch, quote, &mut NoRead, &mut Vec::new()), Err(CandidateError::Arguments));
+    }
+}
+#[cfg(feature = "asupersync-runtime")]
+#[test]
+fn stale_team_quote_is_rejected_even_with_the_original_total_memory_ceiling() {
+    for axis in 0..2 {
+        let (batch, args) = parsed(&["--compute-threads", "4", "--prefill-rows", "1"]);
+        let mut quote = batch.validate(&args).unwrap();
+        match axis { 0 => quote.common.compute.threads = 2, _ => quote.common.compute.workspace_bytes -= 1 }
+        let mut output = Vec::new();
+        assert_eq!(super::runtime::execute(args, batch, quote, &mut NoRead, &mut output), Err(CandidateError::Arguments));
+        assert!(output.is_empty());
     }
 }
