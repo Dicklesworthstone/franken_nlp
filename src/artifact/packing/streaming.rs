@@ -1,6 +1,7 @@
 //! Bounded native packing for real, file-backed Generic roots. File ownership
 //! and publication stay with the caller. This confers no activation authority.
 
+use std::cell::{Cell, RefCell};
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 
@@ -17,8 +18,86 @@ use crate::artifact::{
     },
     reader::{CheckedMapping, CheckedTensorMapping, FnlpqRangeReader, VerifiedMappingReader},
 };
+use crate::native_engine::decode::{DecodeCancellationKind, DecodeStepControl};
 
 const CHUNK: usize = 64 * 1024;
+
+/// One cancellation owner for an entire prepare, write, verify and publish
+/// operation. Reuse this value across phases so the first terminal cause can
+/// never be renewed or replaced by a later callback result.
+///
+/// Checkpoints bound streaming work to 64-KiB chunks. Filesystem calls and the
+/// capped metadata parser are synchronous; a blocked OS call is not preempted.
+pub struct NativeDerivationControl<'a> {
+    control: RefCell<&'a mut dyn DecodeStepControl>,
+    cancelled: Cell<Option<DecodeCancellationKind>>,
+}
+
+impl<'a> NativeDerivationControl<'a> {
+    /// Borrow the invocation's existing deadline/budget owner without resetting it.
+    pub fn new(control: &'a mut dyn DecodeStepControl) -> Self {
+        Self { control: RefCell::new(control), cancelled: Cell::new(None) }
+    }
+
+    /// Return the first observed cause without polling or changing the owner.
+    pub fn cancelled(&self) -> Option<DecodeCancellationKind> {
+        self.cancelled.get()
+    }
+
+    /// Poll once unless cancellation is already terminal. The mutable control
+    /// borrow ends before any caller-owned IO or callback runs.
+    pub fn checkpoint(&self) -> Option<DecodeCancellationKind> {
+        if let Some(cause) = self.cancelled.get() { return Some(cause); }
+        let cause = self.control.borrow_mut().checkpoint(0);
+        self.cancelled.set(cause);
+        cause
+    }
+
+    /// Guard caller-owned file operations, including the publication boundary.
+    pub fn check(&self) -> Result<(), PackingError> {
+        self.checkpoint().map_or(Ok(()), |cause| Err(PackingError::Cancelled(cause)))
+    }
+
+    fn check_io(&self) -> io::Result<()> {
+        // Interrupted would cause write_all/read_exact to retry a terminal
+        // cancellation forever. Keep the typed cause in this operation owner.
+        self.check().map_err(io::Error::other)
+    }
+
+    fn complete<T>(&self, result: Result<T, PackingError>) -> Result<T, PackingError> {
+        self.check()?;
+        result
+    }
+}
+
+struct Uncontrolled;
+
+impl DecodeStepControl for Uncontrolled {
+    fn checkpoint(&mut self, _: usize) -> Option<DecodeCancellationKind> { None }
+}
+
+/// Canonical metadata, padding, payload writes and read-only comparison all
+/// pass this boundary, including writes initiated by the container writer.
+struct ControlledWriter<'a, 'control, W: Write + ?Sized> {
+    output: &'a mut W,
+    checks: &'a NativeDerivationControl<'control>,
+}
+
+impl<W: Write + ?Sized> Write for ControlledWriter<'_, '_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.checks.check_io()?;
+        let result = self.output.write(&bytes[..bytes.len().min(CHUNK)]);
+        self.checks.check_io()?;
+        result
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.checks.check_io()?;
+        let result = self.output.flush();
+        self.checks.check_io()?;
+        result
+    }
+}
 
 /// The v1 layout is a bounded list of metadata and references into the
 /// authenticated Generic file. No tensor payload is retained in this plan.
@@ -48,32 +127,37 @@ fn io_error(error: io::Error) -> PackingError {
 
 fn copy_range(
     mut cursor: VerifiedMappingReader<'_>,
+    checks: &NativeDerivationControl<'_>,
     emit: &mut impl FnMut(&[u8]) -> Result<(), PackingError>,
 ) -> Result<(), PackingError> {
     let mut scratch = [0; CHUNK];
     while cursor.remaining() != 0 {
-        let count = cursor.read_chunk(&mut scratch).map_err(reader_error)?;
-        emit(&scratch[..count])?;
+        checks.check()?;
+        let count = checks.complete(cursor.read_chunk(&mut scratch).map_err(reader_error))?;
+        checks.complete(emit(&scratch[..count]))?;
     }
-    Ok(())
+    checks.check()
 }
 
 fn visit_native(
     source: &FnlpqRangeReader,
     layout: &[Part],
+    checks: &NativeDerivationControl<'_>,
     mut emit: impl FnMut(&[u8]) -> Result<(), PackingError>,
 ) -> Result<(), PackingError> {
     for part in layout {
+        checks.check()?;
         match part {
-            Part::Bytes(header) => emit(header)?,
+            Part::Bytes(header) => checks.complete(emit(header))?,
             Part::Mapping(index, which, len) => {
-                emit(&len.to_le_bytes())?;
-                let cursor = source
+                checks.complete(emit(&len.to_le_bytes()))?;
+                let cursor = checks.complete(source
                     .open_mapping(&source.tensors()[*index].name, *which)
-                    .map_err(reader_error)?;
-                copy_range(cursor, &mut emit)?;
+                    .map_err(reader_error))?;
+                copy_range(cursor, checks, &mut emit)?;
             }
         }
+        checks.check()?;
     }
     Ok(())
 }
@@ -82,7 +166,9 @@ fn native_layout(
     source: &FnlpqRangeReader,
     target: NativePackingTarget,
     address: &NativeCacheAddress,
+    checks: &NativeDerivationControl<'_>,
 ) -> Result<(Vec<Part>, StreamingSection), PackingError> {
+    checks.check()?;
     let mut header = NATIVE_PAYLOAD_MAGIC.to_vec();
     push_bytes(&mut header, target.cli_name().as_bytes())?;
     push_bytes(&mut header, address.packing_id.as_bytes())?;
@@ -92,6 +178,7 @@ fn native_layout(
     let mut len = header.len() as u64;
     let mut parts = vec![Part::Bytes(header)];
     for (index, tensor) in source.tensors().iter().enumerate() {
+        checks.check()?;
         let mut metadata = Vec::new();
         push_bytes(&mut metadata, tensor.name.as_bytes())?;
         push_bytes(&mut metadata, tensor.canonical_dtype.as_bytes())?;
@@ -117,7 +204,7 @@ fn native_layout(
     }
     let name = format!("native-{}", target.cli_name());
     let mut hasher = StreamingSectionHasher::new(&name, len).map_err(PackingError::Format)?;
-    visit_native(source, &parts, |bytes| {
+    visit_native(source, &parts, checks, |bytes| {
         hasher.write(bytes).map_err(PackingError::Format)
     })?;
     Ok((
@@ -136,8 +223,22 @@ impl NativeDerivation {
     /// Authenticate a Generic root and plan the implemented row-order table.
     /// A new layout must get a distinct implementation and table identity.
     pub fn prepare(file: File, target: NativePackingTarget) -> Result<Self, PackingError> {
-        let source =
-            FnlpqRangeReader::from_file_with_checkpoint(file, || None).map_err(reader_error)?;
+        let mut control = Uncontrolled;
+        Self::prepare_with_control(file, target, &NativeDerivationControl::new(&mut control))
+    }
+
+    /// Authenticate, digest and scan the native layout under one existing
+    /// invocation control. No source payload is retained in memory.
+    pub fn prepare_with_control(
+        file: File,
+        target: NativePackingTarget,
+        checks: &NativeDerivationControl<'_>,
+    ) -> Result<Self, PackingError> {
+        checks.check()?;
+        let source = checks.complete(
+            FnlpqRangeReader::from_file_with_checkpoint(file, || checks.checkpoint())
+                .map_err(reader_error),
+        )?;
         if source
             .sections()
             .iter()
@@ -150,9 +251,9 @@ impl NativeDerivation {
         source
             .select_packing(ArchTarget::Generic)
             .map_err(reader_error)?;
-        let digest = source
-            .file_digests_with_checkpoint(|| None)
-            .map_err(reader_error)?;
+        let digest = checks.complete(source
+            .file_digests_with_checkpoint(|| checks.checkpoint())
+            .map_err(reader_error))?;
         let address = NativeCacheAddress::for_target(
             hex_lower(&digest.fnlpq_file_sha256),
             target,
@@ -161,6 +262,7 @@ impl NativeDerivation {
         let mut sections = Vec::new();
         let mut generic_names = Vec::new();
         for section in source.sections() {
+            checks.check()?;
             if matches!(
                 section.kind,
                 SectionKind::GenericTensorPayload
@@ -190,6 +292,7 @@ impl NativeDerivation {
         };
         let mut tensors = Vec::new();
         for tensor in source.tensors() {
+            checks.check()?;
             tensors.push(TensorInput {
                 name: tensor.name.clone(),
                 canonical_dtype: canonical_dtype(&tensor.canonical_dtype)?,
@@ -201,7 +304,7 @@ impl NativeDerivation {
                 row_sum: range(&tensor.row_sum)?,
             });
         }
-        let (layout, native) = native_layout(&source, target, &address)?;
+        let (layout, native) = native_layout(&source, target, &address, checks)?;
         let native_name = native.name.clone();
         sections.push(native);
         let mut license = [0; 32];
@@ -236,12 +339,12 @@ impl NativeDerivation {
                 },
             ],
         };
-        Ok(Self {
+        checks.complete(Ok(Self {
             source,
             address,
             layout,
             input,
-        })
+        }))
     }
 
     /// The content address binds the complete Generic bytes and target/table pair.
@@ -252,10 +355,22 @@ impl NativeDerivation {
     /// Emit a fresh candidate to a private sink. The caller must discard a
     /// failed write and verify successful output before publication.
     pub fn write_to(&self, output: &mut impl Write) -> Result<StreamedFnlpq, PackingError> {
-        write_streaming(&self.input, output, |section, writer| {
+        let mut control = Uncontrolled;
+        self.write_to_with_control(output, &NativeDerivationControl::new(&mut control))
+    }
+
+    /// Emit every envelope byte under the same control used for preparation.
+    /// Cancellation is terminal even if a sink reports success after it fires.
+    pub fn write_to_with_control(
+        &self,
+        output: &mut impl Write,
+        checks: &NativeDerivationControl<'_>,
+    ) -> Result<StreamedFnlpq, PackingError> {
+        checks.check()?;
+        let result = write_streaming(&self.input, &mut ControlledWriter { output, checks }, |section, writer| {
             let mut emit = |bytes: &[u8]| writer.write_all(bytes).map_err(io_error);
             let result = if section.kind == SectionKind::NativePackingPayload {
-                visit_native(&self.source, &self.layout, emit)
+                visit_native(&self.source, &self.layout, checks, emit)
             } else {
                 let original = self
                     .source
@@ -266,50 +381,71 @@ impl NativeDerivation {
                         field: "Generic section",
                         value: section.name.clone(),
                     })?;
-                self.source
-                    .open_section(original.ordinal)
-                    .map_err(reader_error)
-                    .and_then(|cursor| copy_range(cursor, &mut emit))
+                checks.check().and_then(|()| {
+                    self.source
+                        .open_section(original.ordinal)
+                        .map_err(reader_error)
+                        .and_then(|cursor| copy_range(cursor, checks, &mut emit))
+                })
             };
             result.map_err(|e| FnlpqWriteError::Io {
                 operation: "stream native derivation",
                 detail: e.to_string(),
             })
         })
-        .map_err(PackingError::Format)
+        .map_err(PackingError::Format);
+        // The canonical writer's IO error is deliberately not the authority
+        // for cancellation: recover the exact latched cause at this boundary.
+        checks.complete(result)
     }
 
     /// Reopen a held candidate, validate the complete envelope, then replay
     /// the canonical derivation against *every* byte. This also verifies a
     /// retained output without trusting any digest supplied alongside it.
-    pub fn verify(&self, mut file: File) -> Result<StreamedFnlpq, PackingError> {
-        let checked = FnlpqRangeReader::from_file_with_checkpoint(
-            file.try_clone().map_err(io_error)?,
-            || None,
+    pub fn verify(&self, file: File) -> Result<StreamedFnlpq, PackingError> {
+        let mut control = Uncontrolled;
+        self.verify_with_control(file, &NativeDerivationControl::new(&mut control))
+    }
+
+    /// Authenticate, replay and rehash through the invocation's existing
+    /// owner. A retained candidate is always read-only, including on failure.
+    pub fn verify_with_control(
+        &self,
+        mut file: File,
+        checks: &NativeDerivationControl<'_>,
+    ) -> Result<StreamedFnlpq, PackingError> {
+        checks.check()?;
+        let candidate = checks.complete(file.try_clone().map_err(io_error))?;
+        let checked = checks.complete(FnlpqRangeReader::from_file_with_checkpoint(
+            candidate,
+            || checks.checkpoint(),
         )
-        .map_err(reader_error)?;
+        .map_err(reader_error))?;
         if checked.logical_model_sha256() != self.source.logical_model_sha256() {
             return Err(invalid("logical model mismatch"));
         }
         let length = checked.prelude().file_len;
         drop(checked);
-        file.rewind().map_err(io_error)?;
+        checks.check()?;
+        checks.complete(file.rewind().map_err(io_error))?;
         let mut comparison = CompareFile {
             file,
             buffer: [0; CHUNK],
         };
-        let result = self.write_to(&mut comparison)?;
-        if result.file_len != length || comparison.file.read(&mut [0]).map_err(io_error)? != 0 {
+        let result = self.write_to_with_control(&mut comparison, checks)?;
+        checks.check()?;
+        let trailing = checks.complete(comparison.file.read(&mut [0]).map_err(io_error))?;
+        if result.file_len != length || trailing != 0 {
             return Err(invalid("derived length mismatch"));
         }
-        let digest = self
+        let digest = checks.complete(self
             .source
-            .file_digests_with_checkpoint(|| None)
-            .map_err(reader_error)?;
+            .file_digests_with_checkpoint(|| checks.checkpoint())
+            .map_err(reader_error))?;
         if hex_lower(&digest.fnlpq_file_sha256) != self.address.whole_artifact_sha256 {
             return Err(invalid("Generic root changed during derivation"));
         }
-        Ok(result)
+        checks.complete(Ok(result))
     }
 }
 
@@ -335,3 +471,6 @@ impl Write for CompareFile {
         Ok(())
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests;

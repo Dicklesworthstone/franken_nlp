@@ -206,6 +206,8 @@ pub struct DerivedNativeArtifact {
 /// Native derivation and byte-differential refusals.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PackingError {
+    /// The original caller-owned cancellation or budget cause remains typed.
+    Cancelled(crate::native_engine::decode::DecodeCancellationKind),
     /// The requested CLI architecture has no v1 native packing contract.
     UnsupportedTarget { actual: String },
     /// An id or digest failed a closed authority grammar.
@@ -233,6 +235,7 @@ pub enum PackingError {
 impl fmt::Display for PackingError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Cancelled(cause) => write!(formatter, "native derivation cancelled: {cause:?}"),
             Self::UnsupportedTarget { actual } => write!(
                 formatter,
                 "unsupported native packing target {actual:?}; expected aarch64-sdot, aarch64-i8mm, x86-vnni256, x86-vnni512, or x86-avx2"
@@ -850,7 +853,10 @@ fn push_bytes(output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), PackingError> {
 }
 
 fn reader_error(error: FnlpqReadError) -> PackingError {
-    PackingError::Reader(error.to_string())
+    match error {
+        FnlpqReadError::Cancelled(cause) => PackingError::Cancelled(cause),
+        error => PackingError::Reader(error.to_string()),
+    }
 }
 
 fn hex_lower(bytes: &[u8]) -> String {

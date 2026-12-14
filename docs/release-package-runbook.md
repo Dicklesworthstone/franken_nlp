@@ -33,8 +33,8 @@ profile requires procfs, hard links and file and directory sync. For example,
 
 ```sh
 mkdir -m 700 native-check
-fnlp models derive --generic generic.fnlpq --arch x86-avx2 --output native-check/avx2.fnlpq
-fnlp models derive --generic generic.fnlpq --arch x86-avx2 --verify native-check/avx2.fnlpq
+fnlp models derive --generic generic.fnlpq --arch x86-avx2 --output native-check/avx2.fnlpq --timeout-seconds 3600
+fnlp models derive --generic generic.fnlpq --arch x86-avx2 --verify native-check/avx2.fnlpq --timeout-seconds 3600
 ```
 
 Choose `x86-avx2`, `x86-vnni256`, `x86-vnni512`, `aarch64-sdot` or
@@ -48,6 +48,20 @@ report the source checksum, content address and raw output checksum on stderr.
 These checks establish equivalence to the supplied source. They do not
 authenticate its publisher, qualify an ISA kernel or activate a managed cache.
 Only the Generic artifact is packaged for distribution.
+
+`--timeout-seconds` is a positive, representable whole-invocation deadline
+(default 3600), shared by source authentication, source and native digests,
+streaming output, candidate reload, complete-byte replay, the final source
+rehash and publication. A phase never renews this budget. Checks surround
+64-KiB streaming chunks and filesystem phase boundaries; they do not preempt
+a blocked operating-system call or bounded metadata processing. Cancellation
+retains its original typed cause. A stopped export never publishes a partial
+file. If cancellation is observed after successful publication, the command
+returns failure with `publication=complete recovery=verify-retained-output`
+and preserves the complete output. Run `--verify` with a fresh deadline to
+recheck it. An uncertain publication similarly requires inspecting and
+verifying the retained output; retrying `--output` never replaces an existing
+file. A verification failure leaves the candidate unchanged.
 
 ## Generate the manifest consumed by pull
 

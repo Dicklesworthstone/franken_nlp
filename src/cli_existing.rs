@@ -308,6 +308,9 @@ struct ModelsDeriveCommand {
     /// Immutable target tile-table revision.
     #[arg(long, default_value = TILE_TABLE_VERSION_V1)]
     tile_table_version: String,
+    /// Whole-operation deadline, including source scans, native replay and publication.
+    #[arg(long, default_value_t = 3600, value_parser = clap::value_parser!(u64).range(1..))]
+    timeout_seconds: u64,
 }
 
 #[derive(Subcommand)]
@@ -984,6 +987,10 @@ fn reconstruct_error_code(error: &PullError) -> ErrorCode {
 }
 
 fn run_models_derive(command: ModelsDeriveCommand) -> ExitCode {
+    let Some(mut deadline) = ModelsPullControl::new(command.timeout_seconds) else {
+        eprintln!("MODELS_DERIVE RESULT=FAIL stage=admission reason=invalid-invocation-deadline");
+        return ErrorCode::Usage.as_process_exit();
+    };
     let target = match NativePackingTarget::parse(&command.arch) {
         Ok(target) => target,
         Err(error) => {
@@ -996,7 +1003,7 @@ fn run_models_derive(command: ModelsDeriveCommand) -> ExitCode {
             eprintln!("MODELS_DERIVE RESULT=FAIL stage=tile-table reason=unsupported-layout");
             return ErrorCode::Usage.as_process_exit();
         }
-        return super::derive::run(&command.generic, target, command.output, command.verify);
+        return super::derive::run(&command.generic, target, command.output, command.verify, &mut deadline);
     };
     // `open_ratified_model_root` is platform-surface-gated to always return
     // `Err` (see docs/PLATFORM_SURFACES.md and src/artifact/fs_tx.rs), so the
@@ -1103,12 +1110,7 @@ impl<W: Write + ?Sized> Write for ConversionWriter<'_, '_, W> {
 }
 
 fn conversion_cancellation_code(cause: DecodeCancellationKind) -> ErrorCode {
-    match cause {
-        DecodeCancellationKind::Timeout | DecodeCancellationKind::Deadline
-            | DecodeCancellationKind::PollQuota | DecodeCancellationKind::CostBudget => ErrorCode::BudgetOrTimeout,
-        DecodeCancellationKind::ResourceUnavailable => ErrorCode::AdmissionOrResourceLimit,
-        _ => ErrorCode::Cancelled,
-    }
+    super::derive::cancellation_code(cause)
 }
 
 fn run_convert_with_control(
@@ -3093,6 +3095,25 @@ mod tests {
     }
 
     #[test]
+    fn native_derivation_deadline_is_one_hour_and_admitted_before_file_io() {
+        let args = ["fnlp", "models", "derive", "--generic", "/missing-generic.fnlpq",
+            "--arch", "x86-avx2", "--output", "/missing-parent/native.fnlpq"];
+        let parse = |extra: &[&str]| {
+            let parsed = Cli::try_parse_from(args.into_iter().chain(extra.iter().copied()))
+                .expect("valid native derivation arguments");
+            let Some(Command::Models { command: super::ModelsSubcommand::Derive(command) }) = parsed.command else {
+                panic!("wrong native derivation route");
+            };
+            command
+        };
+        assert_eq!(parse(&[]).timeout_seconds, 3600);
+        assert_eq!(parse(&["--timeout-seconds", "17"]).timeout_seconds, 17);
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--timeout-seconds", "0"])).is_err());
+        assert_eq!(super::run_models_derive(parse(&["--timeout-seconds", "18446744073709551615"])),
+            crate::error::ErrorCode::Usage.as_process_exit(), "invalid deadlines precede source and output IO");
+    }
+
+    #[test]
     fn conversion_cancellation_is_terminal_typed_and_precedes_source_io() {
         use crate::error::ErrorCode;
         use DecodeCancellationKind as Cause;
@@ -3104,12 +3125,12 @@ mod tests {
             (Cause::Deadline, ErrorCode::BudgetOrTimeout),
             (Cause::PollQuota, ErrorCode::BudgetOrTimeout),
             (Cause::CostBudget, ErrorCode::BudgetOrTimeout),
-            (Cause::FailFast, ErrorCode::Cancelled),
-            (Cause::RaceLost, ErrorCode::Cancelled),
+            (Cause::FailFast, ErrorCode::Generic),
+            (Cause::RaceLost, ErrorCode::Generic),
             (Cause::ParentCancelled, ErrorCode::Cancelled),
             (Cause::ResourceUnavailable, ErrorCode::AdmissionOrResourceLimit),
             (Cause::Shutdown, ErrorCode::Cancelled),
-            (Cause::LinkedExit, ErrorCode::Cancelled),
+            (Cause::LinkedExit, ErrorCode::Generic),
         ] {
             let polls = std::cell::Cell::new(0);
             let mut control = ConversionControl(|| {
