@@ -20,6 +20,8 @@ production graph and DSR prerequisites remain separate blockers.
 | Exact-schema extraction | `NlpEngine::extract_int8_document_cohorts` | `NlpEngine::extract_int8_document_cohorts_with_threads` |
 | Reconciled root-object extraction | `NlpEngine::extract_int8_object_document_cohorts` | `NlpEngine::extract_int8_object_document_cohorts_with_threads` |
 | NER, keyphrases, cited summaries | `NlpEngine::map_int8_source_cohorts` | `NlpEngine::map_int8_source_cohorts_with_threads` |
+| Complete exact summary reduction | `NlpEngine::summarize_int8_source_cohorts` | `NlpEngine::summarize_int8_source_cohorts_with_threads` |
+| Complete exact keyphrase reduction | `NlpEngine::keyphrases_int8_source_cohorts` | `NlpEngine::keyphrases_int8_source_cohorts_with_threads` |
 | Independent passage QA | `NlpEngine::answer_int8_document_cohorts` | `NlpEngine::answer_int8_document_cohorts_with_threads` |
 
 All families accept the existing resident model, owned source, shared planner
@@ -43,6 +45,16 @@ and complete citation-verification limits remain attached to every passage.
 The returned source document can also be passed through the independently
 verified entity-union reducer. Neural synthesis and durable/corpus adapters
 retain their separate explicitly composed entrypoints.
+
+The summary and keyphrase aggregate methods additionally accept
+`Int8SummaryLimits` or `Int8KeyphraseLimits` after `SourceMapConfig`. They feed
+real native windows directly into the existing complete-document reducer.
+Every proposed bullet or phrase survives intermediate merges, with all of its
+original-source evidence; final top-k runs once, after the complete union.
+There is no second retained raw map and no additional neural pass. The
+lower-level prepared map exposes `execute_summary_cohorts_with_control` and
+`execute_keyphrases_cohorts_with_control` for callers that already own native
+memory and the model.
 
 ## Selected projection before admission
 
@@ -100,6 +112,18 @@ plans, full-document reduction, final output, allocator reserve and the
 dispatcher-owned worker buffers. It is a modeled admission bound, not an RSS
 measurement.
 
+Exact summary and keyphrase reduction adds the shared pure
+`Int8SummaryLimits::cohort_reduction_workspace_bytes` or
+`Int8KeyphraseLimits::cohort_reduction_workspace_bytes` quote. It prices the
+full declared candidate/value frontier and independent occurrence scans,
+including copied spans; summary reduction also prices citation storage.
+These scans can reach their declared span ceiling before a serialized-value
+check, so final result bytes alone are insufficient admission. Reducing the
+final bullet or phrase count does not reduce this reservation. The aggregate
+host adds this quote to ordinary map-reduction storage and retains it through
+physical join. Generated token transcripts remain transient; the returned
+aggregate output claim covers the complete semantic result and schedule.
+
 Each row's original task KV allowance still authorizes that row alone.
 Whole-document native work, masks, exact-source verification and compact
 tokenization ledgers do not renew when another window starts. The host checks
@@ -124,6 +148,18 @@ checks the original document's private seal and independently recomputes the
 cohort count, row count, work totals and the sum of each window's longest row.
 Changing a document, selected policy, schedule or public counter invalidates
 the completion.
+
+Aggregate output uses `Int8CorpusSummaryCohortRun` or
+`Int8CorpusKeyphraseCohortRun`, with the same `document` / `cohorts` separation.
+Before execution, derive `summary_with_control` or `keyphrases_with_control`
+from the original map preflight and the complete reducer limits. Call that
+derived preflight's `verify_completed_cohorts_with_control` on the final
+wrapper. Its private binding covers every result byte, unused original
+allowance and schedule counter. The driver checks each window's longest row
+while all native results are retained, then seals those counters alongside
+the reduced output; a final top-k result cannot reconstruct discarded rows.
+An equal-length foreign source or a changed scan limit cannot authorize the
+completion.
 
 Extraction retains exact JSON strings, including bounded decimal spellings;
 it does not round-trip them through a numeric JSON value. Source membership

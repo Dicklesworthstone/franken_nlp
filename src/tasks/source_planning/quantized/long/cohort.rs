@@ -192,6 +192,60 @@ impl PreparedInt8SourceMap<'_> {
         })
     }
 
+    /// Feed the same admitted native windows directly into a complete-document
+    /// reducer. The window owns every pending row until its original finalizer
+    /// consumes it; no second complete map or refreshed work allowance exists.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn aggregate_driver<'a, C: DecodeStepControl + 'a>(&'a self,
+        admitted: &'a [ExecutionIdentity], model: &'a CurrentCandidateInt8Model,
+        vocabulary: &'a ExtractionVocabulary, budget: Int8SourceMapCohortBudget,
+        kernel: Int8Kernel, stats: &'a mut Int8SourceMapCohortStats, control: &'a mut C)
+        -> Result<impl SourceDriver + 'a, Int8SourceMapError> {
+        let windows = self.admitted_windows(admitted, model.artifact_identity(), vocabulary, budget, control)?;
+        Ok(CohortDriver { plans: &self.plans, windows, control,
+            run_window: move |window: &Window, control: &mut C| {
+                checkpoint(control)?;
+                let mut engine = Int8CohortEngine::new(model.weight_view().map_err(source_native_error)?,
+                    &window.contexts, budget.native_memory).map_err(source_native_error)?.with_kernel(kernel);
+                let run = self.execute_window(admitted, window, &mut engine, vocabulary, control)?;
+                engine.check_idle().map_err(source_native_error)?;
+                drop(engine);
+                checkpoint(control)?; Ok(run)
+            },
+            next_row: 0, next_window: 0, pending: Vec::new().into_iter(), stats,
+            mask_cap: self.limits.mask_visits_per_chunk })
+    }
+
+    /// The caller keeps the projection team and all claims through physical
+    /// join. Every original row is admitted before any native cohort starts.
+    #[cfg(any(feature = "asupersync-runtime", test))]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn aggregate_driver_with_executor<'a, C: DecodeStepControl + 'a>(&'a self,
+        admitted: &'a [ExecutionIdentity], model: &'a CurrentCandidateInt8Model,
+        vocabulary: &'a ExtractionVocabulary, budget: Int8SourceMapCohortBudget,
+        kernel: Int8Kernel, executor: &'a mut dyn Int8ProjectionExecutor,
+        stats: &'a mut Int8SourceMapCohortStats, control: &'a mut C)
+        -> Result<impl SourceDriver + 'a, Int8SourceMapError> {
+        let windows = self.admitted_windows(admitted, model.artifact_identity(), vocabulary, budget, control)?;
+        if executor.artifact_identity() != model.artifact_identity() || executor.kernel_kind() != kernel.kind()
+            || windows.iter().any(|window| window.contexts.len() > executor.max_batch_rows()) {
+            return Err(native_error(StrictInt8Error::ProjectionExecutor));
+        }
+        Ok(CohortDriver { plans: &self.plans, windows, control,
+            run_window: move |window: &Window, control: &mut C| {
+                checkpoint(control)?;
+                let mut engine = Int8CohortEngine::new(model.weight_view().map_err(source_native_error)?,
+                    &window.contexts, budget.native_memory).map_err(source_native_error)?.with_kernel(kernel)
+                    .with_projection_executor(&mut *executor).map_err(source_native_error)?;
+                let run = self.execute_window(admitted, window, &mut engine, vocabulary, control)?;
+                engine.check_idle().map_err(source_native_error)?;
+                drop(engine);
+                checkpoint(control)?; Ok(run)
+            },
+            next_row: 0, next_window: 0, pending: Vec::new().into_iter(), stats,
+            mask_cap: self.limits.mask_visits_per_chunk })
+    }
+
     fn cohort_windows(&self, context_limit: usize) -> Result<Vec<Window>, Int8SourceMapError> {
         let width = self.limits.reduction.map_batch_chunks;
         if self.plans.is_empty() || !(1..=MAX_BATCH_ROWS).contains(&width) {
@@ -294,9 +348,9 @@ impl PreparedInt8SourceMap<'_> {
     }
 }
 
-struct CohortDriver<'a, 'c, C, F> {
+struct CohortDriver<'a, 'c, C, F, W> {
     plans: &'a [PreparedInt8SourceTask],
-    windows: &'a [Window],
+    windows: W,
     control: &'c mut C,
     run_window: F,
     next_row: usize,
@@ -305,7 +359,7 @@ struct CohortDriver<'a, 'c, C, F> {
     stats: &'a mut Int8SourceMapCohortStats,
     mask_cap: u64,
 }
-impl<C: DecodeStepControl, F> SourceDriver for CohortDriver<'_, '_, C, F>
+impl<C: DecodeStepControl, F, W: AsRef<[Window]>> SourceDriver for CohortDriver<'_, '_, C, F, W>
     where F: FnMut(&Window, &mut C) -> Result<Int8SourceCohortRun, Int8SourceError> {
     fn checkpoint(&mut self) -> Result<(), Int8SourceError> { checkpoint(self.control) }
     fn run(&mut self, plan: &PreparedInt8SourceTask, identity: &ExecutionIdentity)
@@ -316,7 +370,7 @@ impl<C: DecodeStepControl, F> SourceDriver for CohortDriver<'_, '_, C, F>
         }
         plan.verify_identity(identity)?;
         if self.pending.len() == 0 {
-            let window = self.windows.get(self.next_window).ok_or(Int8SourceError::InvalidResult)?;
+            let window = self.windows.as_ref().get(self.next_window).ok_or(Int8SourceError::InvalidResult)?;
             if window.start != self.next_row { return Err(Int8SourceError::InvalidResult); }
             let run = (self.run_window)(window, self.control)?;
             checkpoint(self.control)?;
@@ -346,6 +400,23 @@ impl<C: DecodeStepControl, F> SourceDriver for CohortDriver<'_, '_, C, F>
         self.next_row += 1;
         self.checkpoint()?; Ok(row)
     }
+}
+
+/// Structural checks supplement the private aggregate completion seal. The
+/// exact per-window longest row was checked while every native row was still
+/// retained by CohortDriver; a reduced top-k result cannot reconstruct it.
+pub(super) fn check_aggregate_stats(expected: Int8SourceMapPreflight,
+    stats: Int8SourceMapCohortStats, map_batches: usize, model_work: Int8Work)
+    -> Result<(), Int8SourceMapError> {
+    if !(1..=MAX_BATCH_ROWS).contains(&expected.cohort_chunks) || expected.chunks == 0
+        || stats.cohorts != expected.chunks.div_ceil(expected.cohort_chunks) as u64
+        || stats.cohorts != map_batches as u64 || stats.chunks != expected.chunks as u64
+        || stats.planned_work != expected.work || stats.model_work != model_work
+        || stats.group_steps == 0 || stats.group_steps > model_work.forward_positions
+        || stats.group_steps < model_work.forward_positions.div_ceil(expected.cohort_chunks as u64) {
+        return Err(Int8SourceError::InvalidResult.into());
+    }
+    Ok(())
 }
 fn row_budget(plan: &PreparedInt8SourceTask, limits: Int8SourceMapLimits) -> Int8JsonBudget {
     let work = plan.planned_work();

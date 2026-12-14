@@ -6,6 +6,8 @@ use std::cell::Cell;
 use crate::{grammar::runtime::JsonProgram, native_engine::constrained::JsonDecodeOutput,
     tasks::{extract::ExtractionGrounding, ir::ScoreSpace}};
 
+mod aggregate;
+
 fn selected(rows: usize) -> constrained_int8::sparse::Int8JsonSparseLimits {
     constrained_int8::sparse::Int8JsonSparseLimits { max_rows_per_step: rows }
 }

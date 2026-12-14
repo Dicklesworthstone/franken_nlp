@@ -5,15 +5,20 @@
 //! is ranked/truncated. One consumed plan, engine and cancellation controller.
 
 use super::*;
+use super::cohort::{Int8SourceMapCohortBudget, Int8SourceMapCohortStats, COHORT_ENVELOPE_BYTES};
 use std::cell::RefCell;
 use crate::corpus::summarize::{CorpusSummaryError, CorpusSummaryLimits, CorpusSummaryResult,
     CorpusSummaryTask, SummaryPass, SUMMARY_REDUCTION_POLICY};
 use crate::tasks::{mapreduce::CHUNK_PROFILE, summarize::SummaryResult};
+use crate::native_engine::{simd::Int8Kernel, strict_int8::CurrentCandidateInt8Model};
+#[cfg(any(feature = "asupersync-runtime", test))]
+use crate::native_engine::strict_int8::projection::Int8ProjectionExecutor;
 
 /// Separate opt-in neural synthesis from verified verbatim map evidence.
 pub mod synthesis;
 
 pub const INT8_CORPUS_SUMMARY_EXECUTION: &str = "portable-int8-cited-summary-map-exact-reduce-v1";
+pub const INT8_CORPUS_SUMMARY_COHORT_EXECUTION: &str = "portable-int8-selected-summary-cohorts-exact-reduce-v1";
 
 /// These bounds constrain the complete document, independently of each native
 /// chunk's SummaryOptions and TaskBudget. No intermediate top-k is permitted.
@@ -29,6 +34,24 @@ impl Default for Int8SummaryLimits {
     }
 }
 impl Int8SummaryLimits {
+    /// Additional complete-reducer storage, above the map frontier/native
+    /// window quote. Independent occurrence verification can reach its declared
+    /// span ceiling before a serialized-value check; final top-k cannot reduce
+    /// this simultaneous evidence, index and serialization allowance.
+    pub fn cohort_reduction_workspace_bytes(self) -> Result<u64, Int8CorpusSummaryError> {
+        self.aggregation.validate()?;
+        if !(1..=1024).contains(&self.max_bullets)
+            || !(1..=64 * 1024 * 1024).contains(&self.max_result_bytes) {
+            return Err(Int8CorpusSummaryError::InvalidLimits);
+        }
+        let a = self.aggregation;
+        (a.max_value_bytes as u64).checked_mul(8)
+            .and_then(|n| n.checked_add((a.max_unique_bullets as u64).checked_mul(512)?))
+            .and_then(|n| n.checked_add((a.max_citations as u64).checked_mul(256)?))
+            .and_then(|n| n.checked_add((a.max_evidence_spans as u64)
+                .checked_mul(std::mem::size_of::<VerifiedSourceSpan>() as u64)?.checked_mul(2)?))
+            .ok_or(Int8CorpusSummaryError::InvalidLimits)
+    }
     pub fn validate(self, mapping: Int8SourceMapLimits) -> Result<(), Int8CorpusSummaryError> {
         self.aggregation.validate()?;
         if !(1..=1024).contains(&self.max_bullets)
@@ -104,6 +127,20 @@ pub struct Int8CorpusSummaryRun {
     result_binding: [u8; 32],
 }
 
+/// The complete unchanged semantic summary plus separately authenticated
+/// physical scheduling. Only real admitted native windows can mint this seal.
+#[derive(Serialize)]
+pub struct Int8CorpusSummaryCohortRun {
+    pub schema_version: u32,
+    pub execution: &'static str,
+    pub document: Int8CorpusSummaryRun,
+    pub cohorts: Int8SourceMapCohortStats,
+    #[serde(skip)]
+    cohort_chunks: usize,
+    #[serde(skip)]
+    result_binding: [u8; 32],
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Int8SummaryPreflight {
     map: Int8SourceMapPreflight,
@@ -141,6 +178,24 @@ impl Int8SourceMapPreflight {
     }
 }
 impl Int8SummaryPreflight {
+    pub fn verify_completed_cohorts(&self, run: &Int8CorpusSummaryCohortRun)
+        -> Result<(), Int8CorpusSummaryError> {
+        self.verify_completed_cohorts_with_control(run, &mut question::binding::Continue)
+    }
+    /// Bind every ranked bullet, omitted count and original citation to the
+    /// exact source, selected-row strategy, reducer limits and native schedule.
+    pub fn verify_completed_cohorts_with_control<C: DecodeStepControl>(&self,
+        run: &Int8CorpusSummaryCohortRun, control: &mut C) -> Result<(), Int8CorpusSummaryError> {
+        checkpoint(control)?;
+        self.verify_completed_with_control(&run.document, control)?;
+        cohort::check_aggregate_stats(self.map, run.cohorts, run.document.map_batches, run.document.model_work)?;
+        if run.schema_version != 1 || run.execution != INT8_CORPUS_SUMMARY_COHORT_EXECUTION
+            || run.cohort_chunks != self.map.cohort_chunks
+            || run.result_binding != summary_cohort_binding(run, self.limits.max_result_bytes, control)? {
+            return Err(Int8CorpusSummaryError::Accounting);
+        }
+        checkpoint(control)?; Ok(())
+    }
     pub fn verify_completed(&self, run: &Int8CorpusSummaryRun) -> Result<(), Int8CorpusSummaryError> {
         self.verify_completed_with_checkpoints(run, &mut || Ok(()))
     }
@@ -181,6 +236,25 @@ fn summary_result_binding<F>(run: &Int8CorpusSummaryRun, cap: u64, check: &mut F
     -> Result<[u8; 32], Int8SourceMapError> where F: FnMut() -> Result<(), Int8SourceMapError> {
     question::binding::composed_result_with_checkpoints(b"fnlp-int8-summary-reduction-result-v1",
         run.request_binding, &[], run, cap, check)
+}
+
+fn summary_cohort_binding<C: DecodeStepControl>(run: &Int8CorpusSummaryCohortRun,
+    max_result_bytes: usize, control: &mut C) -> Result<[u8; 32], Int8SourceMapError> {
+    let cap = (max_result_bytes as u64).checked_add(COHORT_ENVELOPE_BYTES).ok_or(Int8SourceMapError::WorkLimit)?;
+    question::binding::composed_result(b"fnlp-int8-summary-cohort-result-v1", run.document.request_binding,
+        &[run.document.result_binding], &(run.cohort_chunks, run), cap, control)
+}
+
+pub(super) fn finish_cohorts<C: DecodeStepControl>(document: Int8CorpusSummaryRun,
+    cohorts: Int8SourceMapCohortStats, expected: Int8SummaryPreflight, control: &mut C)
+    -> Result<Int8CorpusSummaryCohortRun, Int8CorpusSummaryError> {
+    checkpoint(control)?;
+    let mut run = Int8CorpusSummaryCohortRun { schema_version: 1,
+        execution: INT8_CORPUS_SUMMARY_COHORT_EXECUTION, document, cohorts,
+        cohort_chunks: expected.map.cohort_chunks, result_binding: [0; 32] };
+    run.result_binding = summary_cohort_binding(&run, expected.limits.max_result_bytes, control)?;
+    expected.verify_completed_cohorts_with_control(&run, control)?;
+    Ok(run)
 }
 
 impl PreparedInt8SourceMap<'_> {
@@ -230,9 +304,42 @@ impl PreparedInt8SourceMap<'_> {
         self.execute_summary_with_driver(admitted, limits, driver)
     }
 
+    /// Execute every selected-row native window before exact bullet/evidence
+    /// union. Final top-k is applied only after the complete frontier exists.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_summary_cohorts_with_control<C: DecodeStepControl>(self, admitted: &[ExecutionIdentity],
+        model: &CurrentCandidateInt8Model, vocabulary: &ExtractionVocabulary,
+        limits: Int8SummaryLimits, budget: Int8SourceMapCohortBudget, kernel: Int8Kernel, control: &mut C)
+        -> Result<Int8CorpusSummaryCohortRun, Int8CorpusSummaryError> {
+        checkpoint(control)?;
+        self.check_summary(limits)?;
+        let expected = self.expected.summary_with_control(limits, control)?;
+        let mut stats = Int8SourceMapCohortStats::default();
+        let driver = self.aggregate_driver(admitted, model, vocabulary, budget, kernel, &mut stats, control)?;
+        let document = self.execute_summary_with_driver(admitted, limits, driver)?;
+        finish_cohorts(document, stats, expected, control)
+    }
+
+    #[cfg(any(feature = "asupersync-runtime", test))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_summary_cohorts_with_executor_control<C: DecodeStepControl>(self,
+        admitted: &[ExecutionIdentity], model: &CurrentCandidateInt8Model, vocabulary: &ExtractionVocabulary,
+        limits: Int8SummaryLimits, budget: Int8SourceMapCohortBudget, kernel: Int8Kernel,
+        executor: &mut dyn Int8ProjectionExecutor, control: &mut C)
+        -> Result<Int8CorpusSummaryCohortRun, Int8CorpusSummaryError> {
+        checkpoint(control)?;
+        self.check_summary(limits)?;
+        let expected = self.expected.summary_with_control(limits, control)?;
+        let mut stats = Int8SourceMapCohortStats::default();
+        let driver = self.aggregate_driver_with_executor(admitted, model, vocabulary, budget,
+            kernel, executor, &mut stats, control)?;
+        let document = self.execute_summary_with_driver(admitted, limits, driver)?;
+        finish_cohorts(document, stats, expected, control)
+    }
+
     // Private test seam; public callers cannot replace native execution with
     // fabricated summaries or receipts. Shares the actual map receipt checker.
-    fn execute_summary_with_driver<D: SourceDriver>(self, admitted: &[ExecutionIdentity],
+    pub(super) fn execute_summary_with_driver<D: SourceDriver>(&self, admitted: &[ExecutionIdentity],
         limits: Int8SummaryLimits, driver: D) -> Result<Int8CorpusSummaryRun, Int8CorpusSummaryError> {
         let options = self.summary_options(limits)?;
         verify_identities(&self.plans, admitted)?;

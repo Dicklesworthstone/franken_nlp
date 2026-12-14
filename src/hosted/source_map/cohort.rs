@@ -6,6 +6,7 @@ use crate::{
         cohort::{Int8SourceMapCohortBudget, Int8SourceMapCohortMemoryLimits,
             Int8SourceMapCohortRequirement, Int8SourceMapCohortRun, COHORT_ENVELOPE_BYTES}}},
 };
+mod aggregate;
 
 impl<T> SourceMapConfig<T> {
     /// Source/model-independent peak for one simultaneous native chunk window.
@@ -72,8 +73,7 @@ impl Claims {
         Ok(())
     }
 
-    fn finish(&mut self, result: Int8SourceMapCohortRun)
-        -> Result<HostedOutput<Int8SourceMapCohortRun>, HostedError> {
+    fn finish<T>(&mut self, result: T) -> Result<HostedOutput<T>, HostedError> {
         let pending = self.output.take()
             .ok_or(HostedError::Limits("INT8 source cohort output admission consumed"))?;
         let memory = match pending.commit() {

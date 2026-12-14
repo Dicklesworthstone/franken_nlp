@@ -4,6 +4,10 @@
 //! coordinates and preserves all candidates through every merge. Only the
 //! completed root is ranked. This is not neural reranking or a recall guarantee.
 use super::*;
+use super::cohort::{Int8SourceMapCohortBudget, Int8SourceMapCohortStats, COHORT_ENVELOPE_BYTES};
+use crate::native_engine::{simd::Int8Kernel, strict_int8::CurrentCandidateInt8Model};
+#[cfg(any(feature = "asupersync-runtime", test))]
+use crate::native_engine::strict_int8::projection::Int8ProjectionExecutor;
 use std::cell::RefCell;
 use crate::tasks::{
     corpus_keyphrases::{CorpusKeyphraseLimits, CorpusKeyphraseResult, CorpusKeyphraseTask,
@@ -12,6 +16,7 @@ use crate::tasks::{
 };
 
 pub const INT8_CORPUS_KEYPHRASE_EXECUTION: &str = "portable-int8-keyphrase-map-exact-reduce-v1";
+pub const INT8_CORPUS_KEYPHRASE_COHORT_EXECUTION: &str = "portable-int8-selected-keyphrase-cohorts-exact-reduce-v1";
 pub const INT8_CORPUS_KEYPHRASE_SEMANTICS: &str = "exact-text-chunk-support-rank-no-neural-reranking-v1";
 
 /// Complete-document limits, independent of each native chunk's options.
@@ -28,6 +33,22 @@ impl Default for Int8KeyphraseLimits {
     }
 }
 impl Int8KeyphraseLimits {
+    /// Extra complete-candidate/evidence storage beyond the ordinary map
+    /// frontier. The independent occurrence scan is priced at its full limit,
+    /// including simultaneous copied spans and serialized staging.
+    pub fn cohort_reduction_workspace_bytes(self) -> Result<u64, Int8CorpusKeyphraseError> {
+        self.aggregation.validate()?;
+        if !(1..=4096).contains(&self.max_phrases)
+            || !(1..=64 * 1024 * 1024).contains(&self.max_result_bytes) {
+            return Err(Int8CorpusKeyphraseError::InvalidLimits);
+        }
+        let a = self.aggregation;
+        (a.max_value_bytes as u64).checked_mul(8)
+            .and_then(|n| n.checked_add((a.max_unique_phrases as u64).checked_mul(512)?))
+            .and_then(|n| n.checked_add((a.max_evidence_spans as u64)
+                .checked_mul(std::mem::size_of::<VerifiedSourceSpan>() as u64)?.checked_mul(2)?))
+            .ok_or(Int8CorpusKeyphraseError::InvalidLimits)
+    }
     pub fn validate(self, mapping: Int8SourceMapLimits) -> Result<(), Int8CorpusKeyphraseError> {
         self.aggregation.validate()?;
         if !(1..=4096).contains(&self.max_phrases)
@@ -100,6 +121,20 @@ pub struct Int8CorpusKeyphraseRun {
     result_binding: [u8; 32],
 }
 
+/// Complete exact phrase/evidence ranking with separately sealed physical
+/// cohort counters. No intermediate per-window top-k is permitted.
+#[derive(Serialize)]
+pub struct Int8CorpusKeyphraseCohortRun {
+    pub schema_version: u32,
+    pub execution: &'static str,
+    pub document: Int8CorpusKeyphraseRun,
+    pub cohorts: Int8SourceMapCohortStats,
+    #[serde(skip)]
+    cohort_chunks: usize,
+    #[serde(skip)]
+    result_binding: [u8; 32],
+}
+
 #[derive(Clone, Copy)]
 pub struct Int8KeyphrasePreflight {
     map: Int8SourceMapPreflight,
@@ -138,6 +173,22 @@ impl Int8SourceMapPreflight {
     }
 }
 impl Int8KeyphrasePreflight {
+    pub fn verify_completed_cohorts(&self, run: &Int8CorpusKeyphraseCohortRun)
+        -> Result<(), Int8CorpusKeyphraseError> {
+        self.verify_completed_cohorts_with_control(run, &mut question::binding::Continue)
+    }
+    pub fn verify_completed_cohorts_with_control<C: DecodeStepControl>(&self,
+        run: &Int8CorpusKeyphraseCohortRun, control: &mut C) -> Result<(), Int8CorpusKeyphraseError> {
+        checkpoint(control)?;
+        self.verify_completed_with_control(&run.document, control)?;
+        cohort::check_aggregate_stats(self.map, run.cohorts, run.document.map_batches, run.document.model_work)?;
+        if run.schema_version != 1 || run.execution != INT8_CORPUS_KEYPHRASE_COHORT_EXECUTION
+            || run.cohort_chunks != self.map.cohort_chunks
+            || run.result_binding != keyphrase_cohort_binding(run, self.limits.max_result_bytes, control)? {
+            return Err(Int8CorpusKeyphraseError::Accounting);
+        }
+        checkpoint(control)?; Ok(())
+    }
     pub fn verify_completed(&self, run: &Int8CorpusKeyphraseRun) -> Result<(), Int8CorpusKeyphraseError> {
         self.verify_completed_with_checkpoints(run, &mut || Ok(()))
     }
@@ -177,6 +228,25 @@ fn keyphrase_result_binding<F>(run: &Int8CorpusKeyphraseRun, cap: u64, check: &m
     -> Result<[u8; 32], Int8SourceMapError> where F: FnMut() -> Result<(), Int8SourceMapError> {
     question::binding::composed_result_with_checkpoints(b"fnlp-int8-keyphrase-reduction-result-v1",
         run.request_binding, &[], run, cap, check)
+}
+
+fn keyphrase_cohort_binding<C: DecodeStepControl>(run: &Int8CorpusKeyphraseCohortRun,
+    max_result_bytes: usize, control: &mut C) -> Result<[u8; 32], Int8SourceMapError> {
+    let cap = (max_result_bytes as u64).checked_add(COHORT_ENVELOPE_BYTES).ok_or(Int8SourceMapError::WorkLimit)?;
+    question::binding::composed_result(b"fnlp-int8-keyphrase-cohort-result-v1", run.document.request_binding,
+        &[run.document.result_binding], &(run.cohort_chunks, run), cap, control)
+}
+
+pub(super) fn finish_cohorts<C: DecodeStepControl>(document: Int8CorpusKeyphraseRun,
+    cohorts: Int8SourceMapCohortStats, expected: Int8KeyphrasePreflight, control: &mut C)
+    -> Result<Int8CorpusKeyphraseCohortRun, Int8CorpusKeyphraseError> {
+    checkpoint(control)?;
+    let mut run = Int8CorpusKeyphraseCohortRun { schema_version: 1,
+        execution: INT8_CORPUS_KEYPHRASE_COHORT_EXECUTION, document, cohorts,
+        cohort_chunks: expected.map.cohort_chunks, result_binding: [0; 32] };
+    run.result_binding = keyphrase_cohort_binding(&run, expected.limits.max_result_bytes, control)?;
+    expected.verify_completed_cohorts_with_control(&run, control)?;
+    Ok(run)
 }
 
 impl PreparedInt8SourceMap<'_> {
@@ -226,9 +296,42 @@ impl PreparedInt8SourceMap<'_> {
         self.execute_keyphrases_with_driver(admitted, limits, driver)
     }
 
+    /// Shared native layers feed the existing complete-candidate phrase union;
+    /// original source verification, support and final ranking are unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_keyphrases_cohorts_with_control<C: DecodeStepControl>(self, admitted: &[ExecutionIdentity],
+        model: &CurrentCandidateInt8Model, vocabulary: &ExtractionVocabulary,
+        limits: Int8KeyphraseLimits, budget: Int8SourceMapCohortBudget, kernel: Int8Kernel, control: &mut C)
+        -> Result<Int8CorpusKeyphraseCohortRun, Int8CorpusKeyphraseError> {
+        checkpoint(control)?;
+        self.check_keyphrases(limits)?;
+        let expected = self.expected.keyphrases_with_control(limits, control)?;
+        let mut stats = Int8SourceMapCohortStats::default();
+        let driver = self.aggregate_driver(admitted, model, vocabulary, budget, kernel, &mut stats, control)?;
+        let document = self.execute_keyphrases_with_driver(admitted, limits, driver)?;
+        finish_cohorts(document, stats, expected, control)
+    }
+
+    #[cfg(any(feature = "asupersync-runtime", test))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_keyphrases_cohorts_with_executor_control<C: DecodeStepControl>(self,
+        admitted: &[ExecutionIdentity], model: &CurrentCandidateInt8Model, vocabulary: &ExtractionVocabulary,
+        limits: Int8KeyphraseLimits, budget: Int8SourceMapCohortBudget, kernel: Int8Kernel,
+        executor: &mut dyn Int8ProjectionExecutor, control: &mut C)
+        -> Result<Int8CorpusKeyphraseCohortRun, Int8CorpusKeyphraseError> {
+        checkpoint(control)?;
+        self.check_keyphrases(limits)?;
+        let expected = self.expected.keyphrases_with_control(limits, control)?;
+        let mut stats = Int8SourceMapCohortStats::default();
+        let driver = self.aggregate_driver_with_executor(admitted, model, vocabulary, budget,
+            kernel, executor, &mut stats, control)?;
+        let document = self.execute_keyphrases_with_driver(admitted, limits, driver)?;
+        finish_cohorts(document, stats, expected, control)
+    }
+
     // Private scripted-test seam. It uses the same receipt and evidence checks
     // as production; it cannot substitute a public fabricated-result backend.
-    fn execute_keyphrases_with_driver<D: SourceDriver>(self, admitted: &[ExecutionIdentity],
+    pub(super) fn execute_keyphrases_with_driver<D: SourceDriver>(&self, admitted: &[ExecutionIdentity],
         limits: Int8KeyphraseLimits, driver: D) -> Result<Int8CorpusKeyphraseRun, Int8CorpusKeyphraseError> {
         let options = self.keyphrase_options(limits)?;
         verify_identities(&self.plans, admitted)?;

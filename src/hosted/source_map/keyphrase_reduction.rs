@@ -139,7 +139,7 @@ fn validate_keyphrases(task: &SourceMapTask, mapping: Int8SourceMapLimits, keyph
     }
     keyphrases.validate(mapping).map_err(execution_error)
 }
-fn execution_error(error: Int8CorpusKeyphraseError) -> HostedError {
+pub(super) fn execution_error(error: Int8CorpusKeyphraseError) -> HostedError {
     match error {
         Int8CorpusKeyphraseError::Map(e) => HostedError::SourceMap(e),
         Int8CorpusKeyphraseError::Source(e) => HostedError::Source(e),

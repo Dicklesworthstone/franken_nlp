@@ -146,7 +146,7 @@ fn validate_summary(task: &SourceMapTask, mapping: Int8SourceMapLimits, summary:
 }
 // Preserve actual source/cancellation/evidence causes through the established
 // host categories. No arbitrary nested diagnostic strings become public logs.
-fn execution_error(error: Int8CorpusSummaryError) -> HostedError {
+pub(super) fn execution_error(error: Int8CorpusSummaryError) -> HostedError {
     match error {
         Int8CorpusSummaryError::Map(e) => HostedError::SourceMap(e),
         Int8CorpusSummaryError::Source(e) => HostedError::Source(e),
