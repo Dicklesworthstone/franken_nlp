@@ -1,5 +1,6 @@
 //! One owned INT8 invocation across discovery and all quotation-selection levels.
 use super::*;
+mod cohort;
 use crate::tasks::source_planning::quantized::long::question::synthesis::hierarchy::{
     Int8QuestionHierarchyRun, QuestionHierarchyLimits, memory::workspace_bytes};
 

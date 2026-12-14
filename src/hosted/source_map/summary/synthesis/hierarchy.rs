@@ -1,5 +1,6 @@
 //! Hierarchical synthesis on one process-owned model, lease and controller.
 use super::*;
+mod cohort;
 use crate::tasks::source_planning::quantized::long::summary::synthesis::hierarchy::{
     Int8SummaryHierarchyRun, SummaryHierarchyLimits,
 };

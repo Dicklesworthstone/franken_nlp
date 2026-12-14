@@ -7,6 +7,7 @@ mod receipt;
 mod transport;
 /// Shared checked admission for complete hosted and CLI hierarchy ownership.
 pub mod memory;
+pub mod cohort;
 
 pub const INT8_QUESTION_HIERARCHY_EXECUTION: &str = "portable-int8-hierarchical-quote-answer-v1";
 const SEMANTICS: &str = "lossy-question-quote-selection-not-full-document-equivalence-v1";
@@ -111,9 +112,34 @@ impl SourceTaskPlanner {
         request: &SourceQuestionSynthesis, hierarchy: QuestionHierarchyLimits, budget: TaskBudget,
         context: &PlanContext<'_>, planning: SourcePlanningLimits, mapping: Int8SourceMapLimits,
         control: &mut C) -> Result<PreparedInt8QuestionHierarchy<'s>, Int8SourceMapError> {
+        self.plan_int8_question_hierarchy_strategy(source, request, hierarchy, budget, context, planning,
+            mapping, None, control)
+    }
+    /// Apply selected discovery accounting before whole-operation admission.
+    /// Every potential hierarchy pass keeps its full dense reservation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_int8_question_hierarchy_selected_with_control<'s, C: DecodeStepControl>(&self, source: &'s str,
+        request: &SourceQuestionSynthesis, hierarchy: QuestionHierarchyLimits, budget: TaskBudget,
+        context: &PlanContext<'_>, planning: SourcePlanningLimits, mapping: Int8SourceMapLimits,
+        selected: constrained_int8::sparse::Int8JsonSparseLimits, control: &mut C)
+        -> Result<PreparedInt8QuestionHierarchy<'s>, Int8SourceMapError> {
+        selected.validate().map_err(Int8SourceError::from)?;
+        self.plan_int8_question_hierarchy_strategy(source, request, hierarchy, budget, context, planning,
+            mapping, Some(selected), control)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn plan_int8_question_hierarchy_strategy<'s, C: DecodeStepControl>(&self, source: &'s str,
+        request: &SourceQuestionSynthesis, hierarchy: QuestionHierarchyLimits, budget: TaskBudget,
+        context: &PlanContext<'_>, planning: SourcePlanningLimits, mapping: Int8SourceMapLimits,
+        selected: Option<constrained_int8::sparse::Int8JsonSparseLimits>, control: &mut C)
+        -> Result<PreparedInt8QuestionHierarchy<'s>, Int8SourceMapError> {
         let reduced = reserve_hierarchy(request, hierarchy, budget, planning, mapping, control)?;
-        let base = self.plan_int8_question_synthesis_with_control(source, request, budget, context,
-            planning, reduced, control)?;
+        let base = match selected {
+            Some(selected) => self.plan_int8_question_synthesis_selected_with_control(source, request, budget, context,
+                planning, reduced, selected, control),
+            None => self.plan_int8_question_synthesis_with_control(source, request, budget, context,
+                planning, reduced, control),
+        }?;
         let expected = hierarchy_expectation(self, request, hierarchy, base.expected, budget, planning, mapping, control)?;
         Ok(PreparedInt8QuestionHierarchy { base, expected, mapping })
     }
@@ -207,16 +233,21 @@ impl<'s> PreparedInt8QuestionHierarchy<'s> {
             None => map.execute_with_control(admitted, engine, vocabulary, control),
         }?;
         continuation.execute(discovery, control, |continuation, collection, remaining, control| {
-            let base = &continuation.base;
-            let mut driver = execution::Native { planner: &base.operation, identity: &base.identity, question: &base.question,
-                budget: base.budget, planning: base.planning, options: base.options, mapping: continuation.mapping,
-                engine, vocabulary, prefill, expected: continuation.expected };
-            execution::reduce(base.source, collection, continuation.expected, continuation.mapping.reduction.max_result_bytes as u64,
-                remaining, &mut driver, control)
+            continuation.reduce_with_engine(collection, remaining, engine, vocabulary, prefill, control)
         })
     }
 }
 impl HierarchyContinuation<'_> {
+    fn reduce_with_engine<C: DecodeStepControl>(&self, collection: evidence::Collection,
+        remaining: &mut GroundingBudget, engine: &mut StrictInt8Engine<'_>, vocabulary: &ExtractionVocabulary,
+        prefill: Option<Int8PrefillLimits>, control: &mut C) -> Result<execution::Reduced, Int8SourceMapError> {
+        let base = &self.base;
+        let mut driver = execution::Native { planner: &base.operation, identity: &base.identity, question: &base.question,
+            budget: base.budget, planning: base.planning, options: base.options, mapping: self.mapping,
+            engine, vocabulary, prefill, expected: self.expected };
+        execution::reduce(base.source, collection, self.expected, self.mapping.reduction.max_result_bytes as u64,
+            remaining, &mut driver, control)
+    }
     fn execute<C: DecodeStepControl, F>(self, discovery: Int8QuestionRun, control: &mut C, reduce: F)
         -> Result<Int8QuestionHierarchyRun, Int8SourceMapError>
         where F: FnOnce(&Self, evidence::Collection, &mut GroundingBudget, &mut C)

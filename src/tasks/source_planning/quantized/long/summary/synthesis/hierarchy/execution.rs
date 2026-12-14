@@ -82,15 +82,21 @@ pub(super) struct Reduced {
     pub planned: Int8Work, pub actual: Int8Work, pub masks: u64,
     pub tokenizer: HierarchyTokenizerWork, pub levels: Vec<SummaryHierarchyLevel>, pub passes: Vec<SummaryHierarchyPass>,
 }
-#[allow(clippy::too_many_arguments)]
-pub(super) fn reduce<C: DecodeStepControl, D: Driver>(source: &str, mut frontier: evidence::Collection,
-    request: SourceSummarySynthesis, expected: Int8SummaryHierarchyPreflight, max_result_bytes: u64,
-    remaining: &mut GroundingBudget, driver: &mut D, control: &mut C) -> Result<Reduced, Int8SourceMapError> {
-    let mut out = Reduced { status: SummarySynthesisStatus::NoEvidenceCollected, final_pass: None,
+pub(super) fn empty<C: DecodeStepControl>(expected: Int8SummaryHierarchyPreflight, control: &mut C)
+    -> Result<Reduced, Int8SourceMapError> {
+    checkpoint(control)?;
+    let out = Reduced { status: SummarySynthesisStatus::NoEvidenceCollected, final_pass: None,
         planned: Int8Work::default(), actual: Int8Work::default(), masks: 0,
         tokenizer: HierarchyTokenizerWork::default(), levels: vector(expected.limits.max_levels)?,
         passes: vector(expected.limits.max_passes)? };
     checkpoint(control)?;
+    Ok(out)
+}
+#[allow(clippy::too_many_arguments)]
+pub(super) fn reduce<C: DecodeStepControl, D: Driver>(source: &str, mut frontier: evidence::Collection,
+    request: SourceSummarySynthesis, expected: Int8SummaryHierarchyPreflight, max_result_bytes: u64,
+    remaining: &mut GroundingBudget, driver: &mut D, control: &mut C) -> Result<Reduced, Int8SourceMapError> {
+    let mut out = empty(expected, control)?;
     if frontier.segment_count() == 0 { return Ok(out); }
     for level in 0..expected.limits.max_levels {
         checkpoint(control)?;

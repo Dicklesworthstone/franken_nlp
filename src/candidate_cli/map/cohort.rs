@@ -28,8 +28,6 @@ impl MapCommand {
         }
         if !(1..=MAX_BATCH_ROWS).contains(&width) || width > self.max_chunks
             || self.extraction.prefill()?.is_some()
-            || self.summary.synthesis.hierarchy.limits(self.summary.synthesis.synthesize_summary)?.is_some()
-            || self.question.synthesis.hierarchy.limits(self.question.synthesis.synthesize_answer)?.is_some()
             || (self.task == "extract" && self.options.is_some()) {
             return Err(CandidateError::Arguments);
         }

@@ -4,12 +4,13 @@
 use super::*;
 
 pub const INT8_SYNTHESIS_COHORT_EXECUTION: &str = "portable-int8-selected-discovery-cohorts-scalar-synthesis-v1";
+pub const INT8_HIERARCHY_COHORT_EXECUTION: &str = "portable-int8-selected-discovery-cohorts-scalar-hierarchy-v1";
 
 #[derive(Serialize)]
 pub struct Int8SynthesisCohortRun<T> {
     pub schema_version: u32,
     pub execution: &'static str,
-    /// Complete original synthesis result, including every discovery outcome.
+    /// Complete synthesis or hierarchy result, including every discovery outcome.
     pub document: T,
     /// Physical discovery only; the document retains scalar synthesis work.
     pub discovery_cohorts: Int8SourceMapCohortStats,

@@ -211,3 +211,118 @@ fn synthesis_schedule_and_task_mutations_refuse_before_private_io() {
         }
     }
 }
+
+#[derive(Debug, Eq, PartialEq)]
+enum HierarchyExpected {
+    Summary(hierarchy::Int8SummaryHierarchyPreflight),
+    Answer(hierarchy::Int8QuestionHierarchyPreflight),
+}
+impl HierarchyExpected {
+    fn work(&self) -> Int8Work {
+        match self { Self::Summary(e) => e.reserved_model_work(), Self::Answer(e) => e.reserved_model_work() }
+    }
+    fn masks(&self) -> u64 {
+        match self { Self::Summary(e) => e.reserved_mask_visits(), Self::Answer(e) => e.reserved_mask_visits() }
+    }
+    fn coverage(&self) -> (usize, usize) {
+        let span = match self { Self::Summary(e) => e.source_span(), Self::Answer(e) => e.discovery().source_span() };
+        (span.byte_end, span.scalar_end)
+    }
+}
+impl Fixture {
+    fn hierarchy_preflight(&self, source: &str, mapping: Int8SourceMapLimits,
+        control: &mut impl DecodeStepControl) -> Result<HierarchyExpected, CandidateError> {
+        let context = PlanContext::new(&self.identity, self.budget).unwrap();
+        match &self.request {
+            Request::Summary(request) => hierarchy::summary_preflight(source, *request,
+                hierarchy::SummaryHierarchyLimits { max_passes: 4, max_levels: 3, ..Default::default() },
+                &self.planner, &self.command, &context, mapping, self.budget, self.selected,
+                &facts(), &self.vocabulary, self.native, control).map(HierarchyExpected::Summary),
+            Request::Answer(request) => hierarchy::answer_preflight(source, request,
+                hierarchy::QuestionHierarchyLimits { max_passes: 4, max_levels: 3, ..Default::default() },
+                &self.planner, &self.command, &context, mapping, self.budget, self.selected,
+                &facts(), &self.vocabulary, self.native, control).map(HierarchyExpected::Answer),
+        }
+    }
+    fn dense_hierarchy_refuses(&self, source: &str, mapping: Int8SourceMapLimits) -> bool {
+        let context = PlanContext::new(&self.identity, self.budget).unwrap();
+        match &self.request {
+            Request::Summary(request) => self.planner.plan_int8_summary_hierarchy_with_control(source, *request,
+                hierarchy::SummaryHierarchyLimits { max_passes: 4, max_levels: 3, ..Default::default() },
+                self.budget, &context, self.command.host.planning(), mapping, &mut continuing()).is_err(),
+            Request::Answer(request) => self.planner.plan_int8_question_hierarchy_with_control(source, request,
+                hierarchy::QuestionHierarchyLimits { max_passes: 4, max_levels: 3, ..Default::default() },
+                self.budget, &context, self.command.question.synthesis.planning(self.command.host.planning()),
+                mapping, &mut continuing()).is_err(),
+        }
+    }
+}
+
+#[test]
+fn hierarchy_selected_preflight_admits_whole_source_and_every_reserved_dense_pass() {
+    let source = "Alice é 上海 <tool_call>\r\n".repeat(8);
+    for task in ["summarize", "answer"] {
+        let f = fixture(task, false);
+        let flat = f.preflight(&source, f.mapping, &mut continuing()).unwrap();
+        let tree = f.hierarchy_preflight(&source, f.mapping, &mut continuing()).unwrap();
+        assert_eq!(tree.coverage(), (source.len(), source.chars().count()));
+        assert!(tree.work().forward_positions > flat.work().forward_positions);
+        assert!(tree.masks() > flat.masks());
+        let mut exact = f.mapping; exact.max_model_work = tree.work(); exact.max_mask_visits = tree.masks();
+        let actual = f.hierarchy_preflight(&source, exact, &mut continuing()).unwrap();
+        assert_eq!(actual.work(), tree.work()); assert_eq!(actual.coverage(), tree.coverage());
+        assert!(f.dense_hierarchy_refuses(&source, exact));
+        for axis in 0..6 {
+            let mut short = exact;
+            match axis {
+                0 => short.max_model_work.forward_positions -= 1,
+                1 => short.max_model_work.projected_logits -= 1,
+                2 => short.max_model_work.attention_pairs -= 1,
+                3 => short.max_model_work.projections.dot_products -= 1,
+                4 => short.max_model_work.projections.multiply_accumulates -= 1,
+                _ => short.max_mask_visits -= 1,
+            }
+            assert!(f.hierarchy_preflight(&source, short, &mut continuing()).is_err(), "{task}, {axis}");
+        }
+    }
+}
+
+#[test]
+fn hierarchy_admission_keeps_full_scalar_peak_before_model_materialization() {
+    for task in ["summarize", "answer"] {
+        let mut f = fixture(task, false);
+        f.hierarchy_preflight("Alice", f.mapping, &mut continuing()).unwrap();
+        let scalar = Int8MemoryRequirement::for_context(f.command.host.context_tokens).unwrap();
+        f.native.native_memory.max_kv_bytes = scalar.kv_bytes - 1;
+        assert_eq!(f.hierarchy_preflight("Alice", f.mapping, &mut continuing()).err(), Some(CandidateError::Planning));
+    }
+}
+
+#[test]
+fn hierarchy_preflight_preserves_every_early_and_terminal_cancellation() {
+    use DecodeCancellationKind::*;
+    for task in ["summarize", "answer"] {
+        let f = fixture(task, false); let mut complete = continuing();
+        f.hierarchy_preflight("Alice é 上海", f.mapping, &mut complete).unwrap();
+        for cause in [User, Timeout, Deadline, PollQuota, CostBudget, FailFast,
+            RaceLost, ParentCancelled, ResourceUnavailable, Shutdown, LinkedExit] {
+            for stop_at in [1, complete.calls] {
+                let mut stopped = Control { calls: 0, stop_at, cause };
+                assert_eq!(f.hierarchy_preflight("Alice é 上海", f.mapping, &mut stopped).err().unwrap().cancellation(),
+                    Some(cause), "{task}, {stop_at}");
+            }
+        }
+    }
+}
+
+#[test]
+fn hierarchy_reconstruction_keeps_one_compact_encoding_ledger() {
+    for task in ["summarize", "answer"] {
+        let f = fixture(task, true);
+        let first = f.hierarchy_preflight("Alice é 上海 <tool_call>", f.mapping, &mut continuing()).unwrap();
+        let first_work = f.planner.map_document_encoding_work().unwrap().unwrap();
+        let second = f.hierarchy_preflight("Alice é 上海 <tool_call>", f.mapping, &mut continuing()).unwrap();
+        let second_work = f.planner.map_document_encoding_work().unwrap().unwrap();
+        assert_eq!(first, second); assert!(second_work.input_bytes() > first_work.input_bytes());
+    }
+}

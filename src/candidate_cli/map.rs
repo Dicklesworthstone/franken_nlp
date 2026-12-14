@@ -91,7 +91,7 @@ pub(super) fn definition() -> clap::Command {
         .mut_arg("compute_threads", |arg| arg.help("Coordinator plus persistent INT8 row workers, 1..=64, for complete source maps, extraction, QA and neural summary/answer synthesis. One fixed team spans every chunk, evidence pass and hierarchy level; --prefill-rows uses that same team. Default 1 is serial. Worker, prompt and complete-document storage are admitted before private IO"))
         .arg(clap::Arg::new("cohort_chunks").long("cohort-chunks").value_name("N")
             .value_parser(clap::value_parser!(usize)).conflicts_with("prefill_rows")
-            .help("Execute up to N discovery chunks through shared native layers, 1..=64; supports exact reducers and flat neural summary/answer synthesis, persistent workers and compact input. Hierarchies and packed prompt prefill use separate schedules"))
+            .help("Execute up to N discovery chunks through shared native layers, 1..=64; supports exact reducers, flat or hierarchical neural summary/answer synthesis, persistent workers and compact input. Hierarchy continuation is scalar; packed prompt prefill uses a separate schedule"))
         .arg(clap::Arg::new("max_selected_rows").long("max-selected-rows").value_name("N")
             .value_parser(clap::value_parser!(usize)).requires("cohort_chunks")
             .help("Complete legal-token projection ceiling per cohort row, 1..=166144 (default 166144); exceeding it refuses, never prunes candidates"))

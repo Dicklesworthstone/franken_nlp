@@ -8,6 +8,7 @@ use std::ops::Range;
 mod execution;
 mod receipt;
 mod transport;
+pub mod cohort;
 
 pub const INT8_SUMMARY_HIERARCHY_EXECUTION: &str = "portable-int8-hierarchical-quote-summary-v1";
 const SEMANTICS: &str = "lossy-quote-selection-every-level-not-full-document-equivalence-v1";
@@ -87,6 +88,12 @@ pub struct PreparedInt8SummaryHierarchy<'s> {
     expected: Int8SummaryHierarchyPreflight,
     mapping: Int8SourceMapLimits,
 }
+struct SummaryHierarchyTail<'s> {
+    base: SummarySynthesisTail<'s>,
+    expected: Int8SummaryHierarchyPreflight,
+    /// Original whole-operation allowance, before every dense pass is reserved.
+    mapping: Int8SourceMapLimits,
+}
 impl SourceTaskPlanner {
     /// Reserve MAXIMUM-CONTEXT work for every permitted reduction call before
     /// compiling the actual map. No fabricated document or inference receipt.
@@ -94,6 +101,27 @@ impl SourceTaskPlanner {
     pub fn plan_int8_summary_hierarchy_with_control<'s, C: DecodeStepControl>(&self, source: &'s str,
         request: SourceSummarySynthesis, hierarchy: SummaryHierarchyLimits, budget: TaskBudget,
         context: &PlanContext<'_>, planning: SourcePlanningLimits, mapping: Int8SourceMapLimits, control: &mut C)
+        -> Result<PreparedInt8SummaryHierarchy<'s>, Int8SourceMapError> {
+        self.plan_int8_summary_hierarchy_strategy(source, request, hierarchy, budget, context, planning,
+            mapping, None, control)
+    }
+    /// Select every actual discovery row before admission while reserving the
+    /// complete dense allowance for every permitted hierarchy pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_int8_summary_hierarchy_selected_with_control<'s, C: DecodeStepControl>(&self, source: &'s str,
+        request: SourceSummarySynthesis, hierarchy: SummaryHierarchyLimits, budget: TaskBudget,
+        context: &PlanContext<'_>, planning: SourcePlanningLimits, mapping: Int8SourceMapLimits,
+        selected: constrained_int8::sparse::Int8JsonSparseLimits, control: &mut C)
+        -> Result<PreparedInt8SummaryHierarchy<'s>, Int8SourceMapError> {
+        selected.validate().map_err(Int8SourceError::from)?;
+        self.plan_int8_summary_hierarchy_strategy(source, request, hierarchy, budget, context, planning,
+            mapping, Some(selected), control)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn plan_int8_summary_hierarchy_strategy<'s, C: DecodeStepControl>(&self, source: &'s str,
+        request: SourceSummarySynthesis, hierarchy: SummaryHierarchyLimits, budget: TaskBudget,
+        context: &PlanContext<'_>, planning: SourcePlanningLimits, mapping: Int8SourceMapLimits,
+        selected: Option<constrained_int8::sparse::Int8JsonSparseLimits>, control: &mut C)
         -> Result<PreparedInt8SummaryHierarchy<'s>, Int8SourceMapError> {
         checkpoint(control)?;
         self.map_document_encoding_workspace_bytes().map_err(Int8SourceError::from)?;
@@ -108,7 +136,8 @@ impl SourceTaskPlanner {
         }
         // The existing planner reserves the remaining one pass, constrains the
         // actual map scaffold and compiles the SAME lossless source partition.
-        let base = self.plan_int8_summary_synthesis_with_control(source, request, budget, context, planning, reduced, control)?;
+        let base = self.plan_int8_summary_synthesis_strategy(source, request, budget, context, planning,
+            reduced, selected, control)?;
         let discovery = base.preflight_metadata();
         let mut reserved_work = discovery.discovery_work;
         for _ in 0..hierarchy.max_passes {
@@ -129,10 +158,15 @@ impl SourceTaskPlanner {
         Ok(PreparedInt8SummaryHierarchy { base, expected, mapping })
     }
 }
-impl PreparedInt8SummaryHierarchy<'_> {
+impl<'s> PreparedInt8SummaryHierarchy<'s> {
     pub fn preflight_metadata(&self) -> Int8SummaryHierarchyPreflight { self.expected }
     pub fn execution_identities(&self) -> impl ExactSizeIterator<Item = &ExecutionIdentity> { self.base.execution_identities() }
     pub fn max_result_bytes(&self) -> u64 { self.base.max_result_bytes() }
+    fn into_phases(self) -> (PreparedInt8SourceMap<'s>, SummaryHierarchyTail<'s>) {
+        let Self { base, expected, mapping } = self;
+        let (map, base) = base.into_parts();
+        (map, SummaryHierarchyTail { base, expected, mapping })
+    }
     pub fn execute_with_control<C: DecodeStepControl>(self, admitted: &[ExecutionIdentity],
         planner: &SourceTaskPlanner, engine: &mut StrictInt8Engine<'_>, vocabulary: &ExtractionVocabulary, control: &mut C)
         -> Result<Int8SummaryHierarchyRun, Int8SourceMapError> {
@@ -150,24 +184,44 @@ impl PreparedInt8SummaryHierarchy<'_> {
         prefill: Option<Int8PrefillLimits>, control: &mut C) -> Result<Int8SummaryHierarchyRun, Int8SourceMapError> {
         checkpoint(control)?;
         if let Some(prefill) = prefill { check_prefill(prefill)?; }
-        let Self { base, expected, mapping } = self;
-        base.check_planner(planner)?;
-        base.map.preflight(admitted, engine)?;
-        let PreparedInt8SummarySynthesis { source, map, operation, identity, budget, planning, request, .. } = base;
+        self.base.check_planner(planner)?;
+        self.base.map.preflight(admitted, engine)?;
+        let (map, continuation) = self.into_phases();
         let discovery = match prefill {
             Some(prefill) => map.execute_layer_major_with_control(admitted, engine, vocabulary, prefill, control),
             None => map.execute_with_control(admitted, engine, vocabulary, control),
         }?;
+        continuation.execute(discovery, control, |continuation, collection, remaining, control| {
+            continuation.reduce_with_engine(collection, remaining, engine, vocabulary, prefill, control)
+        })
+    }
+}
+impl SummaryHierarchyTail<'_> {
+    fn execute<C: DecodeStepControl, F>(self, discovery: Int8SourceMapRun, control: &mut C, reduce: F)
+        -> Result<Int8SummaryHierarchyRun, Int8SourceMapError>
+        where F: FnOnce(&Self, evidence::Collection, &mut GroundingBudget, &mut C)
+            -> Result<execution::Reduced, Int8SourceMapError> {
+        let expected = self.expected;
         expected.discovery.discovery.verify_completed_with_control(&discovery, control)?;
+        let request = self.base.request;
         let mut remaining = request.limits.verification;
-        let collection = evidence::collect(source, discovery.mapped.root().value(), request.map_options,
+        let collection = evidence::collect(self.base.source, discovery.mapped.root().value(), request.map_options,
             request.limits, &mut remaining, control)?;
         let initial = EvidenceSize::of(&collection);
-        let mut driver = execution::Native { planner: &operation, identity: &identity, budget, planning,
-            options: request.synthesis_options, mapping, engine, vocabulary, prefill };
-        let reduced = execution::reduce(source, collection, request, expected, mapping.reduction.max_result_bytes as u64,
-            &mut remaining, &mut driver, control)?;
+        let reduced = if collection.segment_count() == 0 {
+            execution::empty(expected, control)?
+        } else { reduce(&self, collection, &mut remaining, control)? };
         finish(discovery, initial, reduced, remaining, expected, control)
+    }
+    fn reduce_with_engine<C: DecodeStepControl>(&self, collection: evidence::Collection,
+        remaining: &mut GroundingBudget, engine: &mut StrictInt8Engine<'_>, vocabulary: &ExtractionVocabulary,
+        prefill: Option<Int8PrefillLimits>, control: &mut C) -> Result<execution::Reduced, Int8SourceMapError> {
+        let base = &self.base;
+        let mut driver = execution::Native { planner: &base.operation, identity: &base.identity, budget: base.budget,
+            planning: base.planning, options: base.request.synthesis_options, mapping: self.mapping,
+            engine, vocabulary, prefill };
+        execution::reduce(base.source, collection, base.request, self.expected, self.mapping.reduction.max_result_bytes as u64,
+            remaining, &mut driver, control)
     }
 }
 fn finish<C: DecodeStepControl>(discovery: Int8SourceMapRun, initial: EvidenceSize,

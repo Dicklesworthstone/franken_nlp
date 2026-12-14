@@ -89,8 +89,8 @@ fn invalid_geometry_and_incompatible_global_modes_refuse_before_io() {
         assert_eq!(selected.execute(&mut NoIo, &mut NoIo), Err(CandidateError::Arguments));
     }
     for (task, flags) in [
-        ("summarize", vec!["--synthesize-summary", "--hierarchical-summary"]),
-        ("answer", vec!["--synthesize-answer", "--hierarchical-answer"]),
+        ("summarize", vec!["--synthesize-summary", "--hierarchical-summary", "--summary-max-passes", "0"]),
+        ("answer", vec!["--synthesize-answer", "--hierarchical-answer", "--answer-max-passes", "0"]),
     ] {
         assert_eq!(selected(task, &flags).execute(&mut NoIo, &mut NoIo),
             Err(CandidateError::Arguments));
@@ -296,4 +296,54 @@ fn changed_synthesis_task_cannot_drop_or_reinterpret_requested_discovery() {
         command.task = foreign.to_owned();
         assert_eq!(command.cohort_selection().err(), Some(CandidateError::Arguments));
     }
+}
+
+#[test]
+fn hierarchy_composes_with_selected_discovery_workers_and_compact_input() {
+    for (task, synthesize, hierarchy) in [
+        ("summarize", "--synthesize-summary", "--hierarchical-summary"),
+        ("answer", "--synthesize-answer", "--hierarchical-answer"),
+    ] {
+        let plain = selected(task, &[synthesize]); let (_, plain_limits) = plain.validate().unwrap();
+        for width in [1, 3] {
+            for workers in ["1", "4"] {
+                for compact in [false, true] {
+                    let mut flags = vec![synthesize, hierarchy, "--compute-threads", workers, "--max-selected-rows", "256"];
+                    if compact { flags.extend(["--input-encoding", "safe-bpe-v1"]); }
+                    let mut command = selected(task, &flags); command.cohort_chunks = Some(width);
+                    let (args, limits) = command.validate().unwrap();
+                    assert_eq!(args.compute.admit_cohort_rows(width).unwrap(), limits.compute);
+                    assert_eq!(command.host.task_budget(limits), plain.host.task_budget(plain_limits));
+                    assert_eq!(command.work_ceiling(), plain.work_ceiling());
+                    assert_eq!(command.max_total_mask_node_visits, plain.max_total_mask_node_visits);
+                    assert_eq!(command.cohort_selection().unwrap().unwrap().max_rows_per_step, 256);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn hierarchy_peak_keeps_all_passes_beside_native_discovery_without_selected_row_discounts() {
+    for (task, synthesize, hierarchy) in [
+        ("summarize", "--synthesize-summary", "--hierarchical-summary"),
+        ("answer", "--synthesize-answer", "--hierarchical-answer"),
+    ] {
+        let flat = selected(task, &[synthesize, "--compute-threads", "4"]);
+        let (flat_args, flat_limits) = flat.validate().unwrap();
+        let mut command = selected(task, &[synthesize, hierarchy, "--compute-threads", "4"]);
+        let (args, mut limits) = command.validate().unwrap();
+        let native = command.cohort_requirements(limits).unwrap().unwrap();
+        let peak = command.extraction.schedule_peak_bytes(&command, &args, limits).unwrap();
+        assert!(peak > flat.extraction.schedule_peak_bytes(&flat, &flat_args, flat_limits).unwrap());
+        assert_eq!(native, flat.cohort_requirements(flat_limits).unwrap().unwrap());
+        command.max_selected_rows = Some(1);
+        assert_eq!(command.extraction.schedule_peak_bytes(&command, &args, limits).unwrap(), peak);
+        limits.memory_bytes = peak;
+        command.extraction.check_schedule_memory(&command, &args, limits).unwrap();
+        limits.memory_bytes -= 1;
+        assert_eq!(command.extraction.check_schedule_memory(&command, &args, limits), Err(CandidateError::Arguments));
+    }
+    let help = super::super::definition().render_long_help().to_string();
+    assert!(help.contains("hierarchical neural summary/answer synthesis"));
 }

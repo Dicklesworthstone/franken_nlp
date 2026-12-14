@@ -25,12 +25,16 @@ production graph and DSR prerequisites remain separate blockers.
 | Independent passage QA | `NlpEngine::answer_int8_document_cohorts` | `NlpEngine::answer_int8_document_cohorts_with_threads` |
 | Flat cited-summary synthesis | `NlpEngine::synthesize_int8_summary_cohorts` | `NlpEngine::synthesize_int8_summary_cohorts_with_threads` |
 | Flat document-answer synthesis | `NlpEngine::synthesize_int8_document_answer_cohorts` | `NlpEngine::synthesize_int8_document_answer_cohorts_with_threads` |
+| Hierarchical cited-summary synthesis | `NlpEngine::synthesize_int8_summary_hierarchical_cohorts` | `NlpEngine::synthesize_int8_summary_hierarchical_cohorts_with_threads` |
+| Hierarchical document-answer synthesis | `NlpEngine::synthesize_int8_document_answer_hierarchical_cohorts` | `NlpEngine::synthesize_int8_document_answer_hierarchical_cohorts_with_threads` |
 
 All families accept the existing resident model, owned source, shared planner
 and vocabulary, map configuration, explicit `Int8JsonSparseLimits`, kernel and
 cancellation token. The team variant additionally accepts its total compute
 thread count, including the coordinator. Its one persistent team spans every
 chunk window; cohort width and thread count are independent.
+Hierarchical methods additionally take `SummaryHierarchyLimits` or
+`QuestionHierarchyLimits` immediately after the map configuration.
 
 For extraction, set `config.limits.mapping.reduction.map_batch_chunks`; for
 object extraction, set `config.mapping.limits.mapping.reduction.map_batch_chunks`.
@@ -69,8 +73,8 @@ phases without retaining discovery contexts during the continuation.
 
 The prepared synthesis types expose `cohort_requirements`,
 `preflight_cohorts_with_control` and `execute_cohorts_with_control`.
-Hierarchical synthesis and durable/corpus scheduling retain their separate
-entrypoints.
+Prepared summary and question hierarchies expose the same cohort methods.
+Durable job and corpus scheduling retain their separate entrypoints.
 
 ## Selected projection before admission
 
@@ -139,7 +143,7 @@ uses short windows or ultimately yields no evidence. Input, plans, complete
 discovery, evidence preparation, verification and final-output claims remain
 separate simultaneous charges.
 
-The synthesis host retains those claims through physical team join.
+The flat synthesis host retains those claims through physical team join.
 Summary output storage includes all discovery token transcripts and the one
 final transcript. QA independently funds the original verification fields,
 two occurrence-span sets and question capacity; its final envelope does not
@@ -245,7 +249,7 @@ cause while cleanup and worker joining proceed.
 ## Standalone map CLI
 
 The explicit `--cohort-chunks` schedule composes with `--reduce-summary`,
-`--reduce-keyphrases`, flat `--synthesize-summary` and flat
+`--reduce-keyphrases`, and flat or hierarchical `--synthesize-summary` and
 `--synthesize-answer`. For example, with a locally prepared candidate model
 and a memory allowance appropriate to the declared context and chunk limits:
 
@@ -309,9 +313,74 @@ discovery-only schedule before guarded output serialization, writing and
 flushing. The result separates `document` from `discovery_cohorts`; synthesis work
 is not added to the discovery counters.
 
-Hierarchical synthesis still requires its dedicated schedule and refuses
-`--cohort-chunks`. Packed prompt prefill also remains a mutually exclusive
-schedule. Durable job and corpus adapters are unchanged. Existing
+## Discovery cohorts with bounded hierarchy
+
+Add `--cohort-chunks N` to an explicit summary or answer hierarchy. Optional
+`--compute-threads N` supplies one persistent numerical team across discovery
+and every hierarchy pass; omitting it keeps the scalar coordinator. For example:
+
+```sh
+fnlp candidate map document.txt --task summarize \
+  --model candidate.fnlpq --memory-mib 32768 \
+  --synthesize-summary --hierarchical-summary \
+  --summary-max-levels 4 --summary-max-passes 8 \
+  --cohort-chunks 3 --compute-threads 4
+
+fnlp candidate map document.txt --task answer --question question.txt \
+  --model candidate.fnlpq --memory-mib 32768 \
+  --synthesize-answer --hierarchical-answer \
+  --answer-max-levels 4 --answer-max-passes 8 \
+  --cohort-chunks 3 --compute-threads 4 --input-encoding safe-bpe-v1
+```
+
+These are unexecuted command shapes, with finite admission ceilings that may
+need adjustment for a particular document. Cohorts share native layers across
+the original discovery chunks. Every hierarchy group then runs on one scalar
+engine after all discovery engines have dropped. `--max-selected-rows` applies
+only to discovery: every legal token must fit the declared ceiling, and an
+oversized set refuses the operation without pruning. Each permitted hierarchy
+pass keeps its maximum-context dense model-work and mask reservation, including
+passes that ultimately are not needed. Increasing cohort width does not grant
+more hierarchy levels, passes, tokenization work or verification work.
+
+The CLI admits the complete simultaneous memory quote before source/question
+IO, then preflights every actual selected discovery row before loading weights.
+The native quote uses the componentwise maximum of the discovery-window and
+full scalar-context KV, RoPE and scratch requirements. The original per-task KV
+limit still applies to the scalar phase. Source and question capacity, all
+discovery outcomes, hierarchy transcripts, evidence frontiers, verification
+storage and final output remain separately charged. One cumulative compact
+encoder and the original work/controller allowances span both phases and all
+levels. An empty verified evidence frontier avoids allocating the hierarchy
+engine while retaining the original discovery result and reserved allowance.
+
+Hierarchy selection remains explicitly lossy. Only independently verified
+verbatim quotes and their reachable original-source occurrences feed later
+levels; generated assertions do not become evidence. Every intermediate native
+receipt and lifted result remains in `document.passes`, with the final payload
+indexed by `document.final_pass`. QA blank ranges keep logical source coverage
+without adding native discovery rows. The wrapper's `discovery_cohorts` counts
+discovery only; hierarchy work remains in the complete document accounting.
+
+Library callers prepare selected hierarchies with
+`SourceTaskPlanner::plan_int8_summary_hierarchy_selected_with_control` or
+`plan_int8_question_hierarchy_selected_with_control`. Hosted methods appear in
+the table above. Results are `Int8SummaryHierarchyCohortRun` and
+`Int8QuestionHierarchyCohortRun`, with outer execution
+`portable-int8-selected-discovery-cohorts-scalar-hierarchy-v1`. Preserve the
+original hierarchy preflight and call `verify_completed_cohorts_with_control`;
+the private binding covers every nested discovery/hierarchy receipt and the
+actual physical discovery schedule before publication.
+
+This increment has source review and regression definitions covering selected
+work admission, dense continuation reserves, memory boundaries, empty evidence,
+blank QA windows, mutated receipts, cancellation causes, retained transcripts
+and the cumulative compact encoder. Those tests have not been executed.
+Compilation, model-present parity, lifetime qualification, quality and
+throughput remain pending their existing validation gates.
+
+Packed prompt prefill remains mutually exclusive with `--cohort-chunks`.
+Durable job and corpus adapters are unchanged. Existing
 summary/keyphrase occurrence scans retain their preexisting internal
 cancellation boundaries; bounded cancellation latency inside those scans
 has not been established by this change.
