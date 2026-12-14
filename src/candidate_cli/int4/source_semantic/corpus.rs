@@ -56,7 +56,7 @@ struct StreamArgs {
 pub(in crate::candidate_cli::int4) fn definitions() -> Vec<clap::Command> {
     [("summarize-semantic-batch", "Ordered {id,text} NDJSON; non-null task_args is refused"),
         ("answer-semantic-batch", "Ordered {id,text:question,task_args:{passages:[{id,text}]}} NDJSON")]
-        .into_iter().zip(super::definitions()).map(|((name, input_help), command)| {
+        .into_iter().zip(super::definitions_with_selected_rows(false)).map(|((name, input_help), command)| {
             StreamArgs::augment_args(command.name(name)
                 .about("Generate and review ordered source records with one fixed policy and resident INT4 model")
                 .long_about(concat!(
@@ -106,7 +106,7 @@ impl BatchArgs {
                 .contains(&Some(0)) {
             return Err(CandidateError::Arguments);
         }
-        self.semantic.validate(args)
+        self.semantic.validate_population(args)
     }
     fn policy_limits(&self, args: &Int4Args, initial: Int4Limits, options: &Int4SourceSemanticOptions)
         -> Result<BatchLimits, CandidateError> {

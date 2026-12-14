@@ -55,6 +55,7 @@ pub(super) fn execute(kind: Kind, args: Int4Args, command: SemanticSourceArgs, _
     let options = parse_options(&read_local(&command.semantic_options, OPTIONS_BYTES)?)?;
     let common = command.admit_options(&args, common, &options)?;
     let encoding = command.input_encoding.policy()?;
+    let selected_rows = command.source.selected_rows()?;
     let source_budget = command.source.budget(&args, common);
     let planning = judge_limits(&options); let judge_budget = options.judge_budget;
     let semantic_limits = options.limits; let native_work = options.max_model_work;
@@ -97,6 +98,7 @@ pub(super) fn execute(kind: Kind, args: Int4Args, command: SemanticSourceArgs, _
     let prepared_source = compiler.plan_int4_with_control(&request, &context, command.source.planning(&args),
         model.model_identity().group_width(), &mut control)
         .map_err(|e| e.cancellation().map(cancelled).unwrap_or(CandidateError::Planning))?;
+    let prepared_source = command.source.configure_plan(prepared_source)?;
     drop(compiler);
     let judge = Int4JudgePlanner::for_model(model.model_identity(), judge_budget, planning)
         .and_then(|planner| planner.with_document_encoding(encoding.clone()))
@@ -111,11 +113,12 @@ pub(super) fn execute(kind: Kind, args: Int4Args, command: SemanticSourceArgs, _
         || prepared.judge_budget() != judge_budget || prepared.semantic_limits() != semantic_limits
         || prepared.input_facts() != facts || prepared.policy_digest() != policy_digest
         || prepared.max_model_work() != native_work || prepared.max_result_bytes() != common.result_bytes as u64
-        || prepared.input_encoding() != &encoding || actual != quote {
+        || prepared.input_encoding() != &encoding || prepared.source_selected_rows() != selected_rows || actual != quote {
         return Err(CandidateError::Identity);
     }
     admit_memory(&args, common, actual)?;
     let identity = prepared.execution_identity().clone(); let source_reserved = prepared.source_reserved_work();
+    let source_execution = prepared.source_execution_version();
     let mut snapshot = common.snapshot_pin.map(|_| SnapshotRecord::new("loaded", common.snapshot_need));
     if let Some(path) = &args.save_snapshot {
         let pin = engine.save_int4_snapshot(&model, path.clone(), common.snapshot_budget(false)?,
@@ -140,7 +143,7 @@ pub(super) fn execute(kind: Kind, args: Int4Args, command: SemanticSourceArgs, _
         (false, None) => compute::Completion::serial(engine.execute_int4_semantic_source(
             &model, prepared, vocabulary, limits, common.kernel, cancellation).map_err(execution_error)?),
     };
-    check_result(result.result(), args.group_width, source_reserved, native_work, policy_digest)?;
+    check_result(result.result(), args.group_width, source_execution, source_reserved, native_work, policy_digest)?;
     remaining()?;
     let content = identity.logical_model_digest.to_hex();
     let response = Response { protocol: "fnlp-candidate-int4-semantic-source-v1", schema_version: 1,
@@ -202,10 +205,11 @@ fn fits(work: Int4Work, cap: Int4Work) -> bool {
     work.forward_positions <= cap.forward_positions && work.projected_logits <= cap.projected_logits
         && work.attention_pairs <= cap.attention_pairs && work.projections.fits(cap.projections)
 }
-fn check_result(run: &Int4SourceSemanticRun, width: usize, source: Int4Work, cap: Int4Work,
+fn check_result(run: &Int4SourceSemanticRun, width: usize, source_execution: &str, source: Int4Work, cap: Int4Work,
     policy: crate::execution_identity::Sha256Digest) -> Result<(), CandidateError> {
     if run.schema_version != 1 || run.execution != INT4_SOURCE_SEMANTIC_EXECUTION
         || run.numerics_profile != STRICT_INT4_PROFILE || run.group_width != width
+        || run.source_task.execution != source_execution
         || run.source_reserved_work != source || !fits(run.reserved_model_work, cap)
         || !fits(run.model_work, run.reserved_model_work) || !run.semantic.same_model_correlated
         || run.semantic.policy_digest != policy || run.semantic.evidence_scope != SOURCE_SEMANTIC_SCOPE

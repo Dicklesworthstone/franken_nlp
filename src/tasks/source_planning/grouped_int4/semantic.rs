@@ -318,6 +318,10 @@ impl PreparedInt4SourceSemantic {
         Ok(Self { source_task, evidence, judge, options, policy_digest })
     }
     pub fn execution_identity(&self) -> &ExecutionIdentity { self.source_task.execution_identity() }
+    /// Generation may project every legal grammar row under a sealed ceiling.
+    /// Review always retains complete candidates and full-vocabulary scores.
+    pub fn source_selected_rows(&self) -> Option<Int4JsonSparseLimits> { self.source_task.selected_rows() }
+    pub fn source_execution_version(&self) -> &'static str { self.source_task.execution_version() }
     pub fn judge_identity(&self) -> &ExecutionIdentity { self.judge.execution_identity() }
     pub fn group_width(&self) -> usize { self.source_task.group_width() }
     pub fn source_reserved_work(&self) -> Int4Work { self.source_task.planned_work() }
@@ -499,7 +503,6 @@ fn check_configuration(source: &PreparedInt4SourceTask, request: &SourceTaskRequ
     judge_identity: &ExecutionIdentity, width: usize, ceiling: TaskBudget, limits: JudgeLimits,
     options: &Int4SourceSemanticOptions) -> Result<(), Int4SourceSemanticError> {
     options.input_facts(request)?;
-    source.require_full_projection()?;
     let digest = Sha256Digest::of_bytes(&canonjson::canonical_bytes(request).map_err(|_| Int4SourceSemanticError::Serialization)?);
     if digest != source.request_digest() || request.budget() != source.task_budget()
         || request.task().spec().identity() != source.execution_identity().task_spec {

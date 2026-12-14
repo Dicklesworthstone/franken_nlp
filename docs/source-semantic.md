@@ -81,6 +81,38 @@ exact input and policy authentication. See the
 [durable source-review guide](source-semantic-jobs.md) for NDJSON formats,
 lifetime budgets, retained-input replay and start/resume examples.
 
+## Exact selected-row generation
+
+Single-request `summarize-semantic` and `answer-semantic` accept
+`--max-selected-rows N`, with `N` from 1 through 166,144. The generator
+projects **every** currently legal grammar token, including accepted EOS,
+and refuses a legal set above the bound before projection. It never prunes
+candidates, retries, or switches to a different head strategy. Summary prose
+and answer text can admit wide sets, so a small ceiling may refuse a request.
+The default remains full-vocabulary generation.
+
+The selected strategy and its exact ceiling are sealed into the source plan
+before native admission. The original task finalizer, citations, passage
+boundaries and output limits remain active. Every semantic-review head still
+uses full-vocabulary sequence scores: the generation ceiling cannot discount
+review work or change its probability space. The complete original source
+reservation remains spent even if generation ends early.
+
+This option composes with compact input, bounded prompt prefill, persistent
+workers and both source conversion and independently pinned snapshots. For
+example, add `--max-selected-rows 166144 --prefill-rows 8 --compute-threads 4`
+to either single-request command above. The existing full native scratch,
+source, reviewer and output storage remain admitted. Actual source projections
+are recorded separately from semantic-review work; no speed claim follows
+without a real-model measurement.
+
+Library callers apply `PreparedInt4SourceTask::with_selected_rows` before
+constructing `PreparedInt4SourceSemantic`. The composed plan exposes
+`source_selected_rows` and `source_execution_version`; all four hosted
+serial/prefill/team combinations preserve that sealed generation identity.
+Population, document-map and retained-job interfaces keep their own declared
+projection policy and do not acquire this one-request option.
+
 ## Bounded prompt prefill
 
 Single-request `summarize-semantic` and `answer-semantic` accept

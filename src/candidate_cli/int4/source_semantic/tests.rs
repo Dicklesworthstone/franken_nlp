@@ -72,7 +72,8 @@ fn incompatible_generation_and_projection_options_refuse_before_io() {
     for name in ["summarize-semantic", "answer-semantic"] {
         for flags in [vec!["--seed", seed.as_str()], vec!["--logprobs"], vec!["--stop", "END"],
             vec!["--prefill-rows", "0"], vec!["--presence-penalty-milli", "0"],
-            vec!["--max-output-bytes", "65536"], vec!["--max-selected-rows", "166144"],
+            vec!["--max-output-bytes", "65536"], vec!["--max-selected-rows", "0"],
+            vec!["--max-selected-rows", "166145"],
             vec!["--cohort-documents", "2"],
             vec!["--think"], vec!["--tools", "tools.json"],
             vec!["--retry", "1"]] {
@@ -81,6 +82,61 @@ fn incompatible_generation_and_projection_options_refuse_before_io() {
                     assert_eq!(command.execute(&mut NoIo, &mut NoIo), Err(CandidateError::Arguments), "{name} {flags:?}");
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn selected_generation_composes_with_compact_input_prefill_and_workers_under_the_same_memory_quote() {
+    for (name, kind) in [("summarize-semantic", Kind::Summarize), ("answer-semantic", Kind::Answer)] {
+        let (_, _, _, options) = fixture(kind);
+        for encoding in ["byte-fallback", "safe-bpe-v1"] {
+            let dense = command(name, &["--input-encoding", encoding, "--prefill-rows", "3", "--compute-threads", "2"]);
+            let Int4Task::SourceSemantic(_, dense_semantic) = dense.task else { panic!("wrong source route"); };
+            let dense_limits = dense_semantic.validate(&dense.args).unwrap();
+            let dense_limits = dense_semantic.admit_options(&dense.args, dense_limits, &options).unwrap();
+            for cap in ["1", "7", "166144"] {
+                let selected = command(name, &["--max-selected-rows", cap, "--input-encoding", encoding,
+                    "--prefill-rows", "3", "--compute-threads", "2"]);
+                let Int4Task::SourceSemantic(actual, semantic) = selected.task else { panic!("wrong source route"); };
+                assert_eq!(actual, kind);
+                let common = semantic.validate(&selected.args).unwrap();
+                let common = semantic.admit_options(&selected.args, common, &options).unwrap();
+                assert_eq!(semantic.source.selected_rows().unwrap().unwrap().max_rows_per_step,
+                    cap.parse::<usize>().unwrap());
+                assert_eq!(common.native, dense_limits.native);
+                assert_eq!(common.minimum_memory_bytes, dense_limits.minimum_memory_bytes);
+                assert_eq!(common.preparation_bytes, dense_limits.preparation_bytes);
+                assert_eq!(common.compute, dense_limits.compute);
+                assert_eq!(common.prefill.unwrap().max_batch_rows, 3);
+                assert_eq!(semantic.source.budget(&selected.args, common), dense_semantic.source.budget(&dense.args, dense_limits));
+                assert_eq!(semantic.input_encoding.policy().unwrap(), dense_semantic.input_encoding.policy().unwrap());
+                assert_eq!(semantic.validate_population(&selected.args).err(), Some(CandidateError::Arguments));
+            }
+        }
+        for cap in ["0", "166145", "18446744073709551615"] {
+            assert_eq!(command(name, &["--max-selected-rows", cap]).execute(&mut NoIo, &mut NoIo),
+                Err(CandidateError::Arguments));
+        }
+        for cap in ["-1", "not-a-count"] {
+            assert!(crate::candidate_cli::definition().try_get_matches_from(argv(name, &["--max-selected-rows", cap])).is_err());
+        }
+    }
+}
+
+#[test]
+fn population_and_retained_commands_keep_their_own_full_head_policy() {
+    for name in ["summarize-semantic-batch", "answer-semantic-batch"] {
+        assert!(crate::candidate_cli::definition().try_get_matches_from(
+            argv(name, &["--max-selected-rows", "166144"])).is_err());
+    }
+    for name in ["summarize-semantic-job", "answer-semantic-job"] {
+        for operation in ["start", "resume"] {
+            let root = crate::candidate_cli::definition();
+            let int4 = root.get_subcommands().find(|command| command.get_name() == "source-int4").unwrap();
+            let job = int4.get_subcommands().find(|command| command.get_name() == name).unwrap();
+            let definition = job.get_subcommands().find(|command| command.get_name() == operation).unwrap();
+            assert!(!definition.get_arguments().any(|arg| arg.get_id() == "max_selected_rows"));
         }
     }
 }
@@ -299,11 +355,9 @@ fn both_source_reviews_admit_one_explicit_team_without_multiplying_task_budgets(
             assert_eq!(command(name, &["--compute-threads", width]).execute(&mut NoIo, &mut NoIo),
                 Err(CandidateError::Arguments));
         }
-        for flags in [vec!["--compute-threads", "2", "--cohort-documents", "2"],
-            vec!["--compute-threads", "2", "--max-selected-rows", "8"]] {
-            if let Ok(matches) = crate::candidate_cli::definition().try_get_matches_from(argv(name, &flags)) {
-                assert!(CandidateCommand::from_matches(&matches).is_err());
-            }
+        let flags = ["--compute-threads", "2", "--cohort-documents", "2"];
+        if let Ok(matches) = crate::candidate_cli::definition().try_get_matches_from(argv(name, &flags)) {
+            assert!(CandidateCommand::from_matches(&matches).is_err());
         }
     }
 }

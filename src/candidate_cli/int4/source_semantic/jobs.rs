@@ -26,7 +26,7 @@ struct JobArgs {
 
 pub(in crate::candidate_cli::int4) fn definitions() -> Vec<clap::Command> {
     [(Kind::Summarize, "summarize-semantic-job"), (Kind::Answer, "answer-semantic-job")]
-        .into_iter().zip(super::definitions().into_iter().map(prefill::definition)).map(|((kind, name), command)| {
+        .into_iter().zip(super::definitions_with_selected_rows(false).into_iter().map(prefill::definition)).map(|((kind, name), command)| {
             let operation = |operation: &'static str, about: &'static str| {
                 StorageArgs::augment_args(command.clone().name(operation).about(about)
                     .long_about(concat!(
@@ -82,7 +82,7 @@ impl JobArgs {
             || s.journal_memory_mib == 0 || s.serialization_memory_mib == 0 {
             return Err(Failure::usage("semantic_source_job_storage_options"));
         }
-        let common = self.semantic.validate(args)?;
+        let common = self.semantic.validate_population(args)?;
         for mib in [s.journal_memory_mib, s.serialization_memory_mib] {
             if mib.checked_mul(MIB).is_none_or(|bytes| bytes > common.memory_bytes) {
                 return Err(Failure::usage("semantic_source_job_memory_options"));

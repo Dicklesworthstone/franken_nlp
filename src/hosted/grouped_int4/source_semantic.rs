@@ -9,7 +9,7 @@ use crate::{
     tokenizer::untrusted::{SafeBpeWork, UntrustedEncoding},
     tasks::{extract::ExtractionVocabulary, ir::TaskBudget, judge::JudgeLimits,
         extract::semantic::grouped_int4::Int4SemanticEncoding,
-        source_planning::{SourceTaskResult, grouped_int4::{INT4_SOURCE_EXECUTION, semantic::{
+        source_planning::{SourceTaskResult, grouped_int4::{INT4_SOURCE_EXECUTION, INT4_SPARSE_SOURCE_EXECUTION, semantic::{
             Int4SourceSemanticError, Int4SourceSemanticRun, PreparedInt4SourceSemantic,
             SourceSemanticInputFacts, SourceSemanticLimits, SourceSemanticStatus,
             INT4_SOURCE_SEMANTIC_EXECUTION, SOURCE_SEMANTIC_VERSION, SOURCE_SEMANTIC_CLAIM_VERSION,
@@ -193,6 +193,7 @@ impl NlpEngine {
         let max_work = prepared.max_model_work(); let policy = prepared.policy_digest();
         let encoding = prepared.input_encoding().clone(); let initial_encoding = prepared.input_encoding_work();
         let task_spec = prepared.execution_identity().task_spec.clone();
+        let source_execution = prepared.source_execution_version();
         let lease = self.resources().acquire_lease();
         let input = allocate(Pending::reserve(&lease, MemoryClass::JobBuffers, required.preparation_bytes)?,
             || Ok(Input { prepared: Some(prepared), vocabulary }))?;
@@ -213,7 +214,7 @@ impl NlpEngine {
             let result = allocate(output, || {
                 let run = execute_prepared(prepared, &mut engine.value, &input.value.vocabulary,
                     limits, prefill, control)?;
-                check_completion(&run, width, &task_spec, source_work, max_work, policy)?;
+                check_completion(&run, width, &task_spec, source_execution, source_work, max_work, policy)?;
                 check_encoding_completion(run.input_encoding.as_ref(), &encoding, initial_encoding)?;
                 if engine.value.is_poisoned() || !engine.value.kv_cache().all_slots_have_len(0) {
                     return Err(task_error(Int4SourceSemanticError::Accounting));
@@ -266,6 +267,7 @@ impl NlpEngine {
         let max_work = prepared.max_model_work(); let policy = prepared.policy_digest();
         let encoding = prepared.input_encoding().clone(); let initial_encoding = prepared.input_encoding_work();
         let task_spec = prepared.execution_identity().task_spec.clone();
+        let source_execution = prepared.source_execution_version();
         let max_batch_rows = prefill.map_or(1, |limits| limits.max_batch_rows);
         sum(&[required.total_bytes()?, dispatch::int4_prefill_team_workspace_bytes(
             compute_threads, width, max_batch_rows)?])?;
@@ -292,7 +294,7 @@ impl NlpEngine {
                     .with_projection_executor(team).map_err(native_error)?;
                 let run = prepared.execute_retained_with_control(&mut engine, &input.vocabulary,
                     limits.masks, limits.max_mask_node_visits, prefill, control).map_err(task_error)?;
-                check_completion(&run, width, &task_spec, source_work, max_work, policy)?;
+                check_completion(&run, width, &task_spec, source_execution, source_work, max_work, policy)?;
                 check_encoding_completion(run.input_encoding.as_ref(), &encoding, initial_encoding)?;
                 if engine.is_poisoned() || !engine.kv_cache().all_slots_have_len(0) {
                     return Err(task_error(Int4SourceSemanticError::Accounting));
@@ -353,7 +355,7 @@ fn check_encoding_completion(report: Option<&Int4SemanticEncoding>, policy: &Unt
     }
     Ok(())
 }
-fn check_completion(run: &Int4SourceSemanticRun, width: usize, task_spec: &str, source: Int4Work,
+fn check_completion(run: &Int4SourceSemanticRun, width: usize, task_spec: &str, source_execution: &str, source: Int4Work,
     ceiling: Int4Work, policy: Sha256Digest) -> Result<(), HostedError> {
     let reserved = source.checked_add(run.semantic_model_work).map_err(|_| task_error(Int4SourceSemanticError::Accounting))?;
     let actual = run.source_task.model_work.checked_add(run.semantic_model_work)
@@ -362,7 +364,8 @@ fn check_completion(run: &Int4SourceSemanticRun, width: usize, task_spec: &str, 
     let task_matches = matches!((&run.source_task.result, task_spec),
         (SourceTaskResult::Summarize(_), "summarize-v1") | (SourceTaskResult::Answer(_), "answer-v1"));
     if run.schema_version != 1 || run.execution != INT4_SOURCE_SEMANTIC_EXECUTION || run.numerics_profile != STRICT_INT4_PROFILE
-        || run.group_width != width || run.source_task.schema_version != 1 || run.source_task.execution != INT4_SOURCE_EXECUTION
+        || !matches!(source_execution, INT4_SOURCE_EXECUTION | INT4_SPARSE_SOURCE_EXECUTION)
+        || run.group_width != width || run.source_task.schema_version != 1 || run.source_task.execution != source_execution
         || run.source_task.group_width != width || !task_matches || run.source_reserved_work != source
         || run.reserved_model_work != reserved || run.model_work != actual || !fits(run.source_task.model_work, source)
         || !fits(actual, reserved) || !fits(reserved, ceiling) || !s.same_model_correlated || s.policy_digest != policy

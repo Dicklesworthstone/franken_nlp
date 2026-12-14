@@ -97,6 +97,12 @@ fn judge() -> Int4JudgePlanner {
 fn prepared(request: &SourceTaskRequest, options: Int4SourceSemanticOptions) -> PreparedInt4SourceSemantic {
     PreparedInt4SourceSemantic::new(source_plan(request), request.clone(), judge(), options, &mut Continue).unwrap()
 }
+fn selected_prepared(request: &SourceTaskRequest, compact: bool, rows: usize) -> PreparedInt4SourceSemantic {
+    let prepared = if compact { compact_prepared(request, &compact_policy()) } else { prepared(request, options()) };
+    let source = prepared.source_task.with_selected_rows(Int4JsonSparseLimits { max_rows_per_step: rows }).unwrap();
+    PreparedInt4SourceSemantic::new_shared(source, request.clone(), prepared.judge, prepared.options,
+        &mut Continue).unwrap()
+}
 fn source_result(plan: &PreparedInt4SourceTask, request: &SourceTaskRequest, source: &str, json: &str)
     -> Int4SourceTaskRun {
     // The real schema/source finalizer verifies text and citations. Only the
@@ -106,6 +112,14 @@ fn source_result(plan: &PreparedInt4SourceTask, request: &SourceTaskRequest, sou
     let token = (0..NANBEIGE_VOCAB_SIZE as u32).find(|id|
         *id != decode.eos_token_id && !decode.excluded_token_ids.contains(id)).unwrap();
     raw.result.output.token_ids = vec![token, decode.eos_token_id];
+    if let Some(limits) = plan.selected_rows() {
+        let work = Int4Work::for_sequence(plan.group_width(), 0, plan.prompt_tokens() + 1,
+            limits.max_rows_per_step.min(2) + 1).unwrap();
+        raw.execution = plan.extraction.execution_version().to_owned();
+        raw.model_work = work;
+        raw.result.output.forward_positions = work.forward_positions;
+        raw.result.output.projected_logits = work.projected_logits;
+    }
     plan.finish(raw).unwrap()
 }
 fn summary_run(prepared: &PreparedInt4SourceSemantic, request: &SourceTaskRequest, texts: &[&str]) -> Int4SourceTaskRun {
@@ -194,8 +208,127 @@ fn sealed_request_refuses_source_question_partition_ids_options_and_budget_subst
     assert!(matches!(check_configuration(&plan, &changed, judge.execution_identity(), WIDTH,
         budget(), JudgeLimits::default(), &options), Err(Int4SourceSemanticError::InputMismatch)));
     let sparse = source_plan(&original).with_selected_rows(Int4JsonSparseLimits { max_rows_per_step: NANBEIGE_VOCAB_SIZE }).unwrap();
-    assert!(check_configuration(&sparse, &original, judge.execution_identity(), WIDTH,
-        budget(), JudgeLimits::default(), &options).is_err());
+    check_configuration(&sparse, &original, judge.execution_identity(), WIDTH,
+        budget(), JudgeLimits::default(), &options).unwrap();
+    assert!(matches!(check_configuration(&sparse, &changed, judge.execution_identity(), WIDTH,
+        budget(), JudgeLimits::default(), &options), Err(Int4SourceSemanticError::InputMismatch)));
+}
+
+#[test]
+fn selected_source_generation_keeps_complete_evidence_and_full_vocabulary_review() {
+    for (request, json) in [
+        (source_fixtures::summary("Alice stayed in 上海."),
+            r#"[{"citations":["Alice"],"text":"Alice stayed in 上海."}]"#),
+        (source_fixtures::answer(&[("first", "Alice stayed."), ("second", "Bob left.")]),
+            r#"{"answerable":true,"answer":"Alice stayed.","citations":["Alice"]}"#),
+    ] {
+        for compact in [false, true] {
+            let dense = if compact { compact_prepared(&request, &compact_policy()) } else { prepared(&request, options()) };
+            let selected = selected_prepared(&request, compact, 7);
+            assert_eq!(selected.source_selected_rows(), Some(Int4JsonSparseLimits { max_rows_per_step: 7 }));
+            assert_eq!(selected.source_execution_version(), super::super::INT4_SPARSE_SOURCE_EXECUTION);
+            assert_eq!(dense.source_execution_version(), super::super::INT4_SOURCE_EXECUTION);
+            assert!(selected.source_task.verify_identity(dense.execution_identity()).is_err());
+            assert_eq!(selected.source_reserved_work().forward_positions, dense.source_reserved_work().forward_positions);
+            assert_eq!(selected.source_reserved_work().attention_pairs, dense.source_reserved_work().attention_pairs);
+            assert_eq!(selected.source_reserved_work().projected_logits, 512 * 7);
+            assert_eq!(selected.judge_identity(), dense.judge_identity());
+            assert_eq!(selected.policy_digest(), dense.policy_digest());
+            assert_eq!(selected.evidence.source, dense.evidence.source);
+            assert_eq!(selected.evidence.question, dense.evidence.question);
+            assert_eq!(selected.evidence.layout, dense.evidence.layout);
+            assert_eq!(selected.input_encoding_work(), dense.input_encoding_work());
+
+            let original = source_result(&selected.source_task, &request, &selected.evidence.source, json);
+            let unchanged = original.clone();
+            let review = selected.prepare_review(original, &mut Continue).unwrap();
+            let dense_review = dense.prepare_review(source_result(&dense.source_task, &request,
+                &dense.evidence.source, json), &mut Continue).unwrap();
+            assert_eq!(review.work, dense_review.work);
+            assert_eq!(review.encoding_work, dense_review.encoding_work);
+            assert_eq!(review.judges.len(), 1);
+            assert_eq!(review.statements[0].claim, dense_review.statements[0].claim);
+            assert_eq!(review.judges[0].planned_work(), dense_review.judges[0].planned_work());
+            assert_eq!(review.work.projected_logits % NANBEIGE_VOCAB_SIZE as u64, 0);
+            assert!(review.work.projected_logits >= NANBEIGE_VOCAB_SIZE as u64);
+            // SyntheticLogits rejects selected rows: the unchanged finite
+            // scorer still needs the full denominator for every reviewer.
+            let results = diagnostics(&selected, &review, &[Some("U")]);
+            let source_address = selected.evidence.source.as_ptr();
+            let run = selected.finish(review, results, &mut Continue).unwrap();
+            assert_eq!(run.execution, INT4_SOURCE_SEMANTIC_EXECUTION);
+            assert_eq!(run.source_task, unchanged);
+            assert_eq!(run.semantic_model_work, dense_review.work);
+            assert_eq!(run.reserved_model_work,
+                plus(selected.source_reserved_work(), dense_review.work).unwrap());
+            assert_eq!(run.semantic.statements[0].status, SourceSemanticStatus::Unsupported);
+            assert_eq!(run.semantic.evidence_layout, dense.evidence.layout);
+            assert_eq!(selected.evidence.source.as_ptr(), source_address);
+            assert_eq!(run.input_encoding.is_some(), compact);
+        }
+    }
+}
+
+#[test]
+fn selected_source_completion_rechecks_tokens_and_every_native_work_axis_before_review() {
+    let request = source_fixtures::summary("Alice stayed.");
+    let selected = selected_prepared(&request, false, 7);
+    let original = summary_run(&selected, &request, &["A complete claim."]);
+    let check = |run: &Int4SourceTaskRun| prepare_statements(&selected.source_task, &selected.evidence,
+        run, selected.semantic_limits(), &mut Continue);
+    check(&original).unwrap();
+    for axis in 0..12 {
+        let mut bad = original.clone();
+        let SourceTaskResult::Summarize(result) = &mut bad.result else { unreachable!() };
+        match axis {
+            0 => bad.execution = super::super::INT4_SOURCE_EXECUTION.to_owned(),
+            1 => bad.model_work.forward_positions -= 1,
+            2 => bad.model_work.attention_pairs -= 1,
+            3 => bad.model_work.projections.dot_products -= 1,
+            4 => bad.model_work.projections.multiply_accumulates -= 1,
+            5 => bad.model_work = Int4Work::for_sequence(WIDTH, 0, selected.source_task.prompt_tokens() + 1, 1).unwrap(),
+            6 => bad.model_work = Int4Work::for_sequence(WIDTH, 0, selected.source_task.prompt_tokens() + 1, 15).unwrap(),
+            7 => { result.generated_token_ids.pop(); },
+            8 => result.generated_token_ids[0] = assets().eos,
+            9 => result.generated_token_ids[0] = NANBEIGE_VOCAB_SIZE as u32,
+            10 => result.generated_token_ids[0] = selected.source_task.extraction.options().excluded_token_ids[0],
+            _ => bad.group_width += 1,
+        }
+        // Keep redundant public counters consistent to exercise sealed work
+        // reconstruction rather than only disagreement with the outer total.
+        result.forward_positions = bad.model_work.forward_positions;
+        result.projected_logits = bad.model_work.projected_logits;
+        assert!(check(&bad).is_err(), "axis {axis}");
+    }
+    let dense = prepared(&request, options());
+    assert!(dense.prepare_review(original, &mut Continue).is_err());
+    assert!(selected.prepare_review(summary_run(&dense, &request, &["A complete claim."]), &mut Continue).is_err());
+}
+
+#[test]
+fn selected_generation_never_discounts_review_work_or_refunds_unused_generation() {
+    let request = source_fixtures::summary("Alice stayed.");
+    let mut selected = selected_prepared(&request, true, 7);
+    let original = summary_run(&selected, &request, &["First claim.", "Second claim."]);
+    let review = selected.prepare_review(original.clone(), &mut Continue).unwrap();
+    let exact = plus(selected.source_reserved_work(), review.work).unwrap();
+    selected.options.max_model_work = exact;
+    selected.prepare_review(original.clone(), &mut Continue).unwrap();
+    for axis in 0..5 {
+        let mut short = exact;
+        match axis { 0 => short.forward_positions -= 1, 1 => short.projected_logits -= 1,
+            2 => short.attention_pairs -= 1, 3 => short.projections.dot_products -= 1,
+            _ => short.projections.multiply_accumulates -= 1 }
+        selected.options.max_model_work = short;
+        assert!(matches!(selected.prepare_review(original.clone(), &mut Continue),
+            Err(Int4SourceSemanticError::WorkBudget)), "axis {axis}");
+    }
+    selected.options.max_model_work = plus(original.model_work, review.work).unwrap();
+    assert!(matches!(selected.prepare_review(original.clone(), &mut Continue), Err(Int4SourceSemanticError::WorkBudget)));
+    selected.options.max_model_work = maximum();
+    let failure = selected.prepare_review(original, &mut Checkpoints { calls: 0, stop_at: Some(2) }).err().unwrap();
+    assert_eq!(failure.cancellation(), Some(DecodeCancellationKind::Deadline));
+    assert!(selected.source_task.require_full_projection().is_err());
 }
 
 #[test]
