@@ -121,8 +121,8 @@ pub(super) fn definition() -> clap::Command {
         .mut_arg("max_total_tokenizer_output_tokens", |arg| arg.help("Cumulative encoded tokens per complete NER snapshot operation or complete pair-graph operation; separate from native context"))
         .mut_arg("max_total_tokenizer_pair_checks", |arg| arg.help("Cumulative Safe-BPE pair checks per complete NER snapshot operation or pair-graph operation"))
         .mut_arg("max_total_tokenizer_pair_bytes", |arg| arg.help("Cumulative Safe-BPE examined bytes per complete NER snapshot operation or pair-graph operation"))
-        .mut_arg("compute_threads", |arg| arg.help("Coordinator plus persistent INT4 row workers, 1..=64; 1 is serial. One team covers every NER chunk, candidate pair and both presentation orders; resolve-corpus reuses it across all flush epochs. Cannot combine with --cohort-pairs or --cohort-chunks. Worker scratch is admitted before IO"))
-        .after_long_help("Native cohorts are explicit and independently selected. --cohort-pairs N executes both presentation orders of up to N complete pairs together (1..=32 pairs, at most 64 heads). --cohort-chunks N executes up to N independent NER discovery chunks together (1..=64); it requires --discover-entities and also applies to unchunked documents. All original sources and the complete pair graph retain their existing semantics. Every window drains before a dependent phase starts. The requested schedule admits its complete native phase peak and simultaneous preparation without enlarging any task's context or replenishing native, mask or grounding budgets. Physical cohort counters are separate from the semantic result. No measured speedup or model parity is implied.\n\n--input-encoding safe-bpe-v1 preserves the exact original source and serialized mention-record bytes while excluding template-control tokens. It supports supplied mentions, NER discovery, original-document chunking, native cohorts and persistent row teams. Per-call byte/token ceilings are min(--max-input-bytes, 1048576). --max-total-tokenizer-input-bytes and --max-total-tokenizer-output-tokens default to eight times --max-input-bytes; total pair checks default to 268435456 and examined pair bytes to 4294967296. One NER ledger covers the complete snapshot's sizing probes, retained plans and execution reconstruction. Pair scoring separately uses one ledger across every pair, preliminary preflight and hosted reconstruction, and reuses encoded records for reverse presentation. Neither a pair, presentation order nor host boundary renews its allowance. These are complete snapshot phase budgets, not lifetime corpus tokenizer counters. Corpus flush starts a new snapshot with the same fixed ceilings. Every workspace is admitted before private input/model IO. Exhaustion rejects without byte fallback, context truncation or partial graph publication. Compact policy and every ceiling bind execution identity and are reported in provenance; different input tokens may change model output and imply no quality, parity or speed claim.")
+        .mut_arg("compute_threads", |arg| arg.help("Coordinator plus persistent INT4 row workers, 1..=64; 1 is serial. One team covers every NER chunk, candidate pair and both presentation orders; resolve-corpus reuses it across all flush epochs. Supports --cohort-pairs and --cohort-chunks together; team row capacity covers max(chunks, twice pairs, 1). Worker scratch is admitted before IO"))
+        .after_long_help("Native cohorts are explicit and independently selected. --cohort-pairs N executes both presentation orders of up to N complete pairs together (1..=32 pairs, at most 64 heads). --cohort-chunks N executes up to N independent NER discovery chunks together (1..=64); it requires --discover-entities and also applies to unchunked documents. All original sources and the complete pair graph retain their existing semantics. Every window drains before a dependent phase starts. --compute-threads uses one persistent team across both phases and all corpus epochs; both pair orders count toward its fixed row capacity. The requested schedule admits its complete native phase peak and simultaneous preparation without enlarging any task's context or replenishing native, mask or grounding budgets. Physical cohort counters are separate from the semantic result. No measured speedup or model parity is implied.\n\n--input-encoding safe-bpe-v1 preserves the exact original source and serialized mention-record bytes while excluding template-control tokens. It supports supplied mentions, NER discovery, original-document chunking, native cohorts and persistent row teams. Per-call byte/token ceilings are min(--max-input-bytes, 1048576). --max-total-tokenizer-input-bytes and --max-total-tokenizer-output-tokens default to eight times --max-input-bytes; total pair checks default to 268435456 and examined pair bytes to 4294967296. One NER ledger covers the complete snapshot's sizing probes, retained plans and execution reconstruction. Pair scoring separately uses one ledger across every pair, preliminary preflight and hosted reconstruction, and reuses encoded records for reverse presentation. Neither a pair, presentation order nor host boundary renews its allowance. These are complete snapshot phase budgets, not lifetime corpus tokenizer counters. Corpus flush starts a new snapshot with the same fixed ceilings. Every workspace is admitted before private input/model IO. Exhaustion rejects without byte fallback, context truncation or partial graph publication. Compact policy and every ceiling bind execution identity and are reported in provenance; different input tokens may change model output and imply no quality, parity or speed claim.")
 }
 impl ResolveArgs {
     pub(super) fn from_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
@@ -136,10 +136,9 @@ impl ResolveArgs {
     }
     pub(super) fn validate(self, args: &Int4Args) -> Result<Int4Limits, CandidateError> {
         self.cohorts.validate(self.discovery.discover_entities)?;
-        // Numerical row teams retain serial prompt/task order. They do not
-        // enable prefill or compose with independent native cohort schedules.
-        if args.prefill()?.is_some() || self.scoring.cohort_head_limit().is_some()
-            || (args.compute.threads() != 1 && self.cohorts.enabled()) {
+        // Cohorts retain their original prompt/task schedule. A fixed team
+        // supplies the selected phase's projection rows without adding prefill.
+        if args.prefill()?.is_some() || self.scoring.cohort_head_limit().is_some() {
             return Err(CandidateError::Arguments);
         }
         let encoding_bytes = self.encoding_workspace_bytes(args)?;
@@ -148,6 +147,14 @@ impl ResolveArgs {
         let mut storage = args.clone();
         storage.input_encoding = input_encoding::InputEncodingArgs::default();
         let mut limits = self.scoring.validate_one_off_with_prefill(&storage)?;
+        if self.cohorts.enabled() {
+            let rows = self.cohorts.schedule().max_projection_rows().map_err(|_| CandidateError::Arguments)?;
+            let compute = args.compute.admit_cohort_rows(args.group_width, rows)?;
+            let other = limits.minimum_memory_bytes.checked_sub(limits.compute.workspace_bytes)
+                .ok_or(CandidateError::Arguments)?;
+            limits.minimum_memory_bytes = sum(&[other, compute.workspace_bytes])?;
+            limits.compute = compute;
+        }
         let g = self.graph;
         if self.scoring.budget(limits).max_output_tokens != 2
             || !(1..=4096).contains(&g.max_documents) || !(1..=16_384).contains(&g.max_mentions)

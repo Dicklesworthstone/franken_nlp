@@ -155,12 +155,23 @@ pub(super) fn execute(args: Int4Args, command: ResolveArgs,
     let native = native_limits(&args, remaining()?);
     let cap = command.cohorts.output_cap(limits.result_bytes)?;
     if command.cohorts.enabled() {
-        let result = engine.execute_int4_entities_cohorts(&model, prepared, Arc::new(vocabulary), native,
-            limits.preparation_bytes, command.graph_bytes()?, command.cohorts.schedule(),
-            limits.kernel, cancellation).map_err(execution_error)?;
-        check_result(&result.result().output, expected)?;
-        remaining()?;
-        publish_complete(&Response { provenance: &provenance, output: result.result() }, cap, output, &remaining)
+        if limits.compute.threads > 1 {
+            let result = engine.execute_int4_entities_cohorts_with_threads(&model, prepared, Arc::new(vocabulary), native,
+                limits.preparation_bytes, command.graph_bytes()?, command.cohorts.schedule(),
+                limits.kernel, limits.compute.threads, cancellation).map_err(execution_error)?;
+            check_result(&result.result().output, expected)?;
+            remaining()?;
+            let response = Response { provenance: &provenance, output: result.result() };
+            publish_complete(&compute::Response { response: &response, compute: Some(result.compute()) },
+                cap, output, &remaining)
+        } else {
+            let result = engine.execute_int4_entities_cohorts(&model, prepared, Arc::new(vocabulary), native,
+                limits.preparation_bytes, command.graph_bytes()?, command.cohorts.schedule(),
+                limits.kernel, cancellation).map_err(execution_error)?;
+            check_result(&result.result().output, expected)?;
+            remaining()?;
+            publish_complete(&Response { provenance: &provenance, output: result.result() }, cap, output, &remaining)
+        }
     } else if limits.compute.threads > 1 {
         let result = engine.execute_int4_entities_with_threads(&model, prepared, Arc::new(vocabulary), native,
             limits.preparation_bytes, command.graph_bytes()?, limits.kernel, limits.compute.threads,

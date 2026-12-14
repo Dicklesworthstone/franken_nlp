@@ -422,7 +422,8 @@ impl NlpEngine {
             let output = Arc::new(output.commit()?);
             let provenance = Provenance::new(model.model_identity(), &config.resolution_identity, kernel)
                 .with_encoding(&input.value.source, &input.value.resolver);
-            let mut processor = Processor { model: &model.inner.loaded.value, engine: None, projection: None, cohort_native: None,
+            let mut processor = Processor { model: &model.inner.loaded.value, engine: None, projection: None,
+                cohort_native: None, native_retained: false,
                 source: input.value.source.clone(), resolver: input.value.resolver.clone(),
                 vocabulary: input.value.vocabulary.clone(), config, required, kernel,
                 kv: Some(kv), scratch: Some(scratch), output: Arc::clone(&output),
@@ -461,8 +462,8 @@ impl NlpEngine {
 
     /// Keep one persistent numerical row team across the entire raw-document
     /// stream, including discovery, both comparison orders and every flush
-    /// epoch. Cohort schedules are a separate physical execution and refuse
-    /// before input is read. The original work/deadline ledger is never reset.
+    /// epoch. Independently selected cohorts share the same admitted team.
+    /// The original work/deadline ledger is never reset.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_int4_entity_corpus_with_threads<R, W>(&self, model: &ResidentInt4,
         source: Arc<SourceTaskPlanner>, resolver: Arc<ResolutionPlanner>, vocabulary: Arc<ExtractionVocabulary>,
@@ -471,7 +472,7 @@ impl NlpEngine {
         -> Result<HostedInt4EntityCorpus<W>, Int4EntityCorpusError>
     where R: BufRead + Send + 'static, W: Write + Send + 'static {
         dispatch::preflight_int4_team(self, config.native.run, compute_threads)?;
-        check_team_schedule(config.schedule)?;
+        let rows = team_projection_rows(config.schedule)?;
         if !Arc::ptr_eq(self.resources(), model.resources()) { return Err(HostedError::ResourceDomain.into()); }
         constrained_int4::check_model(&config.source_identity, model.model_identity())
             .map_err(|_| HostedError::ModelIdentity)?;
@@ -479,7 +480,8 @@ impl NlpEngine {
             .map_err(|_| HostedError::ModelIdentity)?;
         let width = model.model_identity().group_width();
         let required = encoding_requirements(config.requirements(width)?, &source, &resolver)?;
-        sum(&[required.total_bytes()?, int4_task_team_workspace_bytes(compute_threads, width)?])?;
+        sum(&[required.total_bytes()?,
+            int4_chat_prefill_team_workspace_bytes(compute_threads, width, rows)?])?;
         let run = config.native.run;
         let deadline = Instant::now().checked_add(run.max_elapsed).ok_or(HostedError::Limits("deadline arithmetic"))?;
         let terminal_cancellation = cancellation.clone();
@@ -490,22 +492,27 @@ impl NlpEngine {
         let output = Pending::reserve(&lease, MemoryClass::JobBuffers, required.output_bytes)?;
         let kv = Pending::reserve(&lease, MemoryClass::KvPages, required.kv_bytes)?;
         let scratch = Pending::reserve(&lease, MemoryClass::ActivationScratch, required.scratch_bytes)?;
-        let completed = dispatch::run_int4_team(self, run, cancellation, model.clone(), compute_threads,
-            kernel, move |weights, control, team| {
-                let mut input = input;
+        // Keep all input, native, staging and output claims outside scoped_cpu.
+        // The processor only borrows these capacities; failure cannot release
+        // them before a worker finishes its final projection command.
+        let state = (Some(input), temporary, Arc::new(output.commit()?), kv.commit()?, scratch.commit()?, lease);
+        let completed = dispatch::run_int4_prefill_team_with_state_and_finalize(self, run, cancellation,
+            model.clone(), compute_threads, kernel, rows, state,
+            move |weights, state, control, team| {
+                let input = state.0.as_mut().ok_or(HostedError::CompletionMissing)?;
                 let config = &input.value.config;
                 let empty = prepare_int4_entities(Vec::new(), input.value.source.clone(), config.source_identity.clone(),
                     input.value.resolver.clone(), config.resolution_identity.clone(), config.task.clone(),
                     weights.identity(), control).map_err(entities::execution_error)?;
                 drop(empty);
-                let output = Arc::new(output.commit()?);
                 let provenance = Provenance::new(weights.identity(), &config.resolution_identity, kernel)
                     .with_encoding(&input.value.source, &input.value.resolver);
-                let mut processor = Processor { model: weights, engine: None, projection: Some(team), cohort_native: None,
+                let mut processor = Processor { model: weights, engine: None, projection: Some(&mut *team),
+                    cohort_native: None, native_retained: true,
                     source: input.value.source.clone(), resolver: input.value.resolver.clone(),
                     vocabulary: input.value.vocabulary.clone(), config, required, kernel,
-                    kv: Some(kv), scratch: Some(scratch), output: Arc::clone(&output),
-                    provenance: provenance.clone(), ledger: Ledger::with_schedule(&config.task, None) };
+                    kv: None, scratch: None, output: Arc::clone(&state.2),
+                    provenance: provenance.clone(), ledger: Ledger::with_schedule(&config.task, config.schedule) };
                 let mut transport = config.transport;
                 transport.max_output_bytes -= FOOTER_BYTES;
                 let result = entity_stream::run_ndjson(
@@ -513,27 +520,31 @@ impl NlpEngine {
                     input.value.writer.as_mut().ok_or(HostedError::CompletionMissing)?,
                     &mut processor, transport, control);
                 let mut summary = processor.ledger.summary;
-                // Release the engine's exclusive executor borrow before
-                // observing physical totals. Workers are joined by dispatch
-                // before any completion object or terminal footer can escape.
                 drop(processor);
                 summary.compute = Some(team.stats().into());
-                drop(temporary);
                 match result {
                     Err(EntityStreamError::Handler(error)) => Err(error),
                     Err(EntityStreamError::Resolution(crate::corpus::resolve::ResolveError::Cancelled(cause))) =>
                         Err(entities::execution_error(Int4EntityError::Graph(crate::corpus::resolve::ResolveError::Cancelled(cause)))),
                     Err(error) => Ok(Err(error)),
-                    Ok(transport) => {
-                        let completed = Completed { writer: input.value.writer.take().ok_or(HostedError::CompletionMissing)?,
-                            summary: Int4EntityCorpusSummary { transport, ..summary }, provenance,
-                            max_output_bytes: input.value.config.transport.max_output_bytes, deadline,
-                            cancellation: terminal_cancellation };
-                        drop(input.value);
-                        drop(lease);
-                        Ok(Ok(HostedInt4EntityCorpus { completed: Charged { value: completed, _memory: input._memory }, _output: output }))
-                    }
+                    Ok(transport) => Ok(Ok((Int4EntityCorpusSummary { transport, ..summary }, provenance))),
                 }
+            },
+            move |completed, state, control| {
+                let (summary, provenance) = match completed {
+                    Ok(completed) => completed,
+                    Err(error) => return Ok(Err(error)),
+                };
+                checkpoint(control)?;
+                let mut input = state.0.take().ok_or(HostedError::CompletionMissing)?;
+                let completed = Completed { writer: input.value.writer.take().ok_or(HostedError::CompletionMissing)?,
+                    summary, provenance, max_output_bytes: input.value.config.transport.max_output_bytes,
+                    deadline, cancellation: terminal_cancellation };
+                // This transfer occurs after every child has joined, while the
+                // original cancellation/deadline controller is still active.
+                drop(input.value);
+                Ok(Ok(HostedInt4EntityCorpus { completed: Charged { value: completed, _memory: input._memory },
+                    _output: Arc::clone(&state.2) }))
             })?;
         completed.map_err(Int4EntityCorpusError::Transport)
     }
@@ -568,11 +579,8 @@ fn resolution_snapshot(resolver: &Arc<ResolutionPlanner>) -> Result<Arc<Resoluti
         .map_err(|error| super::resolution_error(error.into()))
 }
 
-fn check_team_schedule(schedule: Option<Int4EntitySchedule>) -> Result<(), HostedError> {
-    if schedule.is_some() {
-        return Err(HostedError::Limits("INT4 entity corpus row team cannot combine with native cohorts"));
-    }
-    Ok(())
+fn team_projection_rows(schedule: Option<Int4EntitySchedule>) -> Result<usize, HostedError> {
+    schedule.unwrap_or_default().max_projection_rows().map_err(entities::execution_error)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -660,19 +668,32 @@ fn subtract_work(a: Int4Work, b: Int4Work) -> Result<Int4Work, Int4EntityError> 
 
 struct Processor<'p, 'm> {
     model: &'m Int4ModelWeights,
-    engine: Option<ChargedNative<StrictInt4Engine<'m>>>,
-    // Moved into the first nonempty epoch's engine and reused for all later
-    // epochs. Empty streams retain no native engine but still join the team.
+    engine: Option<StrictInt4Engine<'m>>,
+    // Serial schedules move this into their persistent engine. Cohort
+    // schedules reborrow it for each window, phase and epoch.
     projection: Option<&'m mut (dyn Int4ProjectionExecutor + 'm)>,
     // Drop the core phase engines before these committed peak reservations.
     // Keeping them on the processor spans all epochs, writes and final drain.
     cohort_native: Option<(CommittedMemory, CommittedMemory)>,
+    // A threaded invocation retains its complete phase claims outside the
+    // scoped callback, including when this processor fails or unwinds.
+    native_retained: bool,
     source: Arc<SourceTaskPlanner>, resolver: Arc<ResolutionPlanner>, vocabulary: Arc<ExtractionVocabulary>,
     config: &'p Int4EntityCorpusHostConfig,
     required: Int4EntityCorpusHostRequirements,
     kernel: PackedInt4Kernel,
     kv: Option<Pending>, scratch: Option<Pending>, output: Arc<CommittedMemory>,
     provenance: Provenance, ledger: Ledger,
+}
+impl Processor<'_, '_> {
+    fn admit_native(&mut self) -> Result<(), HostedError> {
+        if !self.native_retained && self.cohort_native.is_none() {
+            let kv = self.kv.take().ok_or(HostedError::CompletionMissing)?;
+            let scratch = self.scratch.take().ok_or(HostedError::CompletionMissing)?;
+            self.cohort_native = Some((kv.commit()?, scratch.commit()?));
+        }
+        Ok(())
+    }
 }
 impl EntitySnapshotProcessor for Processor<'_, '_> {
     type Output = GuardedOutput<EpochResult, Arc<CommittedMemory>>;
@@ -694,13 +715,10 @@ impl EntitySnapshotProcessor for Processor<'_, '_> {
         }
         let (result, cohort) = if let Some(schedule) = self.config.schedule {
             let required = self.required.cohort.ok_or(HostedError::CompletionMissing)?;
-            if !empty && self.cohort_native.is_none() {
-                let kv = self.kv.take().ok_or(HostedError::CompletionMissing)?;
-                let scratch = self.scratch.take().ok_or(HostedError::CompletionMissing)?;
-                self.cohort_native = Some((kv.commit()?, scratch.commit()?));
-            }
-            let result = prepared.execute_cohorts_with_control(self.model, &self.vocabulary, self.kernel,
-                schedule, required.budget(self.config.native.context_tokens, self.config.preparation_reserve_bytes), control)
+            if !empty { self.admit_native()?; }
+            let result = prepared.execute_cohorts_with_executor(self.model, &self.vocabulary, self.kernel,
+                schedule, required.budget(self.config.native.context_tokens, self.config.preparation_reserve_bytes),
+                control, self.projection.as_mut().map(|team| &mut **team as &mut dyn Int4ProjectionExecutor))
                 .map_err(entities::execution_error)?;
             entities::check_cohort_result(&result, expected, schedule)?;
             let physical = Int4EntityCorpusCohortSummary::from_run(&result, schedule).map_err(entities::execution_error)?;
@@ -709,25 +727,21 @@ impl EntitySnapshotProcessor for Processor<'_, '_> {
             (prepared.finalize_without_model(control).map_err(entities::execution_error)?, None)
         } else {
             if self.engine.is_none() {
-                let kv = self.kv.take().ok_or(HostedError::CompletionMissing)?;
-                let scratch = self.scratch.take().ok_or(HostedError::CompletionMissing)?;
+                self.admit_native()?;
                 let required = self.required.native;
-                let projection = self.projection.take();
-                self.engine = Some(allocate_native(kv, scratch, || {
-                    let engine = StrictInt4Engine::new(self.model, self.config.native.context_tokens, Int4MemoryBudget {
-                        max_kv_bytes: required.kv_bytes, max_rope_bytes: required.rope_bytes,
-                        max_scratch_payload_bytes: required.scratch_payload_bound,
-                    }).map_err(native_error)?.with_kernel(self.kernel);
-                    match projection {
-                        Some(team) => engine.with_projection_executor(team).map_err(native_error),
-                        None => Ok(engine),
-                    }
-                })?);
+                let engine = StrictInt4Engine::new(self.model, self.config.native.context_tokens, Int4MemoryBudget {
+                    max_kv_bytes: required.kv_bytes, max_rope_bytes: required.rope_bytes,
+                    max_scratch_payload_bytes: required.scratch_payload_bound,
+                }).map_err(native_error)?.with_kernel(self.kernel);
+                self.engine = Some(match self.projection.take() {
+                    Some(team) => engine.with_projection_executor(team).map_err(native_error)?,
+                    None => engine,
+                });
             }
             let engine = self.engine.as_mut().ok_or(HostedError::CompletionMissing)?;
-            let result = prepared.execute_with_control(&mut engine.value, &self.vocabulary, control)
+            let result = prepared.execute_with_control(engine, &self.vocabulary, control)
                 .map_err(entities::execution_error)?;
-            if engine.value.is_poisoned() || !engine.value.kv_cache().all_slots_have_len(0) {
+            if engine.is_poisoned() || !engine.kv_cache().all_slots_have_len(0) {
                 return Err(entities::execution_error(Int4EntityError::Accounting));
             }
             (result, None)

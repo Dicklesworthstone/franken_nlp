@@ -506,6 +506,84 @@ fn persistent_entity_teams_match_all_three_scalar_apis_and_drain_before_delivery
     assert_eq!(capture.frames()[0]["event"], "corpus");
     assert_drained();
     assert_eq!(engine.resources().memory_snapshot(), loaded);
+
+    // Controller-only real-model definition for composed phase schedules.
+    use crate::corpus::entities_int4::cohort::Int4EntitySchedule;
+    for schedule in [
+        Int4EntitySchedule { ner_cohort_chunks: Some(3), pair_cohort_pairs: None },
+        Int4EntitySchedule { ner_cohort_chunks: None, pair_cohort_pairs: Some(2) },
+        Int4EntitySchedule { ner_cohort_chunks: Some(3), pair_cohort_pairs: Some(2) },
+    ] {
+        let configured = || { let mut config = make_corpus_config(); config.schedule = Some(schedule); config };
+        for threads in [2, 4] {
+            if let Some(pairs) = schedule.pair_cohort_pairs {
+                let result = engine.resolve_int4_cohorts_with_threads(&model, pair_documents(), Arc::clone(&resolver),
+                    make_pair_config(), pairs, common.kernel, threads, CancellationToken::default()).unwrap();
+                assert_eq!(crate::canonjson::canonical_bytes(&result.result().output).unwrap(), pair_expected);
+                assert_eq!(result.result().pair_cohorts, 1);
+                assert_compute(result.compute(), threads);
+                assert_drained(); drop(result);
+                assert_eq!(engine.resources().memory_snapshot(), loaded);
+            }
+            let result = engine.execute_int4_entities_cohorts_with_threads(&model, prepare(), Arc::clone(&vocabulary),
+                native(&args, Duration::from_secs(args.timeout_seconds)), common.preparation_bytes,
+                options.resolution.graph_bytes().unwrap(), schedule, common.kernel, threads,
+                CancellationToken::default()).unwrap();
+            assert_eq!(crate::canonjson::canonical_bytes(&result.result().output).unwrap(), entity_expected);
+            assert_eq!(result.result().schedule, schedule);
+            assert_compute(result.compute(), threads);
+            let one = *result.compute();
+            let physical = (result.result().ner_cohorts as u64, result.result().ner_group_steps,
+                result.result().ner_projection_groups, result.result().pair_cohorts as u64,
+                result.result().pair_group_steps, result.result().pair_projection_groups);
+            assert_drained(); drop(result);
+            assert_eq!(engine.resources().memory_snapshot(), loaded);
+            let capture = Capture::default();
+            let completed = engine.execute_int4_entity_corpus_with_threads(&model, Arc::clone(&source),
+                Arc::clone(&resolver), Arc::clone(&vocabulary), configured(), common.kernel, threads,
+                io::Cursor::new(wire.clone().into_bytes()), capture.clone(), CancellationToken::default()).unwrap();
+            assert_drained();
+            assert_eq!(capture.frames().len(), 3, "terminal delivery must wait for physical join");
+            let summary = completed.finish().unwrap();
+            let compute = summary.compute.unwrap();
+            assert_compute(&compute, threads);
+            assert_eq!(compute.completed_projections, one.completed_projections * 2);
+            assert_eq!(compute.completed_rows, one.completed_rows * 2);
+            assert_eq!(compute.completed_worker_rows, one.completed_worker_rows * 2);
+            let cohort = summary.cohort.unwrap();
+            assert_eq!(cohort.schedule, schedule);
+            assert_eq!((cohort.ner_cohorts, cohort.ner_group_steps, cohort.ner_projection_groups,
+                cohort.pair_cohorts, cohort.pair_group_steps, cohort.pair_projection_groups),
+                (physical.0 * 2, physical.1 * 2, physical.2 * 2, physical.3 * 2, physical.4 * 2, physical.5 * 2));
+            assert_eq!(summary.reserved_model_work, expected_summary.reserved_model_work);
+            assert_eq!(summary.model_work, expected_summary.model_work);
+            assert_eq!(summary.reserved_mask_node_visits, expected_summary.reserved_mask_node_visits);
+            assert_eq!(summary.verification_used, expected_summary.verification_used);
+            let frames = capture.frames();
+            assert_eq!(frames.len(), 4);
+            assert_eq!(frames[1]["result"]["output"], expected_frames[1]["result"]["output"]);
+            assert_eq!(frames[2]["result"]["output"], expected_frames[2]["result"]["output"]);
+            assert_eq!(frames[3]["summary"]["compute"], serde_json::to_value(compute).unwrap());
+            assert_eq!(engine.resources().memory_snapshot(), loaded);
+        }
+        let cancellation = CancellationToken::default(); cancellation.cancel(DecodeCancellationKind::ParentCancelled);
+        let error = engine.execute_int4_entity_corpus_with_threads(&model, Arc::clone(&source), Arc::clone(&resolver),
+            Arc::clone(&vocabulary), configured(), common.kernel, 4, BufReader::new(NoIo), NoIo,
+            cancellation).err().expect("cancelled cohort team must refuse private IO");
+        assert_eq!(error.cancellation(), Some(DecodeCancellationKind::ParentCancelled));
+        assert_drained();
+        assert_eq!(engine.resources().memory_snapshot(), loaded);
+        let capture = Capture::default();
+        let malformed = format!("{epoch}{{\"flush\":true}}\n{{\"id\":\"late\",\"text\":\"private\",\"model\":true}}\n");
+        let failure = engine.execute_int4_entity_corpus_with_threads(&model, Arc::clone(&source), Arc::clone(&resolver),
+            Arc::clone(&vocabulary), configured(), common.kernel, 4, io::Cursor::new(malformed.into_bytes()),
+            capture.clone(), CancellationToken::default()).err().expect("late invalid record must fail");
+        assert_eq!(corpus_failure(failure).exit, ErrorCode::InputDecodeOrParse);
+        assert_eq!(capture.frames().len(), 1);
+        assert_eq!(capture.frames()[0]["event"], "corpus");
+        assert_drained();
+        assert_eq!(engine.resources().memory_snapshot(), loaded);
+    }
     drop(source); drop(resolver); drop(vocabulary); drop(task); drop(policy_text);
     drop(model); drop(preparation); drop(lease);
     assert_eq!(engine.resources().memory_snapshot(), idle);

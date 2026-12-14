@@ -54,7 +54,7 @@ fn complete_cohort_memory_floor(command: ResolveArgs, args: &Int4Args, limits: I
     // remains separate, as do the moved original document capacities.
     let encoding_bytes = command.encoding_workspace_bytes(args)?;
     sum(&[limits.load.weight_payload_bytes, ALLOCATOR_BYTES, limits.preparation_bytes,
-        command.host_input_bytes(args)?, host_bytes, encoding_bytes, encoding_bytes])
+        command.host_input_bytes(args)?, host_bytes, limits.compute.workspace_bytes, encoding_bytes, encoding_bytes])
 }
 
 struct DeadlineControl { started: Instant, deadline: Duration }
@@ -223,11 +223,21 @@ pub(super) fn execute(args: Int4Args, command: ResolveArgs, _admitted: Int4Limit
     // flush. The full result is staged before the first external byte.
     let cap = command.cohorts.output_cap(limits.result_bytes)?;
     if let Some(pairs) = command.cohorts.cohort_pairs {
-        let result = engine.resolve_int4_cohorts(&model, population.documents, Arc::new(planner), config,
-            pairs, limits.kernel, cancellation).map_err(execution_error)?;
-        check_result(&result.result().output, expected)?;
-        remaining()?;
-        publish_complete(&Response { provenance: &provenance, output: result.result() }, cap, output, &remaining)
+        if limits.compute.threads > 1 {
+            let result = engine.resolve_int4_cohorts_with_threads(&model, population.documents, Arc::new(planner), config,
+                pairs, limits.kernel, limits.compute.threads, cancellation).map_err(execution_error)?;
+            check_result(&result.result().output, expected)?;
+            remaining()?;
+            let response = Response { provenance: &provenance, output: result.result() };
+            publish_complete(&compute::Response { response: &response, compute: Some(result.compute()) },
+                cap, output, &remaining)
+        } else {
+            let result = engine.resolve_int4_cohorts(&model, population.documents, Arc::new(planner), config,
+                pairs, limits.kernel, cancellation).map_err(execution_error)?;
+            check_result(&result.result().output, expected)?;
+            remaining()?;
+            publish_complete(&Response { provenance: &provenance, output: result.result() }, cap, output, &remaining)
+        }
     } else if limits.compute.threads > 1 {
         let result = engine.resolve_int4_with_threads(&model, population.documents, Arc::new(planner), config,
             limits.kernel, limits.compute.threads, cancellation).map_err(execution_error)?;

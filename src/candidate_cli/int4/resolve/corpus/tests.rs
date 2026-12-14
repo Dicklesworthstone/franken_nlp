@@ -226,15 +226,41 @@ fn corpus_row_team_is_fixed_for_the_stream_without_renewing_any_semantic_budget(
 }
 
 #[test]
-fn invalid_corpus_teams_and_cohort_combinations_refuse_before_policy_model_and_stream_io() {
+fn invalid_corpus_team_and_cohort_widths_refuse_before_policy_model_and_stream_io() {
     for flags in [
         vec!["--compute-threads", "0"], vec!["--compute-threads", "65"],
-        vec!["--compute-threads", "2", "--cohort-chunks", "2"],
-        vec!["--compute-threads", "3", "--cohort-pairs", "1"],
-        vec!["--chunked", "--compute-threads", "3", "--cohort-chunks", "1", "--cohort-pairs", "1"],
+        vec!["--compute-threads", "2", "--cohort-chunks", "0"],
+        vec!["--compute-threads", "2", "--cohort-chunks", "65"],
+        vec!["--compute-threads", "3", "--cohort-pairs", "0"],
+        vec!["--chunked", "--compute-threads", "3", "--cohort-chunks", "1", "--cohort-pairs", "33"],
     ] {
         let (command, args) = args(&flags);
         assert_eq!(command.execute_owned(args, NoIo, NoIo).err().unwrap().exit, ErrorCode::Usage);
+    }
+}
+
+#[test]
+fn corpus_cohort_team_capacity_and_work_allowances_do_not_grow_with_flushes() {
+    for (chunks, pairs, rows) in [("1", "1", 2), ("3", "4", 8), ("9", "2", 9)] {
+        let (mut command, mut args) = args(&["--chunked", "--compute-threads", "4",
+            "--cohort-chunks", chunks, "--cohort-pairs", pairs]);
+        args.memory_mib = 131072;
+        let admitted = command.validate(&args).unwrap();
+        assert_eq!(admitted.common.compute.workspace_bytes,
+            crate::native_engine::strict_int4::projection::int4_prefill_team_workspace_bytes(
+                4, args.group_width, rows).unwrap());
+        let before = command.configuration(&args, admitted.common, Policy::parse(&policy().to_string()).unwrap()).unwrap();
+        command.stream.max_snapshots = 1;
+        let once = command.validate(&args).unwrap();
+        let after = command.configuration(&args, once.common, Policy::parse(&policy().to_string()).unwrap()).unwrap();
+        assert_eq!(once.common.minimum_memory_bytes, admitted.common.minimum_memory_bytes);
+        assert_eq!(once.common.compute, admitted.common.compute);
+        assert_eq!(before.max_model_work, after.max_model_work);
+        assert_eq!(before.scoring.max_model_work, after.scoring.max_model_work);
+        assert_eq!(before.masks.max_visits_per_run, after.masks.max_visits_per_run);
+        assert_eq!(before.verification, after.verification);
+        args.memory_mib = (admitted.common.minimum_memory_bytes - 1) / MIB;
+        assert!(command.execute_owned(args, NoIo, NoIo).is_err());
     }
 }
 
@@ -276,7 +302,8 @@ fn compact_corpus_invalid_phase_limits_refuse_before_fixed_policy_or_stream_io()
         assert!(command.validate(&common).is_err());
         assert!(command.execute_owned(common, NoIo, NoIo).is_err());
     }
-    for flags in [vec!["--compute-threads", "3"], vec!["--cohort-chunks", "2", "--cohort-pairs", "2"]] {
+    for flags in [vec!["--compute-threads", "3"], vec!["--cohort-chunks", "2", "--cohort-pairs", "2"],
+        vec!["--compute-threads", "3", "--cohort-chunks", "2", "--cohort-pairs", "2"]] {
         let mut compact = vec!["--chunked", "--input-encoding", "safe-bpe-v1"];
         compact.extend(flags);
         let (command, common) = args(&compact);

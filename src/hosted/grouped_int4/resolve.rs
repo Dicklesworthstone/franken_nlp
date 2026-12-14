@@ -352,6 +352,84 @@ impl NlpEngine {
         })
     }
 
+    /// Score complete pair windows with one persistent CPU team. Both orders
+    /// of every pair use the admitted row capacity; every input/native/output
+    /// claim remains outside the scoped callback until all workers join.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_int4_cohorts_with_threads(&self, model: &ResidentInt4, documents: Vec<ResolutionDocument>,
+        planner: Arc<ResolutionPlanner>, config: Int4ResolveConfig, cohort_pairs: usize,
+        kernel: PackedInt4Kernel, compute_threads: usize, cancellation: CancellationToken)
+        -> Result<HostedInt4TeamResult<Int4ResolutionCohortRun>, HostedError> {
+        dispatch::preflight_int4_team(self, config.native.run, compute_threads)?;
+        if !Arc::ptr_eq(self.resources(), model.resources()) { return Err(HostedError::ResourceDomain); }
+        constrained_int4::check_model(&config.identity, model.model_identity())
+            .map_err(|_| HostedError::ModelIdentity)?;
+        let width = model.model_identity().group_width();
+        requirements(&config, width, planner.tokenizer_digest(), planner.template_digest())?;
+        let required = Int4ResolveCohortHostRequirements::for_config(config.scoring, config.native,
+            config.preparation_reserve_bytes, config.graph_reserve_bytes, cohort_pairs, width)?;
+        let rows = cohort_pairs.checked_mul(2).ok_or(HostedError::Limits("INT4 pair team capacity"))?;
+        sum(&[required.total_bytes()?,
+            int4_chat_prefill_team_workspace_bytes(compute_threads, width, rows)?])?;
+        let input_bytes = sum(&[super::super::resolve::input_payload(&documents, config.graph)?,
+            required.preparation_bytes, planner.document_encoding_workspace_bytes()
+                .map_err(|error| resolution_error(error.into()))?])?;
+        let run = config.native.run;
+        let lease = self.resources().acquire_lease();
+        let input = allocate(Pending::reserve(&lease, MemoryClass::JobBuffers, input_bytes)?,
+            || Ok(ResolveInput { documents, planner, config }))?;
+        let temporary = Pending::reserve(&lease, MemoryClass::JobBuffers, required.temporary_bytes)?;
+        let output = Pending::reserve(&lease, MemoryClass::JobBuffers, required.output_bytes)?;
+        // A declared peak is held without allocating a spare native engine.
+        // Even an early failure keeps these claims until the physical join.
+        let kv = Pending::reserve(&lease, MemoryClass::KvPages, required.kv_bytes)?.commit()?;
+        let scratch = Pending::reserve(&lease, MemoryClass::ActivationScratch, required.scratch_bytes)?.commit()?;
+        let state = (input, temporary, Some(output), kv, scratch, lease);
+        dispatch::run_int4_prefill_team_with_state_and_finalize(self, run, cancellation, model.clone(),
+            compute_threads, kernel, rows, state,
+            move |weights, state, control, team| {
+                let input = &state.0.value;
+                let config = &input.config;
+                let plan = ResolutionPlan::prepare(&input.documents, config.options, config.graph, control)
+                    .map_err(|error| resolution_error(error.into()))?;
+                let prepared = input.planner.prepare_int4(&plan, &config.identity, config.scoring,
+                    weights.identity(), control).map_err(resolution_error)?;
+                let heads = prepared.head_count();
+                let work = prepared.planned_work();
+                check_work(work, config.scoring.max_model_work)?;
+                if prepared.required_context_tokens() > config.native.context_tokens {
+                    return Err(HostedError::Limits("INT4 resolution cohort complete context"));
+                }
+                let mut admitted = Vec::new();
+                admitted.try_reserve_exact(prepared.pair_count())
+                    .map_err(|_| resolution_error(Int4ResolveError::WorkBudget))?;
+                for identity in prepared.execution_identities() {
+                    checkpoint(control)?;
+                    constrained_int4::check_model(identity, weights.identity())
+                        .map_err(|_| HostedError::ModelIdentity)?;
+                    admitted.push(identity.clone());
+                }
+                let budget = Int4ResolutionCohortBudget { native: Int4RunBudget::exact(work),
+                    memory: Int4MemoryBudget { max_kv_bytes: required.cohort.native.kv_bytes,
+                        max_rope_bytes: required.cohort.native.rope_bytes,
+                        max_scratch_payload_bytes: required.cohort.native.scratch_payload_bound },
+                    max_task_workspace_bytes: required.cohort.workspace_bytes,
+                    max_output_bytes: required.max_result_bytes };
+                prepared.preflight_cohorts_with_control(&admitted, weights.identity(), cohort_pairs, budget, control)
+                    .map_err(resolution_error)?;
+                let result = prepared.execute_cohorts_with_executor(&admitted, weights,
+                    kernel, cohort_pairs, budget, control, Some(&mut *team)).map_err(resolution_error)?;
+                check_cohort_result(&result, width, heads, work, cohort_pairs)?;
+                checkpoint(control)?;
+                Ok((result, team.stats().into()))
+            },
+            |(result, compute), state, control| {
+                checkpoint(control)?;
+                let result = allocate(state.2.take().ok_or(HostedError::CompletionMissing)?, || Ok(result))?;
+                Ok(HostedInt4TeamResult::new(GuardedOutput::new(result.value, result._memory), compute))
+            })
+    }
+
 }
 
 fn requirements(config: &Int4ResolveConfig, width: usize, tokenizer: Sha256Digest,

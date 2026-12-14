@@ -513,15 +513,17 @@ fn serial_footer_omits_schedule_and_empty_cohort_footer_retains_the_selected_pha
 }
 
 #[test]
-fn row_team_is_distinct_from_every_native_cohort_schedule() {
-    check_team_schedule(None).unwrap();
+fn corpus_team_capacity_prices_both_orders_and_the_larger_discovery_phase() {
+    assert_eq!(team_projection_rows(None).unwrap(), 1);
+    assert_eq!(team_projection_rows(Some(cohort_schedule())).unwrap(), 4);
+    assert_eq!(team_projection_rows(Some(Int4EntitySchedule {
+        ner_cohort_chunks: Some(9), pair_cohort_pairs: Some(2) })).unwrap(), 9);
     for schedule in [
-        Int4EntitySchedule::default(),
-        Int4EntitySchedule { ner_cohort_chunks: Some(1), pair_cohort_pairs: None },
-        Int4EntitySchedule { ner_cohort_chunks: None, pair_cohort_pairs: Some(1) },
-        cohort_schedule(),
+        Int4EntitySchedule { ner_cohort_chunks: Some(0), pair_cohort_pairs: None },
+        Int4EntitySchedule { ner_cohort_chunks: Some(65), pair_cohort_pairs: None },
+        Int4EntitySchedule { ner_cohort_chunks: None, pair_cohort_pairs: Some(33) },
     ] {
-        assert!(matches!(check_team_schedule(Some(schedule)), Err(HostedError::Limits(_))));
+        assert!(team_projection_rows(Some(schedule)).is_err());
     }
 }
 
@@ -555,6 +557,29 @@ fn row_team_footer_has_one_physical_total_without_changing_semantic_work() {
     let frame = events(&footer_bytes(&provenance(), &empty, FOOTER_BYTES).unwrap()).remove(0);
     assert_eq!(frame["summary"]["compute"]["completed_projections"], 0);
     assert_eq!(frame["summary"]["model_work"], serde_json::to_value(Int4Work::default()).unwrap());
+}
+
+#[test]
+fn combined_corpus_footer_keeps_cohort_totals_and_one_compute_receipt_without_refunding_work() {
+    let schedule = cohort_schedule();
+    let mut ledger = Ledger::with_schedule(&task(), Some(schedule));
+    ledger.begin().unwrap();
+    ledger.complete_with_cohort(charge(), Some(physical_charge())).unwrap();
+    ledger.acknowledge().unwrap();
+    let receipt = Int4ComputeReceipt { schedule: "int4-output-row-team-v1", compute_threads: 4,
+        completed_projections: 12, completed_rows: 60, completed_worker_rows: 45 };
+    ledger.summary.compute = Some(receipt);
+    let before = ledger.remaining;
+    let summary = ledger.summary;
+    ledger.begin().unwrap();
+    ledger.complete_with_cohort(zero_charge(), Some(Int4EntityCorpusCohortSummary::empty(schedule))).unwrap();
+    ledger.acknowledge().unwrap();
+    assert_eq!(ledger.remaining, before);
+    assert_eq!(ledger.summary, summary);
+    let frame = events(&footer_bytes(&provenance(), &ledger.summary, FOOTER_BYTES).unwrap()).remove(0);
+    assert_eq!(frame["summary"]["cohort"], serde_json::to_value(physical_charge()).unwrap());
+    assert_eq!(frame["summary"]["compute"], serde_json::to_value(receipt).unwrap());
+    assert_eq!(frame["summary"]["reserved_model_work"], serde_json::to_value(summary.reserved_model_work).unwrap());
 }
 
 #[test]

@@ -351,13 +351,13 @@ fn row_teams_keep_the_same_pair_language_work_and_complete_memory_admission() {
 }
 
 #[test]
-fn unsupported_row_teams_and_native_cohort_combinations_refuse_before_any_io() {
+fn invalid_row_teams_and_cohort_widths_refuse_before_any_io() {
     for flags in [
         vec!["--compute-threads", "0"], vec!["--compute-threads", "65"],
-        vec!["--compute-threads", "2", "--cohort-pairs", "1"],
-        vec!["--discover-entities", "--compute-threads", "3", "--cohort-chunks", "2"],
-        vec!["--discover-entities", "--chunked", "--compute-threads", "3", "--cohort-pairs", "2"],
-        vec!["--discover-entities", "--compute-threads", "2", "--cohort-chunks", "1", "--cohort-pairs", "1"],
+        vec!["--compute-threads", "2", "--cohort-pairs", "0"],
+        vec!["--compute-threads", "2", "--cohort-pairs", "33"],
+        vec!["--discover-entities", "--compute-threads", "3", "--cohort-chunks", "0"],
+        vec!["--discover-entities", "--compute-threads", "3", "--cohort-chunks", "65"],
     ] {
         let mut output = Vec::new();
         assert_eq!(command(&flags).execute(&mut NoRead, &mut output), Err(CandidateError::Arguments));
@@ -373,6 +373,39 @@ fn unsupported_row_teams_and_native_cohort_combinations_refuse_before_any_io() {
     }
     let raw = command(&["--discover-entities", "--chunked", "--compute-threads", "3"]);
     assert_eq!(options(&raw).validate(&raw.args).unwrap().compute.threads, 3);
+}
+
+#[test]
+fn cohort_teams_admit_the_largest_phase_before_io_without_changing_task_authority() {
+    for flags in [
+        vec!["--cohort-pairs", "3"],
+        vec!["--discover-entities", "--cohort-chunks", "5"],
+        vec!["--discover-entities", "--chunked", "--cohort-pairs", "2"],
+        vec!["--discover-entities", "--chunked", "--cohort-chunks", "3", "--cohort-pairs", "2"],
+        vec!["--discover-entities", "--cohort-chunks", "7", "--cohort-pairs", "2"],
+    ] {
+        let mut serial = command(&flags);
+        serial.args.memory_mib = 131072;
+        let selected = options(&serial);
+        let baseline = selected.validate(&serial.args).unwrap();
+        let rows = selected.cohorts.schedule().max_projection_rows().unwrap();
+        for threads in ["2", "4"] {
+            let mut flags = flags.clone(); flags.extend(["--compute-threads", threads]);
+            let mut threaded = command(&flags); threaded.args.memory_mib = 131072;
+            let chosen = options(&threaded);
+            let actual = chosen.validate(&threaded.args).unwrap();
+            let workspace = crate::native_engine::strict_int4::projection::int4_prefill_team_workspace_bytes(
+                actual.compute.threads, threaded.args.group_width, rows).unwrap();
+            assert_eq!(actual.compute.workspace_bytes, workspace);
+            assert_eq!(actual.minimum_memory_bytes, baseline.minimum_memory_bytes + workspace);
+            assert_eq!(actual.native, baseline.native);
+            assert_eq!(chosen.scoring.work_ceiling(), selected.scoring.work_ceiling());
+            assert_eq!(chosen.scoring_limits(&threaded.args, actual).planning.per_head.max_kv_bytes,
+                selected.scoring_limits(&serial.args, baseline).planning.per_head.max_kv_bytes);
+            threaded.args.memory_mib = (actual.minimum_memory_bytes - 1) / MIB;
+            assert_eq!(threaded.execute(&mut NoRead, &mut Vec::new()), Err(CandidateError::Arguments));
+        }
+    }
 }
 
 #[test]
@@ -408,7 +441,8 @@ fn compact_resolution_prices_both_preparation_owners_and_preserves_native_author
 #[test]
 fn compact_discovery_admits_separate_ner_and_pair_workspaces_for_every_schedule() {
     for schedule in [vec![], vec!["--compute-threads", "3"],
-        vec!["--cohort-chunks", "2", "--cohort-pairs", "2"]] {
+        vec!["--cohort-chunks", "2", "--cohort-pairs", "2"],
+        vec!["--compute-threads", "3", "--cohort-chunks", "2", "--cohort-pairs", "2"]] {
         let mut flags = vec!["--discover-entities", "--chunked"];
         flags.extend(schedule);
         let ordinary = command(&flags);

@@ -6,9 +6,10 @@ grouped-INT4 cohort engines. The two schedules are explicit and independent.
 They retain the same original-source verification, both-order finite scoring
 language, and complete-link clustering as serial entity resolution.
 
-Both commands also support a persistent numerical worker team through
-`--compute-threads`. Native cohorts and numerical teams have separate execution
-paths; a width greater than one cannot combine with either cohort option.
+Both commands support a persistent numerical worker team through
+`--compute-threads`, including when either or both native cohort options are
+selected. One admitted team spans discovery, both presentation orders of pair
+scoring, scalar fallback phases, and every corpus epoch.
 
 ## Persistent numerical workers
 
@@ -46,11 +47,13 @@ fnlp candidate source-int4 resolve-corpus documents.ndjson \
 
 The source-conversion route accepts the same option. Worker scratch and the
 process thread envelope are admitted alongside the original input, planning,
-graph, native state and guarded output. Serial task order, original source
-coordinates, both-order scores, complete-link clustering, and all native,
-mask and grounding limits retain their existing contract. Larger numerical
-teams reject either `--cohort-pairs` or `--cohort-chunks` before private IO.
-Prompt-prefill and unrelated cohort-head controls remain refused.
+graph, native state and guarded output. Original source coordinates, both-order
+scores, complete-link clustering, and all native, mask and grounding limits
+retain their existing contract. Add `--cohort-pairs N`, `--cohort-chunks N`, or
+both to combine native windows with the same persistent workers. Team row
+capacity is the maximum of the selected discovery width, twice the selected
+pair width, and one. The two phases drain in order, so their row capacities
+are not added. Prompt-prefill and unrelated cohort-head controls remain refused.
 
 A successful one-off response keeps its original semantic `output` and adds
 a sibling `compute` object. Corpus epoch frames keep their original shape;
@@ -83,23 +86,32 @@ Library callers choose the corresponding explicit route:
 | Population | Hosted API |
 | --- | --- |
 | Original documents with anchored mentions | `NlpEngine::resolve_int4_with_threads` |
+| Anchored mentions in complete pair windows | `NlpEngine::resolve_int4_cohorts_with_threads` |
 | Prepared original-source NER plus resolution | `NlpEngine::execute_int4_entities_with_threads` |
-| Owned raw-document NDJSON and writer | `NlpEngine::execute_int4_entity_corpus_with_threads` |
+| Prepared discovery with NER and/or pair windows | `NlpEngine::execute_int4_entities_cohorts_with_threads` |
+| Owned raw-document NDJSON and writer, with optional cohort schedule | `NlpEngine::execute_int4_entity_corpus_with_threads` |
 
-Each threaded API requires 2 through 64 workers that fit the already installed
-process envelope. The corpus configuration must have no native cohort
-schedule. One-off APIs return a guarded semantic result plus its compute
-receipt; the corpus API returns `HostedInt4EntityCorpus` with its optional
-summary receipt and explicit fallible completion delivery.
+Each threaded API requires 2 through 64 compute threads that fit the installed
+process envelope. Corpus callers select `Int4EntityCorpusHostConfig.schedule`
+to combine discovery/pair windows with the team. One-off cohort APIs return a
+guarded cohort wrapper and its compute receipt; the wrapper retains the exact
+semantic output. The corpus API returns `HostedInt4EntityCorpus` with its
+optional accumulated cohort and compute receipts and explicit fallible
+completion delivery. The composed routes retain input, phase-peak and output
+claims outside the scoped worker callback through cancellation, errors, and
+physical join; a terminal completion is transferred only after that join.
 
-Regression definitions cover argument and memory boundaries, unsupported
-schedule combinations, physical receipt serialization, cancellation, terminal
+Regression definitions cover argument and memory boundaries, composed phase
+capacity, physical receipt serialization, cancellation, terminal
 flush and ownership. A controller-only pinned-model fixture compares all
 three APIs at widths 2 and 4 with the scalar path using one shared resource
 host. It requires nonempty scored pairs and multiple discovery chunks, checks
 repeated epochs against standalone results and cumulative physical counters,
-and exercises empty input, pre-cancellation and late malformed input. These
-fixtures are **UNRUN**; their presence is not native parity or performance
+and exercises empty input, pre-cancellation and late malformed input. Its
+composed-schedule cases cover NER-only, pair-only and both phases, including
+serial fallback, repeated epochs, cumulative receipts, pre-cancellation and
+late invalid records. These fixtures are **UNRUN**; their presence is not
+native parity or performance
 evidence.
 
 ## Select native cohort phases
@@ -129,7 +141,7 @@ mentions, and an explicit resolution policy:
 
 ```sh
 fnlp candidate source-int4 resolve anchored-snapshot.json \
-  --cohort-pairs 4 \
+  --cohort-pairs 4 --compute-threads 4 \
   --snapshot /models/nanbeige.group128.snapshot \
   --expected-model-sha256 "$TRUSTED_MODEL_CONTENT_SHA256" \
   --group-width 128 --memory-mib 32768 --context-tokens 2048
@@ -148,6 +160,7 @@ For the existing raw `{documents:[{id,text}],options,ner}` JSON shape:
 ```sh
 fnlp candidate source-int4 resolve documents.json \
   --discover-entities --chunked --cohort-chunks 4 --cohort-pairs 2 \
+  --compute-threads 4 \
   --snapshot /models/nanbeige.group128.snapshot \
   --expected-model-sha256 "$TRUSTED_MODEL_CONTENT_SHA256" \
   --group-width 128 --memory-mib 32768 --context-tokens 2048 \
@@ -178,7 +191,7 @@ Use the existing fixed NER/resolution policy file and raw-document NDJSON:
 ```sh
 fnlp candidate source-int4 resolve-corpus documents.ndjson \
   --discover-entities --chunked --policy entity-policy.json \
-  --cohort-chunks 4 --cohort-pairs 2 \
+  --cohort-chunks 4 --cohort-pairs 2 --compute-threads 4 \
   --snapshot /models/nanbeige.group128.snapshot \
   --expected-model-sha256 "$TRUSTED_MODEL_CONTENT_SHA256" \
   --group-width 128 --memory-mib 32768 --context-tokens 2048 \
@@ -250,12 +263,17 @@ windows. `Int4ResolutionCohortMemoryLimits::requirements` provides its pure
 physical quote. `PreparedInt4EntityCorpus::execute_cohorts_with_control` uses
 `Int4EntitySchedule` to select NER, pairs, or both; the schedule's `requirements`
 method prices sequential phases and simultaneous source preparation.
+`Int4EntitySchedule::max_projection_rows` gives the fixed team row capacity;
+`int4_chat_prefill_team_workspace_bytes` prices the additional persistent
+worker storage for that capacity. Cohort scheduling does not itself enable
+packed prompt prefill.
 
 The resource host exposes `NlpEngine::resolve_int4_cohorts` and
 `NlpEngine::execute_int4_entities_cohorts`. Their corresponding
 `Int4ResolveCohortHostRequirements::for_config` and
 `Int4EntityCohortHostRequirements::for_config` functions share the CLI's
-admission calculation. Resident corpus callers set
+admission calculation. Their `_with_threads` variants add one persistent team
+without changing the selected window or semantic budgets. Resident corpus callers set
 `Int4EntityCorpusHostConfig.schedule` and use
 `Int4EntityCorpusHostRequirements::for_config_with_schedule`.
 

@@ -401,5 +401,7 @@ fn entity_cohort_native_and_result_ownership_crosses_the_owned_host_boundary() {
 fn complete_discovery_team_api_keeps_the_consumed_plan_and_guarded_result() {
     fn send<T: Send + 'static>() {}
     send::<HostedInt4TeamResult<Int4EntityRun>>();
+    send::<HostedInt4TeamResult<Int4EntityCohortRun>>();
     let _method = NlpEngine::execute_int4_entities_with_threads;
+    let _cohort_method = NlpEngine::execute_int4_entities_cohorts_with_threads;
 }

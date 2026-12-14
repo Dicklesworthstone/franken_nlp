@@ -3680,12 +3680,17 @@ Larger widths keep one numerical row team across supplied-mention scoring,
 raw-document discovery, every pair's two presentation orders, and all corpus
 epochs. This works with unchunked and chunked discovery. Worker scratch and
 the process envelope are admitted with the complete existing memory quote.
-Numerical teams cannot combine with `--cohort-pairs` or `--cohort-chunks`.
+Numerical teams compose with `--cohort-pairs`, `--cohort-chunks`, or both.
+The fixed team row capacity is `max(discovery chunks, 2 × pairs, 1)`; the
+discovery and resolution phases reuse that capacity without renewing any
+work allowance.
 
 The selected width preserves the original model identity, semantic result,
 source coordinates and whole-invocation budgets. One-off output adds an actual
-`compute` receipt beside its unchanged `output`; corpus epochs retain their
-original shape and the terminal summary adds `compute` once. Its counters
+`compute` receipt beside its `output`; selected native cohorts retain their
+physical wrapper around the unchanged semantic result. Corpus epochs keep
+their semantic output and optional cohort counters, and the terminal summary
+adds `compute` once. Its counters
 report completed projections, all output rows and child-worker rows. Serial
 output omits these fields. Empty graphs authenticate the model and can report
 zero projections.
@@ -3694,8 +3699,10 @@ Every worker joins before a result or corpus completion returns. The corpus
 writer remains guarded through its explicit terminal write and flush; a
 cancellation during that flush still fails completion. Consumers require
 `run_complete` and exit 0. Library callers use `resolve_int4_with_threads`,
-`execute_int4_entities_with_threads` or
-`execute_int4_entity_corpus_with_threads`. See
+`execute_int4_entities_with_threads`, their `_cohorts_with_threads` variants,
+or `execute_int4_entity_corpus_with_threads` with an optional cohort schedule.
+The composed routes retain input, native and output reservations through
+physical worker join, including cancellation and failure. See
 [persistent entity workers](docs/native-entity-cohorts-int4.md#persistent-numerical-workers)
 for commands, receipt fields and the unrun actual-model fixture.
 
@@ -3705,7 +3712,8 @@ for commands, receipt fields and the unrun actual-model fixture.
 bounded raw-document NDJSON while keeping **one model resident across document
 groups**. The default schedule also retains one serial engine; an explicit
 numerical team reuses that engine across all epochs. Native cohorts allocate
-only their required windows and drain them between phases.
+only their required windows and drain them between phases, and can use the
+same fixed numerical team across every window and epoch.
 It requires `asupersync-runtime`, explicit
 source or snapshot selection, `--discover-entities`, and a fixed `--policy FILE`.
 Add `--chunked` to discover mentions across every admitted source chunk before

@@ -265,6 +265,62 @@ impl NlpEngine {
         })
     }
 
+    /// Combine independent discovery/pair windows with one fixed CPU team.
+    /// The team covers both phases and scalar fallbacks. State and all peak
+    /// reservations survive errors and cancellation until physical join.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_int4_entities_cohorts_with_threads(&self, model: &ResidentInt4,
+        prepared: PreparedInt4EntityCorpus, vocabulary: Arc<ExtractionVocabulary>,
+        native: NativeLimits, preparation_reserve_bytes: u64, graph_reserve_bytes: u64,
+        schedule: Int4EntitySchedule, kernel: PackedInt4Kernel, compute_threads: usize,
+        cancellation: CancellationToken) -> Result<HostedInt4TeamResult<Int4EntityCohortRun>, HostedError> {
+        dispatch::preflight_int4_team(self, native.run, compute_threads)?;
+        if !Arc::ptr_eq(self.resources(), model.resources()) { return Err(HostedError::ResourceDomain); }
+        constrained_int4::check_model(prepared.source_identity(), model.model_identity())
+            .map_err(|_| HostedError::ModelIdentity)?;
+        constrained_int4::check_model(prepared.resolution_identity(), model.model_identity())
+            .map_err(|_| HostedError::ModelIdentity)?;
+        let width = model.model_identity().group_width();
+        if prepared.group_width() != width { return Err(HostedError::ModelIdentity); }
+        requirements(prepared.config(), prepared.required_ner_context_tokens(), native,
+            preparation_reserve_bytes, graph_reserve_bytes, width)?;
+        let required = Int4EntityCohortHostRequirements::for_config(prepared.config(), native,
+            preparation_reserve_bytes, graph_reserve_bytes, schedule, width)?;
+        let rows = schedule.max_projection_rows().map_err(execution_error)?;
+        sum(&[required.total_bytes()?,
+            int4_chat_prefill_team_workspace_bytes(compute_threads, width, rows)?])?;
+        let input_bytes = sum(&[prepared.retained_input_bytes().map_err(execution_error)?, required.preparation_bytes,
+            prepared.input_encoding_workspace_bytes().map_err(execution_error)?])?;
+        let expected = Expected { width, documents: prepared.document_count(), chunks: prepared.chunk_count(),
+            ner_work: prepared.ner_reserved_work(), masks: prepared.reserved_mask_visits(),
+            max_model_work: prepared.config().max_model_work, chunked: prepared.config().chunks.is_some() };
+        let lease = self.resources().acquire_lease();
+        let input = allocate(Pending::reserve(&lease, MemoryClass::JobBuffers, input_bytes)?,
+            || Ok(Input { prepared: Some(prepared), vocabulary }))?;
+        let temporary = Pending::reserve(&lease, MemoryClass::JobBuffers, required.temporary_bytes)?;
+        let output = Pending::reserve(&lease, MemoryClass::JobBuffers, required.output_bytes)?;
+        let kv = Pending::reserve(&lease, MemoryClass::KvPages, required.kv_bytes)?.commit()?;
+        let scratch = Pending::reserve(&lease, MemoryClass::ActivationScratch, required.scratch_bytes)?.commit()?;
+        let state = (input, temporary, Some(output), kv, scratch, lease);
+        dispatch::run_int4_prefill_team_with_state_and_finalize(self, native.run, cancellation, model.clone(),
+            compute_threads, kernel, rows, state,
+            move |weights, state, control, team| {
+                let input = &mut state.0.value;
+                let prepared = input.prepared.take().ok_or(HostedError::CompletionMissing)?;
+                let result = prepared.execute_cohorts_with_executor(weights, &input.vocabulary,
+                    kernel, schedule, required.budget(native.context_tokens, preparation_reserve_bytes),
+                    control, Some(&mut *team)).map_err(execution_error)?;
+                check_cohort_result(&result, expected, schedule)?;
+                checkpoint(control)?;
+                Ok((result, team.stats().into()))
+            },
+            |(result, compute), state, control| {
+                checkpoint(control)?;
+                let result = allocate(state.2.take().ok_or(HostedError::CompletionMissing)?, || Ok(result))?;
+                Ok(HostedInt4TeamResult::new(GuardedOutput::new(result.value, result._memory), compute))
+            })
+    }
+
 }
 
 pub(super) fn requirements(config: &Int4EntityConfig, ner_context: usize, native: NativeLimits,
