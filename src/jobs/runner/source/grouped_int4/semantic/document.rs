@@ -108,7 +108,7 @@ impl From<Int4SourceDocumentBatchLimits> for GenerationWork {
     }
 }
 #[derive(Serialize)]
-struct ReviewRecipe {
+pub(super) struct ReviewRecipe {
     chunks: ChunkLimits,
     max_model_work: Int4Work,
     max_retained_result_bytes: u64,

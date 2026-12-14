@@ -1,10 +1,10 @@
-//! Authenticated retained complete-document summaries and fixed-question QA.
+//! Authenticated retained complete-document summaries and per-record or shared QA.
 #![cfg_attr(not(all(feature = "metadata-store", feature = "asupersync-runtime", target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64"))), allow(dead_code))]
 use super::*;
 use super::corpus::CorpusEncodingArgs;
 use crate::{
-    batch::source::grouped_int4::document::{Int4SourceDocumentBatchLimits, Int4SourceDocumentTask,
+    batch::source::grouped_int4::document::{Int4SourceDocumentBatchLimits,
         semantic::corpus::Int4SemanticSourceDocumentBatchLimits},
     candidate_cli::{batch::IO_BUFFER_BYTES, jobs::{self as job_cli, RunMode}},
     jobs::{JobLimits, population::PopulationReadLimits},
@@ -25,31 +25,33 @@ struct JobArgs {
     document: DocumentArgs,
     storage: StorageArgs,
     encoding: CorpusEncodingArgs,
+    questions: PopulationQuestionArgs,
 }
 
 pub(in crate::candidate_cli::int4) fn definitions() -> Vec<clap::Command> {
     super::definitions().into_iter().map(|base| {
         let answer = base.get_name() == "answer-semantic-map";
+        let base = if answer { PopulationQuestionArgs::definition(base) } else { base };
         let operation = |name: &'static str, about: &'static str| {
             StorageArgs::augment_args(CorpusEncodingArgs::augment_args(base.clone().name(name).about(about)
                 .long_about(concat!(
                     "Retain and resume whole-document source generation followed by full-original-source final-claim review. ",
-                    "Summaries preserve exact cited union or explicit flat/hierarchical synthesis. Answers require one fixed private --question FILE, --synthesize-answer, and optionally --hierarchical-answer. ",
+                    "Summaries preserve exact cited union or explicit flat/hierarchical synthesis. Answers require --synthesize-answer and optionally --hierarchical-answer. Omit --question to require an exact private task_args:{question} on every record; --question FILE instead selects one shared question and empty task_args. ",
                     "Every final claim is reviewed across the complete original source, including uncited evidence. The original generation and citations stay intact. A failed generation or review commits no partial item. ",
                     "Requires --store-results, existing protected --job-dir, exact --job-id and --key-file, immutable --limits, and original source/review policies. ",
-                    "Resume authenticates the COMPLETE original population, model/group, fixed private question, chunking, synthesis, hierarchy, review, encoding and lifetime budgets before repair or inference. Only pending records run. ",
+                    "Resume authenticates the COMPLETE original population, every original question, model/group, chunking, synthesis, hierarchy, review, encoding and lifetime budgets before repair or inference. Only pending records run. ",
                     "All five native axes and masks in JobLimits are exact lifetime ceilings. Every attempt spends its combined generation/review declaration; failed or interrupted attempts receive no refund. ",
                     "Source verification and summary reducer grants are funded for every JobLimits.max_attempts with checked arithmetic. Resume cannot renew that authority. ",
-                    "Supply the COMPLETE original {id,text,task_args?} NDJSON population, or explicitly retain input at start and resume with --use-retained-input. task_args must be absent, null or empty; per-record question/policy changes and flush controls refuse. ",
+                    "Supply the COMPLETE original {id,text,task_args?} NDJSON population, or explicitly retain input at start and resume with --use-retained-input. Per-record questions are required when no shared question file is selected; policy overrides and flush controls refuse. JobLimits.max_input_bytes_per_item must cover the declared source-plus-question bytes and each encoded NDJSON envelope. ",
                     "--input-encoding safe-bpe-v1 shares one actual per-document ledger across preparation, reconstruction, generation, synthesis and all reviews. --max-corpus-tokenizer-* grants one authenticated invocation ceiling, reserving each whole document allowance BEFORE preparation; rejected attempts never refund it. ",
                     "The full memory peak is admitted after bounded fixed policy/question and limits reads, before key, population or model IO. Source conversion and digest-pinned snapshots share the same native path. ",
                     "--compute-threads 2..64 reuses one admitted numerical team across all pending items and reviews. Physical width may change on resume without changing the recipe or renewing lifetime work. ",
                     "Stdout is bounded completion metadata only. --materialize publishes verified materialized.ndjson after every item commits. Failure after durable acknowledgement never implies rollback. ",
                     "Same-model review is an experimental uncalibrated diagnostic. No automatic acceptance or retry, selected rows, cohorts, prompt prefill, sampling, thinking or tools. Requires metadata-store and asupersync-runtime on Linux x86-64/AArch64."))
                 .after_help(job_cli::INPUT_RETENTION_HELP)
-                .after_long_help("Repeat every source/review/encoding declaration exactly on resume. The fixed private question is authenticated inside the keyed recipe. Whole-document compact tokenizer reservations start with the same declared bounded invocation allowance on resume; native work and attempts retain their original lifetime counters. semantic limits.max_output_bytes and JobLimits.max_result_bytes cover the complete generation plus all reviews.")
+                .after_long_help("Repeat every source/review/encoding declaration and --max-question-bytes exactly on resume. A shared private question is authenticated inside the keyed recipe; per-record questions are authenticated inside each original input. Both independent discovery and answer-verification pools fund every permitted durable attempt. Whole-document compact tokenizer reservations start with the same declared bounded invocation allowance on resume; native work and attempts retain their original lifetime counters. semantic limits.max_output_bytes and JobLimits.max_result_bytes cover the complete generation plus all reviews.")
                 .mut_arg("input", |arg| arg.help("COMPLETE original NDJSON population; omit with --use-retained-input; '-' reads stdin"))
-                .mut_arg("max_input_bytes", |arg| arg.help("Immutable complete-source ceiling; must equal JobLimits.max_input_bytes_per_item"))
+                .mut_arg("max_input_bytes", |arg| arg.help("Immutable complete-source ceiling; per-record QA also reserves --max-question-bytes within JobLimits.max_input_bytes_per_item"))
                 .mut_arg("max_checkpoints", |arg| arg.help("One cooperative invocation checkpoint allowance; authenticated work and attempts never renew"))))
         };
         let start = operation("start", "Create a retained population of complete reviewed documents");
@@ -63,15 +65,22 @@ pub(in crate::candidate_cli::int4) fn definitions() -> Vec<clap::Command> {
     }).collect()
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 struct JobExecutionLimits {
     document: source_map::MapLimits,
     source: Int4SourceDocumentBatchLimits,
+    question: Option<Int4QuestionDocumentBatchConfig>,
     work: Int4SemanticSourceDocumentBatchLimits,
     transport: PopulationReadLimits,
     io_reserve_bytes: u64,
     journal_reserve_bytes: u64,
     serialization_reserve_bytes: u64,
+}
+impl std::fmt::Debug for JobExecutionLimits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JobExecutionLimits").field("per_record_questions", &self.question.is_some())
+            .field("work", &self.work).finish_non_exhaustive()
+    }
 }
 impl JobArgs {
     fn validate(&self, args: &Int4Args) -> Result<source_map::MapLimits, Failure> {
@@ -84,7 +93,8 @@ impl JobArgs {
             || storage.journal_memory_mib == 0 || storage.serialization_memory_mib == 0 {
             return Err(Failure::usage("semantic_source_document_job_storage_options"));
         }
-        let document = self.document.validate(args)?;
+        let document = self.document.validate_population(args)?;
+        self.questions.validate(&self.document)?;
         for mib in [storage.journal_memory_mib, storage.serialization_memory_mib] {
             if mib.checked_mul(MIB).is_none_or(|bytes| bytes > document.common.memory_bytes) {
                 return Err(Failure::usage("semantic_source_document_job_memory_options"));
@@ -97,11 +107,16 @@ impl JobArgs {
     }
 
     fn lifetime_limits(&self, args: &Int4Args, document: source_map::MapLimits,
-        task: &Int4SourceDocumentTask, options: &Int4SourceSemanticOptions, job: JobLimits)
+        task: &PopulationTask, options: &Int4SourceSemanticOptions, job: JobLimits)
         -> Result<JobExecutionLimits, Failure> {
         job.validate().map_err(|_| Failure::usage("semantic_source_document_job_limits"))?;
         self.document.review_limits(args, document.common, options)?;
-        if job.max_input_bytes_per_item != args.max_input_bytes || job.max_id_bytes > 256
+        let input_fits = match task {
+            PopulationTask::Fixed(_) => job.max_input_bytes_per_item == args.max_input_bytes,
+            PopulationTask::PerRecord(config) => args.max_input_bytes.checked_add(config.max_question_bytes)
+                .is_some_and(|bytes| bytes <= job.max_input_bytes_per_item),
+        };
+        if !input_fits || job.max_id_bytes > 256
             || options.limits.max_output_bytes > job.max_result_bytes as u64 {
             return Err(Failure::usage("semantic_source_document_job_input_or_combined_result_limit"));
         }
@@ -119,13 +134,27 @@ impl JobArgs {
                 .ok_or_else(|| Failure::usage("semantic_source_document_job_reducer_lifetime"))?,
             max_keyphrase_scan_work: 0,
         };
-        crate::batch::source::grouped_int4::document::validate_limits(task,
-            self.document.document.source.budget(args, document.common), self.document.document.planning(args),
-            document.mapping, source).map_err(|_| Failure::usage("semantic_source_document_job_lifetime_work"))?;
+        let question = match task {
+            PopulationTask::Fixed(task) => {
+                crate::batch::source::grouped_int4::document::validate_limits(task,
+                    self.document.document.source.budget(args, document.common), self.document.document.planning(args),
+                    document.mapping, source).map_err(|_| Failure::usage("semantic_source_document_job_lifetime_work"))?;
+                None
+            }
+            PopulationTask::PerRecord(config) => {
+                let mut config = *config;
+                config.max_model_work = job.max_work.int4_model_work();
+                config.max_mask_visits = job.max_work.mask_node_visits;
+                config.max_map_verification = lifetime_grounding(config.mapping.verification, job.max_attempts)?;
+                config.max_verification = source.max_verification;
+                config.validate().map_err(|_| Failure::usage("semantic_source_document_job_lifetime_work"))?;
+                Some(config)
+            }
+        };
         let transport = PopulationReadLimits { max_stream_bytes: product(self.storage.max_stream_mib, MIB)?,
             max_lines: self.storage.max_input_lines };
         transport.validate().map_err(|_| Failure::usage("semantic_source_document_job_transport"))?;
-        Ok(JobExecutionLimits { document, source, work, transport,
+        Ok(JobExecutionLimits { document, source, question, work, transport,
             io_reserve_bytes: product(IO_BUFFER_BYTES as u64, 2)?,
             journal_reserve_bytes: product(self.storage.journal_memory_mib, MIB)?,
             serialization_reserve_bytes: product(self.storage.serialization_memory_mib, MIB)? })
@@ -152,7 +181,8 @@ impl JobCommand {
                 "semantic document job operation refused")),
         };
         let args = JobArgs { document: DocumentArgs::from_matches(kind, matches)?,
-            storage: StorageArgs::from_arg_matches(matches)?, encoding: CorpusEncodingArgs::from_arg_matches(matches)? };
+            storage: StorageArgs::from_arg_matches(matches)?, encoding: CorpusEncodingArgs::from_arg_matches(matches)?,
+            questions: PopulationQuestionArgs::from_matches(matches) };
         let mut common = Int4Args::from_arg_matches(matches)?;
         common.compute = compute::Args::from_matches(matches)?;
         common.input_encoding = input_encoding::InputEncodingArgs::from_matches(matches)?;

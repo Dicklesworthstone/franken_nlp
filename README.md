@@ -4558,12 +4558,15 @@ charged through physical join and checked publication. See the
 for the five modes, complete policy JSON, commands and resource contract.
 
 `source-int4 summarize-semantic-map-corpus` and
-`source-int4 answer-semantic-map-corpus --question FILE --synthesize-answer`
+`source-int4 answer-semantic-map-corpus --synthesize-answer`
 apply those same complete-document operations to ordered NDJSON with one
 resident model and optional persistent CPU team. Each record uses the fixed
-policy and, for QA, the same exact private question. Generation plus final
+policy. QA reads an exact private `task_args.question` on each record, or
+accepts `--question FILE` to share one question with empty task arguments.
+`--max-question-bytes` bounds the per-record mode before population IO.
+Generation plus final
 full-source review publishes as one combined result. Separate population
-native, mask, verification, reducer and tokenizer ceilings survive failures
+native, mask, discovery/answer verification, reducer and tokenizer ceilings survive failures
 and flushes; they default to one document's allowance. Require `run_complete`
 and exit zero for complete-population success. The guide describes the
 record format, cumulative `--max-run-*` flags and admission contract.
@@ -4571,9 +4574,12 @@ record format, cumulative `--max-run-*` flags and admission contract.
 The matching `summarize-semantic-map-job start|resume` and
 `answer-semantic-map-job start|resume` commands retain complete reviewed
 documents in the explicit authenticated job store. Resume binds the original
-population, fixed private question, generation/review policies and immutable
+population, every per-record question or shared private question,
+generation/review policies and immutable
 lifetime budgets; only pending records run. A failed review cannot commit a
-generation-only result. See the
+generation-only result. Per-record jobs admit the combined source and question
+capacity and the complete encoded input envelope; the native work journal and
+both verification pools preserve their lifetime ceilings across resume. See the
 [retained INT4 complete-document review guide](docs/int4-semantic-source-document-jobs.md)
 for input retention, metadata-only completion, materialization and embedding APIs.
 

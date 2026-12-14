@@ -3,6 +3,7 @@
 //! result; a failed review cannot commit the source result on its own.
 
 pub mod document;
+pub mod question_document;
 
 use std::sync::Arc;
 use serde::{Serialize, Serializer};

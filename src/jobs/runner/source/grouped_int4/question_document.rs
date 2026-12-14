@@ -67,7 +67,8 @@ struct SynthesisRecipe { max_evidence_passages: usize, max_evidence_bytes: usize
 #[derive(Serialize)]
 struct HierarchyScheduleRecipe { execution: &'static str, max_groups: usize, discovery_cohorts: bool }
 impl Int4QuestionDocumentJobRecipe {
-    fn new(compiler: &Int4QuestionDocumentBatchPlanner, limits: JobLimits) -> Result<Self, BatchFault> {
+    pub(in crate::jobs::runner::source::grouped_int4) fn new(compiler: &Int4QuestionDocumentBatchPlanner,
+        limits: JobLimits) -> Result<Self, BatchFault> {
         // Exhaustive projections force every new compiler option into the
         // authenticated recipe rather than silently widening resume authority.
         let Int4QuestionDocumentBatchConfig { options, budget, planning, mapping,

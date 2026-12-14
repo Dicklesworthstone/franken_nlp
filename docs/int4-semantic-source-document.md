@@ -318,8 +318,9 @@ record's exact private question does not renew any of these allowances.
 
 For authenticated retained populations, use the matching
 [`summarize-semantic-map-job` and `answer-semantic-map-job` commands](int4-semantic-source-document-jobs.md).
-They preserve the same complete combined result, authenticate the fixed
-question and review policy, and retain lifetime work across explicit resume.
+They preserve the same complete combined result, authenticate every per-record
+question or the explicit shared question plus review policy, and retain
+lifetime work across explicit resume.
 
 Existing single-context [summary/QA review](source-semantic.md) and
 [retained source-review jobs](source-semantic-jobs.md) keep their own evidence

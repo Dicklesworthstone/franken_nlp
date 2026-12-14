@@ -32,14 +32,23 @@ pub(super) fn command(answer: bool, operation: &str, snapshot: bool, extra: &[&s
     let Some(Int4JobCommand::SourceSemanticDocument(job)) = command.job else { panic!("wrong document job"); };
     (job, command.args)
 }
+pub(super) fn per_record_command(operation: &str, snapshot: bool, extra: &[&str])
+    -> (JobCommand, Int4Args) {
+    let mut words = argv(true, operation, snapshot, extra);
+    let position = words.iter().position(|word| word == "--question").unwrap();
+    words.drain(position..position + 2);
+    let command = parse(words).unwrap();
+    let Some(Int4JobCommand::SourceSemanticDocument(job)) = command.job else { panic!("wrong question job"); };
+    (job, command.args)
+}
 pub(super) fn fixture(mode: usize, threads: usize, compact: bool)
-    -> (JobCommand, Int4Args, source_map::MapLimits, Int4SourceSemanticOptions, Int4SourceDocumentTask) {
+    -> (JobCommand, Int4Args, source_map::MapLimits, Int4SourceSemanticOptions, PopulationTask) {
     let (document, args, mapping, options) = super::super::tests::fixture(mode, threads, compact);
     let (mut command, _) = command(mode >= 3, "start", false, &[]);
     command.args.document = document;
     let task = command.args.document.document.document_task(&args, mapping, None,
         (mode >= 3).then(|| "PRIVATE_FIXED_QUESTION: what did the original source say?".to_owned()), 0).unwrap();
-    (command, args, mapping, options, task)
+    (command, args, mapping, options, PopulationTask::Fixed(task))
 }
 pub(super) fn lifetime(args: &Int4Args, mapping: source_map::MapLimits,
     options: &Int4SourceSemanticOptions) -> JobLimits {
@@ -168,6 +177,86 @@ fn auxiliary_lifetime_arithmetic_refuses_overflow_without_renewable_allowances()
             "semantic_source_document_job_grounding_lifetime");
     }
     assert!(lifetime_grounding(GroundingBudget::default(), 0).is_err());
+}
+
+#[test]
+fn per_record_question_jobs_keep_exact_input_mode_on_start_resume_and_snapshot_routes() {
+    for operation in ["start", "resume"] { for snapshot in [false, true] {
+        let flags = ["--max-question-bytes", "128", "--hierarchical-answer",
+            "--input-encoding", "safe-bpe-v1", "--compute-threads", "4", "--materialize",
+            if operation == "start" { "--spool-input" } else { "--use-retained-input" },
+            "--max-retained-input-mib", "32"];
+        let (job, args) = per_record_command(operation, snapshot, &flags);
+        job.args.storage.input_retention.validate(job.mode, &args.input).unwrap();
+        let limits = job.args.validate(&args).unwrap();
+        assert!(job.args.document.document.question_path().is_none());
+        assert_eq!(job.args.questions.max_question_bytes, Some(128));
+        assert_eq!(job.mode.name(), operation);
+        assert!(limits.question_hierarchy.is_some() && limits.encoding.is_some());
+        assert_eq!(limits.common.compute.threads, 4);
+        assert_eq!(limits.common.snapshot_pin.is_some(), snapshot);
+        assert!(job.args.storage.store_results && job.args.storage.materialize);
+    } }
+    assert!(parse(argv(true, "start", false, &["--max-question-bytes", "128"])).is_err(),
+        "shared-file and per-record question declarations must conflict");
+    assert!(parse(argv(false, "start", false, &["--max-question-bytes", "128"])).is_err(),
+        "summaries cannot silently accept a question declaration");
+}
+
+#[cfg(feature = "asupersync-runtime")]
+pub(super) fn per_record_fixture(hierarchy: bool, compact: bool, threads: usize)
+    -> (JobCommand, Int4Args, source_map::MapLimits, Int4SourceSemanticOptions, PopulationTask, JobLimits) {
+    let (_, _, _, options) = super::super::tests::fixture(if hierarchy { 4 } else { 3 }, threads, compact);
+    let thread_text = threads.to_string();
+    let mut flags = vec!["--max-question-bytes", "128", "--compute-threads", &thread_text];
+    if hierarchy { flags.push("--hierarchical-answer"); }
+    if compact { flags.extend(["--input-encoding", "safe-bpe-v1"]); }
+    let (command, args) = per_record_command("start", false, &flags);
+    let mapping = command.args.validate(&args).unwrap();
+    let config = command.args.document.document.question_config(&args, mapping, None,
+        command.args.questions.capacity(&options).unwrap()).unwrap();
+    let mut job = lifetime(&args, mapping, &options);
+    job.max_input_bytes_per_item = args.max_input_bytes + config.max_question_bytes;
+    (command, args, mapping, options, PopulationTask::PerRecord(config), job)
+}
+
+#[cfg(feature = "asupersync-runtime")]
+#[test]
+fn question_jobs_admit_both_private_inputs_and_fund_both_verification_pools_for_every_attempt() {
+    for hierarchy in [false, true] { for compact in [false, true] {
+        let (command, args, mapping, options, task, job) = per_record_fixture(hierarchy, compact, 4);
+        let first = command.args.lifetime_limits(&args, mapping, &task, &options, job).unwrap();
+        let config = first.question.unwrap();
+        assert_eq!(config.max_question_bytes, 128);
+        assert_eq!(config.max_model_work, job.max_work.int4_model_work());
+        assert_eq!(config.max_mask_visits, job.max_work.mask_node_visits);
+        assert_eq!(config.max_map_verification,
+            lifetime_grounding(config.mapping.verification, job.max_attempts).unwrap());
+        assert_eq!(config.max_verification, lifetime_grounding(config.verification, job.max_attempts).unwrap());
+        assert_eq!(first.work.max_encoding_work, mapping.encoding.map(|settings| settings.complete));
+        let mut short = job; short.max_input_bytes_per_item -= 1;
+        assert_eq!(command.args.lifetime_limits(&args, mapping, &task, &options, short).unwrap_err().code,
+            "semantic_source_document_job_input_or_combined_result_limit");
+        let mut larger = job; larger.max_items = 100_000; larger.max_attempts *= 2;
+        let second = command.args.lifetime_limits(&args, mapping, &task, &options, larger).unwrap();
+        let next = second.question.unwrap();
+        assert_eq!(next.max_map_verification.max_fields, config.max_map_verification.max_fields * 2);
+        assert_eq!(next.max_map_verification.max_matches, config.max_map_verification.max_matches * 2);
+        assert_eq!(next.max_map_verification.max_scan_steps, config.max_map_verification.max_scan_steps * 2);
+        assert_eq!(next.max_verification.max_fields, config.max_verification.max_fields * 2);
+        assert_eq!(next.max_model_work, config.max_model_work);
+        assert_eq!(next.max_mask_visits, config.max_mask_visits);
+        assert_eq!(second.work.max_encoding_work, first.work.max_encoding_work);
+    } }
+}
+
+#[test]
+fn invalid_per_record_question_capacity_refuses_before_key_population_or_output_io() {
+    for capacity in ["0", "16385"] {
+        let (command, args) = per_record_command("start", false, &["--max-question-bytes", capacity]);
+        let failure = command.execute_owned(args, NoRead, &mut NoWrite).unwrap_err();
+        assert_eq!(failure.exit, ErrorCode::Usage);
+    }
 }
 
 #[test]

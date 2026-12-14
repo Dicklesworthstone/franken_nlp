@@ -41,6 +41,7 @@ pub use grouped_int4::{int4_question_document_job_requirements,
     Int4SourceSemanticJobRequirements, int4_source_semantic_job_requirements,
     int4_source_semantic_job_requirements_with_prefill,
     Int4SemanticSourceDocumentJobRequirements, int4_semantic_source_document_job_requirements,
+    int4_semantic_question_document_job_requirements,
     SampledSentimentJobRequirements, int4_sampled_sentiment_job_requirements,
     SampledSentimentDocumentJobRequirements, int4_sampled_sentiment_document_job_requirements};
 pub use grouped_int4::{Int4HostError, Int4LoadLimits, Int4LoadRequirements, Int4ExtractionMapConfig, Int4ObjectExtractionMapConfig,

@@ -5,7 +5,8 @@
 mod jobs;
 #[cfg(all(feature = "metadata-store", target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")))]
-pub use jobs::{Int4SemanticSourceDocumentJobRequirements, int4_semantic_source_document_job_requirements};
+pub use jobs::{Int4SemanticSourceDocumentJobRequirements, int4_semantic_source_document_job_requirements,
+    int4_semantic_question_document_job_requirements};
 use super::*;
 use crate::{
     batch::source::grouped_int4::document::{

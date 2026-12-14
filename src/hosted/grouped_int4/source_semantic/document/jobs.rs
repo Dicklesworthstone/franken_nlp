@@ -5,18 +5,25 @@ use super::*;
 use std::io::BufRead;
 use crate::{
     batch::{BatchCode, BatchItemFailure,
-        source::grouped_int4::document::{Int4SourceDocumentBatchLimits, validate_limits,
+        source::grouped_int4::{question::{Int4QuestionDocumentBatchConfig,
+            semantic::Int4SemanticQuestionDocumentBatchPlanner},
+        document::{Int4SourceDocumentBatchLimits, validate_limits,
             semantic::corpus::{Int4SemanticSourceDocumentBatchLimits,
                 Int4SemanticSourceDocumentBatchPlanner, Int4SemanticSourceDocumentAdmission,
-                Int4SemanticSourceDocumentBatchAdmission, original_capacity_bound}}},
+                Int4SemanticSourceDocumentBatchAdmission, original_capacity_bound}}}},
     hosted::corpus::jobs::{HostedJobError, JobHostLimits, SourceJobRequest,
         Population, read_population, run_population},
     jobs::{JobInputMemory, JobLimits, JobProgress, population::JobPopulation,
-        runner::{JobRunError, source::grouped_int4::semantic::document::{
+        runner::{JobRunError, source::grouped_int4::semantic::{document::{
             self as durable, Int4SemanticSourceDocumentJobPlanner,
             Int4SemanticSourceDocumentJobProcessor, Int4SemanticSourceDocumentJobRecipe,
-            INT4_SEMANTIC_SOURCE_DOCUMENT_JOB_RECIPE_BYTES}}},
+            INT4_SEMANTIC_SOURCE_DOCUMENT_JOB_RECIPE_BYTES}, question_document::{
+            self as question_durable, Int4SemanticQuestionDocumentJobPlanner,
+            Int4SemanticQuestionDocumentJobProcessor, Int4SemanticQuestionDocumentJobRecipe,
+            INT4_SEMANTIC_QUESTION_DOCUMENT_JOB_RECIPE_BYTES}}}},
 };
+mod question;
+pub use question::int4_semantic_question_document_job_requirements;
 
 /// One complete generation/review frontier plus independent storage owners.
 /// Preparation is included in input_bytes. Resident model memory and runtime
@@ -93,9 +100,54 @@ fn planner_requirements(planner: &Int4SemanticSourceDocumentBatchPlanner, limits
 /// Real compilers, current original/prepared input and vocabulary precede
 /// their claims in drop order. Every complete output clones the same owner
 /// through serialization, spool sync and journal acknowledgement.
+enum DocumentFactory {
+    Fixed(Int4SemanticSourceDocumentJobPlanner),
+    Question(Int4SemanticQuestionDocumentJobPlanner),
+}
+impl DocumentFactory {
+    fn check_job_limits(&self, limits: JobLimits) -> Result<(), crate::batch::BatchFault> { match self {
+        Self::Fixed(p) => p.check_job_limits(limits), Self::Question(p) => p.check_job_limits(limits),
+    } }
+    fn execution_identity(&self) -> &ExecutionIdentity { match self {
+        Self::Fixed(p) => p.execution_identity(), Self::Question(p) => p.execution_identity(),
+    } }
+    fn judge_identity(&self) -> &ExecutionIdentity { match self {
+        Self::Fixed(p) => p.judge_identity(), Self::Question(p) => p.judge_identity(),
+    } }
+    fn group_width(&self) -> usize { match self {
+        Self::Fixed(p) => p.batch_planner().factory().group_width(),
+        Self::Question(p) => p.batch_planner().group_width(),
+    } }
+    fn requirements(&self, limits: JobHostLimits, job: JobLimits, input: JobInputMemory,
+        reserve: u64, threads: Option<usize>) -> Result<Int4SemanticSourceDocumentJobRequirements, HostedJobError> {
+        match self {
+            Self::Fixed(p) => planner_requirements(p.batch_planner(), limits, job, input, reserve, threads),
+            Self::Question(p) => question::planner_requirements(p.batch_planner(), limits, job, input, reserve, threads),
+        }
+    }
+    fn retain_policy(&self) -> DocumentPolicy { match self {
+        Self::Fixed(p) => DocumentPolicy::Fixed { planner: p.retain_compiler(), _recipe: p.retain_recipe() },
+        Self::Question(p) => DocumentPolicy::Question { planner: p.retain_compiler(), _recipe: p.retain_recipe() },
+    } }
+}
+enum DocumentPolicy {
+    Fixed { planner: Arc<Int4SemanticSourceDocumentBatchPlanner>, _recipe: Arc<Int4SemanticSourceDocumentJobRecipe> },
+    Question { planner: Arc<Int4SemanticQuestionDocumentBatchPlanner>, _recipe: Arc<Int4SemanticQuestionDocumentJobRecipe> },
+}
+impl DocumentPolicy {
+    fn owns_factory(&self, factory: &DocumentFactory) -> bool { match (self, factory) {
+        (Self::Fixed { planner, .. }, DocumentFactory::Fixed(p)) => std::ptr::eq(planner.as_ref(), p.batch_planner()),
+        (Self::Question { planner, .. }, DocumentFactory::Question(p)) => std::ptr::eq(planner.as_ref(), p.batch_planner()),
+        _ => false,
+    } }
+    fn check_request(&self, required: Int4SemanticSourceDocumentJobRequirements, job: JobLimits,
+        request: &Int4SemanticSourceDocumentAdmission<'_>) -> Result<(), BatchItemFailure> { match self {
+        Self::Fixed { planner, .. } => check_request(planner, required, job, request),
+        Self::Question { planner, .. } => question::check_request(planner, required, job, request),
+    } }
+}
 struct Assets {
-    planner: Arc<Int4SemanticSourceDocumentBatchPlanner>,
-    _recipe: Arc<Int4SemanticSourceDocumentJobRecipe>,
+    policy: DocumentPolicy,
     vocabulary: Arc<ExtractionVocabulary>,
     _input: CommittedMemory,
     _kv: CommittedMemory,
@@ -104,7 +156,7 @@ struct Assets {
     _lease: EngineLease,
 }
 struct DocumentJob<R> {
-    factory: Option<Int4SemanticSourceDocumentJobPlanner>,
+    factory: Option<DocumentFactory>,
     request: Option<SourceJobRequest>,
     population: Option<JobPopulation>,
     reader: R,
@@ -125,7 +177,7 @@ impl NlpEngine {
         kernel: PackedInt4Kernel, reader: R, cancellation: CancellationToken)
         -> Result<JobProgress, HostedJobError>
     where R: BufRead + Send + 'static {
-        self.run_int4_semantic_source_document_job(model, factory, vocabulary, request, limits,
+        self.run_int4_semantic_source_document_job(model, DocumentFactory::Fixed(factory), vocabulary, request, limits,
             reduction_reserve_bytes, kernel, None, reader, cancellation)
     }
 
@@ -140,13 +192,41 @@ impl NlpEngine {
         kernel: PackedInt4Kernel, compute_threads: usize, reader: R, cancellation: CancellationToken)
         -> Result<JobProgress, HostedJobError>
     where R: BufRead + Send + 'static {
-        self.run_int4_semantic_source_document_job(model, factory, vocabulary, request, limits,
+        self.run_int4_semantic_source_document_job(model, DocumentFactory::Fixed(factory), vocabulary, request, limits,
+            reduction_reserve_bytes, kernel, Some(compute_threads), reader, cancellation)
+    }
+
+    /// Start or resume complete source/question pairs. Each original private
+    /// question is authenticated with its input envelope; a stored success
+    /// includes its answer and the review against that entire original source.
+    #[allow(clippy::too_many_arguments)]
+    pub fn job_int4_semantic_question_documents<R>(&self, model: &ResidentInt4,
+        factory: Int4SemanticQuestionDocumentJobPlanner, vocabulary: Arc<ExtractionVocabulary>,
+        request: SourceJobRequest, limits: JobHostLimits, reduction_reserve_bytes: u64,
+        kernel: PackedInt4Kernel, reader: R, cancellation: CancellationToken)
+        -> Result<JobProgress, HostedJobError>
+    where R: BufRead + Send + 'static {
+        self.run_int4_semantic_source_document_job(model, DocumentFactory::Question(factory), vocabulary, request, limits,
+            reduction_reserve_bytes, kernel, None, reader, cancellation)
+    }
+
+    /// Keep one numerical team through every pending source/question pair,
+    /// its synthesis levels, complete-source review and durable acknowledgement.
+    /// Original input, recipe and claims survive physical worker join.
+    #[allow(clippy::too_many_arguments)]
+    pub fn job_int4_semantic_question_documents_with_threads<R>(&self, model: &ResidentInt4,
+        factory: Int4SemanticQuestionDocumentJobPlanner, vocabulary: Arc<ExtractionVocabulary>,
+        request: SourceJobRequest, limits: JobHostLimits, reduction_reserve_bytes: u64,
+        kernel: PackedInt4Kernel, compute_threads: usize, reader: R, cancellation: CancellationToken)
+        -> Result<JobProgress, HostedJobError>
+    where R: BufRead + Send + 'static {
+        self.run_int4_semantic_source_document_job(model, DocumentFactory::Question(factory), vocabulary, request, limits,
             reduction_reserve_bytes, kernel, Some(compute_threads), reader, cancellation)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn run_int4_semantic_source_document_job<R>(&self, model: &ResidentInt4,
-        factory: Int4SemanticSourceDocumentJobPlanner, vocabulary: Arc<ExtractionVocabulary>,
+        factory: DocumentFactory, vocabulary: Arc<ExtractionVocabulary>,
         request: SourceJobRequest, limits: JobHostLimits, reduction_reserve_bytes: u64,
         kernel: PackedInt4Kernel, threads: Option<usize>, reader: R, cancellation: CancellationToken)
         -> Result<JobProgress, HostedJobError>
@@ -162,17 +242,17 @@ impl NlpEngine {
             constrained_int4::check_profile(identity, model.model_identity().group_width())
                 .map_err(|_| HostedError::ModelIdentity)?;
         }
-        if factory.batch_planner().factory().group_width() != model.model_identity().group_width() {
+        if factory.group_width() != model.model_identity().group_width() {
             return Err(HostedError::ModelIdentity.into());
         }
-        let required = planner_requirements(factory.batch_planner(), limits, request.limits,
+        let required = factory.requirements(limits, request.limits,
             request.mode.input_memory(), reduction_reserve_bytes, threads)?;
         let lease = self.resources().acquire_lease();
         let input = Pending::reserve(&lease, MemoryClass::JobBuffers, required.input_bytes)?;
         let kv = Pending::reserve(&lease, MemoryClass::KvPages, required.native.kv_bytes)?;
         let scratch = Pending::reserve(&lease, MemoryClass::ActivationScratch, required.workspace_bytes)?;
         let output = Pending::reserve(&lease, MemoryClass::JobBuffers, required.output_reservation_bytes)?;
-        let assets = Arc::new(Assets { planner: factory.retain_compiler(), _recipe: factory.retain_recipe(), vocabulary,
+        let assets = Arc::new(Assets { policy: factory.retain_policy(), vocabulary,
             _input: input.commit()?, _kv: kv.commit()?, _scratch: scratch.commit()?,
             _output: output.commit()?, _lease: lease });
         let execution = DocumentJob { factory: Some(factory), request: Some(request), population: None,
@@ -199,7 +279,7 @@ impl<R: BufRead> DocumentJob<R> {
         let factory = self.factory.take().ok_or(HostedError::CompletionMissing)?;
         let request = self.request.take().ok_or(HostedError::CompletionMissing)?;
         factory.check_job_limits(request.limits).map_err(HostedError::BatchSetup)?;
-        if !std::ptr::eq(factory.batch_planner(), self.assets.planner.as_ref()) {
+        if !self.assets.policy.owns_factory(&factory) {
             return Err(HostedError::Limits("INT4 semantic document job actual compiler"));
         }
         let population = match read_population(&mut self.reader, &request, self.limits.transport, control) {
@@ -217,9 +297,18 @@ impl<R: BufRead> DocumentJob<R> {
         if let Some(team) = projection { engine = engine.with_projection_executor(team).map_err(native_error)?; }
         let admission = Admission { model: weights.identity(), assets: Arc::clone(&self.assets),
             required, job: request.limits };
-        let processor = Int4SemanticSourceDocumentJobProcessor::new(factory, &mut engine,
-            &self.assets.vocabulary, admission).map_err(HostedError::BatchSetup)?;
-        let result = run_population(request, &population, processor, control);
+        let result = match factory {
+            DocumentFactory::Fixed(factory) => {
+                let processor = Int4SemanticSourceDocumentJobProcessor::new(factory, &mut engine,
+                    &self.assets.vocabulary, admission).map_err(HostedError::BatchSetup)?;
+                run_population(request, &population, processor, control)
+            }
+            DocumentFactory::Question(factory) => {
+                let processor = Int4SemanticQuestionDocumentJobProcessor::new(factory, &mut engine,
+                    &self.assets.vocabulary, admission).map_err(HostedError::BatchSetup)?;
+                run_population(request, &population, processor, control)
+            }
+        };
         checkpoint(control)?;
         Ok(result)
     }
@@ -235,14 +324,12 @@ impl Int4SemanticSourceDocumentBatchAdmission for Admission<'_> {
     type Guard = Arc<Assets>;
     fn admit(&mut self, request: Int4SemanticSourceDocumentAdmission<'_>)
         -> Result<(Vec<ExecutionIdentity>, Self::Guard), BatchItemFailure> {
-        let planner = &self.assets.planner;
-        planner.verify_prepared(request.prepared)?;
+        self.assets.policy.check_request(self.required, self.job, &request)?;
         for identity in request.prepared.execution_identities().iter()
             .chain(std::iter::once(request.prepared.judge_identity())) {
             constrained_int4::check_model(identity, self.model)
                 .map_err(|_| BatchItemFailure::fatal(BatchCode::Admission))?;
         }
-        check_request(planner, self.required, self.job, &request)?;
         let mut identities = Vec::new();
         identities.try_reserve_exact(request.prepared.execution_identities().len())
             .map_err(|_| BatchItemFailure::fatal(BatchCode::Allocation))?;
