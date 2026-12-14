@@ -66,6 +66,7 @@ pub use grouped_int4::{Int4HostError, Int4LoadLimits, Int4LoadRequirements, Int4
     Int4SemanticSourceDocumentHostLimits, Int4SemanticSourceDocumentRequirements,
     int4_semantic_source_document_requirements,
     int4_source_semantic_document_corpus_requirements,
+    int4_semantic_question_document_requirements, int4_semantic_question_document_corpus_requirements,
     Int4SourceSemanticCorpusConfig, Int4SourceSemanticCorpusRequirements,
     int4_source_semantic_corpus_requirements, int4_source_semantic_corpus_requirements_with_prefill,
     Int4ScoredCohortHostLimits, Int4ScoredCohortBatchResult,

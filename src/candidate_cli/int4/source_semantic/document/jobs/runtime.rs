@@ -1,6 +1,6 @@
 //! Admit the exact retained source/review job before private population IO.
 use super::*;
-use super::super::{population::FixedPolicy, runtime as document_runtime};
+use super::super::{population::{PopulationPolicy, PopulationPlanner}, runtime as document_runtime};
 use std::time::{Duration, Instant};
 use crate::{
     MemoryClass, NlpEngine,
@@ -34,10 +34,11 @@ pub(super) fn execute<R: Read + Send + 'static>(mode: RunMode, args: Int4Args,
         job_cli::REPORT_BYTES as u64 * 2, IO_BUFFER_BYTES as u64 * 2])?;
     let _preparation = lease.reserve(MemoryClass::JobBuffers, caller_bytes)
         .map_err(|_| CandidateError::Memory)?.commit().map_err(|_| CandidateError::Memory)?;
-    let fixed = FixedPolicy::read(&args, &job.document, admitted, &remaining)?;
+    let fixed = PopulationPolicy::read(&args, &job.document, PopulationQuestionArgs::default(), admitted, &remaining)?;
     let lifetime = job_cli::parse_limits(&document_runtime::read_local(&job.storage.limits_file,
         job_cli::LIMIT_BYTES, &remaining)?).map_err(storage_failure)?;
-    let limits = job.lifetime_limits(&args, fixed.limits, &fixed.task, &fixed.options, lifetime)?;
+    let PopulationTask::Fixed(task) = &fixed.task else { return Err(CandidateError::Arguments.into()); };
+    let limits = job.lifetime_limits(&args, fixed.limits, task, &fixed.options, lifetime)?;
     let quote = requirements(&args, &job, &fixed, limits, lifetime, remaining()?)?;
     let limits = admit_memory(&args, limits, quote, caller_bytes)?;
     let common = limits.document.common;
@@ -49,7 +50,8 @@ pub(super) fn execute<R: Read + Send + 'static>(mode: RunMode, args: Int4Args,
     let cancellation = CancellationToken::default();
     let model = crate::candidate_cli::int4::runtime::load_model_with_failure(&engine, &args, common,
         remaining()?, cancellation.clone(), host_error)?;
-    let (planner, vocabulary) = fixed.into_planner(&model, limits.source, limits.work)?;
+    let (planner, vocabulary) = fixed.into_planner(&model, limits.source, limits.work, None)?;
+    let PopulationPlanner::Fixed(planner) = planner else { return Err(CandidateError::Identity.into()); };
     let source = planner.factory();
     let actual = int4_semantic_source_document_job_requirements(source.group_width(), source.task(),
         source.task_budget(), source.planning_limits(), source.document_limits(), source.run_limits(),
@@ -120,9 +122,10 @@ fn host_limits(args: &Int4Args, limits: JobExecutionLimits, remaining: Duration)
         io_reserve_bytes: limits.io_reserve_bytes, journal_reserve_bytes: limits.journal_reserve_bytes,
         serialization_reserve_bytes: limits.serialization_reserve_bytes }
 }
-fn requirements(args: &Int4Args, command: &JobArgs, fixed: &FixedPolicy, limits: JobExecutionLimits,
+fn requirements(args: &Int4Args, command: &JobArgs, fixed: &PopulationPolicy, limits: JobExecutionLimits,
     job: JobLimits, remaining: Duration) -> Result<Int4SemanticSourceDocumentJobRequirements, Failure> {
-    int4_semantic_source_document_job_requirements(args.group_width, &fixed.task, fixed.budget,
+    let PopulationTask::Fixed(task) = &fixed.task else { return Err(CandidateError::Arguments.into()); };
+    int4_semantic_source_document_job_requirements(args.group_width, task, fixed.budget,
         fixed.planning, fixed.limits.mapping, limits.source, &fixed.options, judge_limits(&fixed.options),
         fixed.review, &fixed.encoding, fixed.encoding_limits, limits.work, host_limits(args, limits, remaining), job,
         command.storage.input_retention.input_memory().map_err(storage_failure)?, fixed.limits.reduction_reserve_bytes,

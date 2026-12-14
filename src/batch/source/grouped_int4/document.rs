@@ -119,8 +119,20 @@ impl Int4SourceDocumentBatchPlanner {
     fn configured(planner: Arc<SourceTaskPlanner>, identity: ExecutionIdentity, group_width: usize,
         task: Int4SourceDocumentTask, budget: TaskBudget, planning: SourcePlanningLimits,
         mapping: Int4SourceMapLimits, run_limits: Int4SourceDocumentBatchLimits) -> Result<Self, BatchFault> {
-        validate_limits(&task, budget, planning, mapping, run_limits)?;
         super::check_configuration(&planner, &identity, budget, planning, None, group_width)?;
+        Self::configured_document_encoding(planner, identity, group_width, task, budget, planning, mapping, run_limits)
+    }
+    /// Derive one immutable question-bound factory from an already admitted
+    /// native question policy. The population processor, not this per-record
+    /// factory, owns the nonrenewable invocation counters.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::batch::source::grouped_int4) fn configured_document_encoding(
+        planner: Arc<SourceTaskPlanner>, identity: ExecutionIdentity, group_width: usize,
+        task: Int4SourceDocumentTask, budget: TaskBudget, planning: SourcePlanningLimits,
+        mapping: Int4SourceMapLimits, run_limits: Int4SourceDocumentBatchLimits) -> Result<Self, BatchFault> {
+        validate_limits(&task, budget, planning, mapping, run_limits)?;
+        super::check_configuration_with_document_encoding(&planner, &identity, budget, planning, None, group_width)?;
+        planner.map_document_encoding_workspace_bytes().map_err(|_| BatchCode::InvalidLimits)?;
         if identity.task_spec != task.kind().spec().identity() {
             return Err(BatchCode::Admission.into());
         }

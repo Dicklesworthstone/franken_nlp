@@ -1,8 +1,8 @@
-//! Complete-document summary and fixed-question QA populations with final review.
+//! Complete-document summaries and exact per-record or shared QA with final review.
 use super::*;
 use crate::{
     batch::{BatchLimits as TransportLimits, BatchWork,
-        source::grouped_int4::document::{Int4SourceDocumentBatchLimits, Int4SourceDocumentTask,
+        source::grouped_int4::document::{Int4SourceDocumentBatchLimits,
             semantic::corpus::Int4SemanticSourceDocumentBatchLimits}},
     candidate_cli::batch::{FRAME_ALLOWANCE, IO_BUFFER_BYTES},
     native_engine::{portable_int8::ProjectionWork, strict_int4::Int4Work},
@@ -22,6 +22,7 @@ pub(in crate::candidate_cli::int4) struct CorpusArgs {
     document: DocumentArgs,
     stream: StreamArgs,
     encoding: CorpusEncodingArgs,
+    questions: PopulationQuestionArgs,
 }
 #[derive(Args, Clone, Copy, Debug, Eq, PartialEq)]
 struct StreamArgs {
@@ -43,6 +44,10 @@ struct StreamArgs {
     #[arg(long)] max_run_source_fields: Option<usize>,
     #[arg(long)] max_run_source_evidence_spans: Option<usize>,
     #[arg(long)] max_run_source_scan_steps: Option<u64>,
+    /// Per-record QA discovery verification, independently of final citation lifting.
+    #[arg(long)] max_run_map_fields: Option<usize>,
+    #[arg(long)] max_run_map_evidence_spans: Option<usize>,
+    #[arg(long)] max_run_map_scan_steps: Option<u64>,
     /// Exact summary reduction across all attempts; defaults to ONE document.
     #[arg(long)] max_run_summary_scan_steps: Option<u64>,
 }
@@ -85,45 +90,54 @@ impl CorpusEncodingArgs {
 pub(in crate::candidate_cli::int4) fn definitions() -> Vec<clap::Command> {
     super::definitions().into_iter().map(|command| {
         let answer = command.get_name() == "answer-semantic-map";
-        CorpusEncodingArgs::augment_args(StreamArgs::augment_args(command
+        let command = CorpusEncodingArgs::augment_args(StreamArgs::augment_args(command
             .name(if answer { "answer-semantic-map-corpus" } else { "summarize-semantic-map-corpus" })
             .about("Generate and review complete documents using one resident INT4 model")
             .long_about(concat!(
-                "Process strict ordered {id,text,task_args?} NDJSON. Each text is the COMPLETE original document; task_args is absent, null or empty. ",
-                "Fixed generation and review policies apply to every record. Answer requires one exact --question FILE shared by the population and explicit --synthesize-answer. ",
+                "Process strict ordered {id,text,task_args?} NDJSON. Each text is the COMPLETE original document. Summaries accept absent, null or empty task_args. ",
+                "Answers require explicit --synthesize-answer. Omit --question to require each record's exact private task_args:{question}; --question FILE instead fixes one shared question and requires absent, null or empty task_args. No per-record options or budgets are accepted. ",
                 "Summaries preserve the exact cited union or explicit flat/hierarchical synthesis. Answers support flat/hierarchical synthesis. Only final claims are reviewed, against EVERY original-source chunk including uncited evidence. ",
                 "The original generation and citations remain intact beside uncalibrated same-model-correlated diagnostics. A failed generation or review never publishes a partial combined record. ",
-                "Five --max-run-* native ceilings independently bound generation plus review across the population. Masks, source/synthesis verification and reducer scans have separate cumulative caps. All default to ONE complete document; raising --max-requests grants no extra work. ",
+                "Five --max-run-* native ceilings independently bound generation plus review across the population. Masks, source/synthesis verification and reducer scans have separate cumulative caps. Per-record QA also has independent --max-run-map-* discovery verification caps. All default to ONE complete document; raising --max-requests grants no extra work. ",
                 "Exact {\"flush\":true} controls reset duplicate-ID epochs only. Work, tokenizer grants, checkpoints and the deadline never renew. ",
                 "--compute-threads N retains one admitted numerical team across all documents and every generation/review pass. Source conversion and independently pinned snapshots share the route. ",
                 "The complete memory peak is admitted after bounded fixed policy/question reads and before population or model IO. Earlier complete records remain valid after later failure. Require run_complete AND exit 0; the final footer follows physical worker join."))
-            .mut_arg("input", |arg| arg.help("Complete-document NDJSON file or '-'; task_args must be absent, null or empty"))
+            .mut_arg("input", |arg| arg.help("Complete-document NDJSON file or '-'; without --question each answer record requires task_args:{question}"))
             .mut_arg("max_checkpoints", |arg| arg.help("One nonrenewable checkpoint allowance for the entire population"))
             .after_long_help(concat!(
                 "--input-encoding safe-bpe-v1 keeps one actual tokenizer ledger per complete document, across probes, generation, hierarchy and final full-source reviews. ",
                 "--max-corpus-tokenizer-* separately reserves the entire document allowance BEFORE each preparation attempt; failed attempts and flushes never refund it. These caps default to ONE document. Byte fallback refuses tokenizer-only flags. ",
-                "Per-record question/options overrides, selected rows, prompt prefill, native cohorts, sampling, thinking, tools and repair retries are unavailable. Blocking IO observes the end-to-end deadline cooperatively."))))
+                "Per-record options overrides, selected rows, prompt prefill, native cohorts, sampling, thinking, tools and repair retries are unavailable. Blocking IO observes the end-to-end deadline cooperatively."))));
+        if answer { PopulationQuestionArgs::definition(command) } else { command }
     }).collect()
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 struct CorpusLimits {
     document: source_map::MapLimits,
-    review: Int4FaithfulnessMapLimits,
     source: Int4SourceDocumentBatchLimits,
+    question: Option<Int4QuestionDocumentBatchConfig>,
     work: Int4SemanticSourceDocumentBatchLimits,
     transport: TransportLimits,
     io_bytes: u64,
     output_bytes: u64,
 }
+impl std::fmt::Debug for CorpusLimits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CorpusLimits").field("per_record_questions", &self.question.is_some())
+            .field("work", &self.work).finish_non_exhaustive()
+    }
+}
 impl CorpusArgs {
     pub(in crate::candidate_cli::int4) fn from_matches(kind: Kind, matches: &clap::ArgMatches)
         -> Result<Self, clap::Error> {
         Ok(Self { document: DocumentArgs::from_matches(kind, matches)?,
-            stream: StreamArgs::from_arg_matches(matches)?, encoding: CorpusEncodingArgs::from_arg_matches(matches)? })
+            stream: StreamArgs::from_arg_matches(matches)?, encoding: CorpusEncodingArgs::from_arg_matches(matches)?,
+            questions: PopulationQuestionArgs::from_matches(matches) })
     }
     fn validate(&self, args: &Int4Args) -> Result<source_map::MapLimits, CandidateError> {
-        let document = self.document.validate(args)?;
+        let document = self.document.validate_population(args)?;
+        self.questions.validate(&self.document)?;
         let s = self.stream;
         if !(1..=100_000).contains(&s.max_requests)
             || !(1..=16 * 1024 * MIB).contains(&s.max_total_input_bytes)
@@ -131,8 +145,13 @@ impl CorpusArgs {
             || s.max_line_bytes < args.max_input_bytes || !(1..=4 * 1024 * 1024).contains(&s.max_line_bytes)
             || [s.max_run_forward_positions, s.max_run_projected_logits, s.max_run_attention_pairs,
                 s.max_run_dot_products, s.max_run_multiply_accumulates, s.max_run_mask_node_visits,
-                s.max_run_source_scan_steps].contains(&Some(0))
-            || [s.max_run_source_fields, s.max_run_source_evidence_spans].contains(&Some(0)) {
+                s.max_run_source_scan_steps, s.max_run_map_scan_steps].contains(&Some(0))
+            || [s.max_run_source_fields, s.max_run_source_evidence_spans,
+                s.max_run_map_fields, s.max_run_map_evidence_spans].contains(&Some(0)) {
+            return Err(CandidateError::Arguments);
+        }
+        if (self.document.document.kind != Kind::Answer || self.document.document.question_path().is_some())
+            && (s.max_run_map_fields.is_some() || s.max_run_map_evidence_spans.is_some() || s.max_run_map_scan_steps.is_some()) {
             return Err(CandidateError::Arguments);
         }
         let encoding = document.encoding.map_or(UntrustedEncoding::ByteFallback,
@@ -141,8 +160,8 @@ impl CorpusArgs {
         Ok(document)
     }
     fn policy_limits(&self, args: &Int4Args, document: source_map::MapLimits,
-        task: &Int4SourceDocumentTask, options: &Int4SourceSemanticOptions) -> Result<CorpusLimits, CandidateError> {
-        let review = self.document.review_limits(args, document.common, options)?;
+        task: &PopulationTask, options: &Int4SourceSemanticOptions) -> Result<CorpusLimits, CandidateError> {
+        self.document.review_limits(args, document.common, options)?;
         let s = self.stream;
         let one = options.max_model_work;
         let total = Int4Work {
@@ -169,9 +188,29 @@ impl CorpusArgs {
             max_summary_scan_steps: s.max_run_summary_scan_steps.unwrap_or(task.summary_scan_steps()),
             max_keyphrase_scan_work: 0,
         };
-        crate::batch::source::grouped_int4::document::validate_limits(task,
-            self.document.document.source.budget(args, document.common), self.document.document.planning(args),
-            document.mapping, source).map_err(|_| CandidateError::Arguments)?;
+        let question = match task {
+            PopulationTask::Fixed(task) => {
+                crate::batch::source::grouped_int4::document::validate_limits(task,
+                    self.document.document.source.budget(args, document.common), self.document.document.planning(args),
+                    document.mapping, source).map_err(|_| CandidateError::Arguments)?;
+                None
+            }
+            PopulationTask::PerRecord(config) => {
+                if s.max_run_summary_scan_steps.is_some() { return Err(CandidateError::Arguments); }
+                let mut config = *config;
+                config.max_model_work = total;
+                config.max_mask_visits = source.max_mask_visits;
+                config.max_verification = source.max_verification;
+                let one = config.mapping.verification;
+                config.max_map_verification = GroundingBudget {
+                    max_fields: s.max_run_map_fields.unwrap_or(one.max_fields),
+                    max_matches: s.max_run_map_evidence_spans.unwrap_or(one.max_matches),
+                    max_scan_steps: s.max_run_map_scan_steps.unwrap_or(one.max_scan_steps),
+                };
+                config.validate().map_err(|_| CandidateError::Arguments)?;
+                Some(config)
+            }
+        };
         let framing = s.max_requests.checked_add(4).and_then(|n| n.checked_mul(FRAME_ALLOWANCE))
             .ok_or(CandidateError::Arguments)?;
         let line = options.limits.max_output_bytes.checked_add(FRAME_ALLOWANCE)
@@ -185,7 +224,7 @@ impl CorpusArgs {
             max_work: BatchWork { forward_positions: total.forward_positions, projected_logits: total.projected_logits },
         };
         transport.validate().map_err(|_| CandidateError::Arguments)?;
-        Ok(CorpusLimits { document, review, source, work, transport,
+        Ok(CorpusLimits { document, source, question, work, transport,
             io_bytes: sum(&[line as u64, FRAME_ALLOWANCE, 2 * IO_BUFFER_BYTES as u64])?,
             output_bytes: s.max_total_output_bytes })
     }

@@ -218,7 +218,7 @@ The hosted API exposes:
 ## Resident complete-document corpora
 
 Use `fnlp candidate source-int4 summarize-semantic-map-corpus` or
-`answer-semantic-map-corpus --question question.txt --synthesize-answer` to
+`answer-semantic-map-corpus --synthesize-answer` to
 run the same complete generation and review on ordered NDJSON with one
 resident model, vocabulary, source compiler and judge. All five generation
 modes in the table above remain available, including explicit hierarchies.
@@ -228,9 +228,33 @@ modes in the table above remain available, including explicit hierarchies.
 {"id":"document-2","text":"Another complete original source.","task_args":{}}
 ```
 
-`task_args` must be absent, null or empty. QA uses one exact private question
-file for the entire invocation. Records cannot replace the question, options,
-review policy or budgets. Every final statement is reviewed against all of
+Summaries require absent, null or empty `task_args`. QA without `--question`
+requires one exact private question on **each** record:
+
+```jsonl
+{"id":"contract-a","text":"The complete first contract.","task_args":{"question":"When does this contract expire?"}}
+{"id":"contract-b","text":"The complete second contract.","task_args":{"question":"What notice is required?"}}
+```
+
+`task_args` accepts only `question`; absent, null, duplicate, empty, oversized
+or additional arguments refuse. The question is retained with that record's
+original source and is bound to every generation pass and the final review.
+It is never a global default, another record's question or factual evidence.
+The source and question are preserved byte for byte, including Unicode and
+control-like text; compact encoding retains the existing untrusted-input
+contract.
+
+`--max-question-bytes` limits decoded per-record question bytes. Its default is
+the smaller of 16,384 and the semantic policy's `max_claim_bytes`. It cannot
+exceed either ceiling. A final question/answer claim still has to fit the
+semantic claim budget. The memory quote uses the declared question capacity
+before reading any records, including original and active source/question
+owners through physical worker completion.
+
+To use the same question for the whole corpus, supply `--question question.txt`
+instead. This mode requires absent, null or empty `task_args` and rejects
+`--max-question-bytes`. Records cannot replace the options, review policy or
+budgets in either mode. Every final statement is reviewed against all of
 that record's original source, never against a previous record or generated
 prose. A failed review publishes no generation-only success prefix.
 
@@ -245,6 +269,7 @@ and review. The following independent ceilings bound the whole population:
 | `--max-run-forward-positions`, `--max-run-projected-logits`, `--max-run-attention-pairs`, `--max-run-dot-products`, `--max-run-multiply-accumulates` | Complete generation-plus-review declaration for every native attempt |
 | `--max-run-mask-node-visits` | Generation masks across all attempts |
 | `--max-run-source-fields`, `--max-run-source-evidence-spans`, `--max-run-source-scan-steps` | Original-source and synthesis verification allowances |
+| `--max-run-map-fields`, `--max-run-map-evidence-spans`, `--max-run-map-scan-steps` | Independent discovery verification for per-record QA; refused in fixed-question and summary modes |
 | `--max-run-summary-scan-steps` | Exact summary reducer scans |
 | `--max-corpus-tokenizer-input-bytes`, `--max-corpus-tokenizer-output-tokens`, `--max-corpus-tokenizer-pair-checks`, `--max-corpus-tokenizer-pair-bytes` | Full compact-tokenizer allowance reserved before each preparation attempt |
 
@@ -265,9 +290,9 @@ memory owners remain retained throughout native drain and publication.
 `--compute-threads 2..64` selects one persistent numerical team across every
 document, hierarchy pass and full-source review. Source conversion, pinned
 snapshot reload and optional snapshot saving share the same route. Bounded
-fixed policies and the actual question are read under preparation admission;
+fixed policies and any explicitly shared question are read under preparation admission;
 the complete memory peak is quoted before population or model IO. No selected
-rows, prompt prefill, native chunk/group cohorts, per-record overrides,
+rows, prompt prefill, native chunk/group cohorts, per-record policy overrides,
 sampling or repair retries are supported on this complete-document path.
 
 Embedding callers construct an
@@ -278,6 +303,18 @@ then `NlpEngine::corpus_int4_semantic_source_documents` or
 `corpus_int4_semantic_source_documents_with_threads`. The planner can be
 claimed by only one invocation; it retains the current original/prepared
 input through physical completion.
+
+For distinct questions, construct an `Int4QuestionDocumentBatchPlanner` from
+the actual model, source compiler, execution identity and
+`Int4QuestionDocumentBatchConfig`, then wrap it with
+`Int4SemanticQuestionDocumentBatchPlanner`. The fixed config must request
+answer synthesis, optionally with hierarchy. Use
+`int4_semantic_question_document_corpus_requirements` before input IO and
+`NlpEngine::corpus_int4_semantic_question_documents` or
+`corpus_int4_semantic_question_documents_with_threads`. The outer invocation
+owns all combined/source native, mask, discovery-verification,
+answer-verification and tokenizer-reservation counters. Compiling another
+record's exact private question does not renew any of these allowances.
 
 For authenticated retained populations, use the matching
 [`summarize-semantic-map-job` and `answer-semantic-map-job` commands](int4-semantic-source-document-jobs.md).

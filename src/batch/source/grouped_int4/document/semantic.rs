@@ -344,6 +344,29 @@ pub(crate) fn check_configuration(task: &Int4SourceDocumentTask, budget: TaskBud
         Int4SourceDocumentTask::QuestionSynthesis(_) | Int4SourceDocumentTask::QuestionHierarchy { .. } => 1,
         _ => return Err(Int4SemanticSourceDocumentError::Contract),
     };
+    check_policy_limits(statements, task.max_result_bytes(mapping), budget, planning,
+        mapping, group_width, options, judge_limits, review, encoding, encoding_limits)?;
+    if let Some(question) = question(task) {
+        if question.trim().is_empty() || question.len() > options.limits.max_claim_bytes
+            || question.len() > options.limits.max_total_claim_bytes {
+            return Err(Int4SemanticSourceDocumentError::Contract);
+        }
+    }
+    Ok(())
+}
+/// Shared declaration checks for fixed tasks and per-record question policies.
+/// No placeholder private question is constructed to obtain admission.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::batch::source::grouped_int4) fn check_policy_limits(statements: usize,
+    result_bytes: u64, budget: TaskBudget, planning: SourcePlanningLimits,
+    mapping: Int4SourceMapLimits, group_width: usize, options: &Int4SourceSemanticOptions,
+    judge_limits: JudgeLimits, review: Int4FaithfulnessMapLimits,
+    encoding: &UntrustedEncoding, encoding_limits: Option<SafeBpeWorkLimits>)
+    -> Result<(), Int4SemanticSourceDocumentError> {
+    validate_mapping(mapping, budget, planning)?;
+    options.validate()?;
+    review.validate(options.judge_budget)?;
+    check_encoding_work(encoding, encoding_limits, SafeBpeWork::default())?;
     let h = judge_limits.per_head;
     let native = Int4MemoryRequirement::for_context(planning.max_context_tokens, group_width)
         .map_err(|_| Int4SemanticSourceDocumentError::Contract)?;
@@ -351,7 +374,7 @@ pub(crate) fn check_configuration(task: &Int4SourceDocumentTask, budget: TaskBud
         || mapping.chunks.max_input_bytes > options.limits.max_source_bytes
         || mapping.chunks.max_input_bytes.checked_add(options.limits.max_claim_bytes)
             .is_none_or(|bytes| bytes > review.chunks.max_input_bytes)
-        || task.max_result_bytes(mapping) > options.limits.max_output_bytes
+        || result_bytes > options.limits.max_output_bytes
         || review.max_result_bytes > options.limits.max_output_bytes
         || budget.max_kv_bytes != options.judge_budget.max_kv_bytes || native.kv_bytes != budget.max_kv_bytes
         || review.chunks.context_tokens != planning.max_context_tokens
@@ -361,12 +384,6 @@ pub(crate) fn check_configuration(task: &Int4SourceDocumentTask, budget: TaskBud
         || h.max_candidates < 3 || h.max_total_tokens == 0 || h.max_nodes == 0 || h.max_depth == 0
         || h.max_candidate_id_bytes == 0 || h.max_projected_logits == 0 {
         return Err(Int4SemanticSourceDocumentError::Contract);
-    }
-    if let Some(question) = question(task) {
-        if question.trim().is_empty() || question.len() > options.limits.max_claim_bytes
-            || question.len() > options.limits.max_total_claim_bytes {
-            return Err(Int4SemanticSourceDocumentError::Contract);
-        }
     }
     Ok(())
 }

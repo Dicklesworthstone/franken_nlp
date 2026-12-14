@@ -10,6 +10,8 @@ use crate::{
             Int4SemanticSourceDocumentAdmission, Int4SemanticSourceDocumentBatchAdmission,
             NativeInt4SemanticSourceDocumentBatch, original_capacity_bound}},
     hosted::corpus::CorpusLimits,
+    batch::source::grouped_int4::question::semantic::{Int4SemanticQuestionDocumentBatchPlanner,
+        NativeInt4SemanticQuestionDocumentBatch},
 };
 
 /// Quote the complete generation/review frontier and ordered transport before
@@ -65,8 +67,66 @@ fn planner_requirements(planner: &Int4SemanticSourceDocumentBatchPlanner, limits
         planner.encoding_work_limits(), planner.limits(), limits, reduction_reserve_bytes, threads)
 }
 
+/// Both public populations use the same transport and physical-lifetime
+/// runtime. Their genuine native processors retain distinct input schemas
+/// and distinct population authority; no erased callback can replace either.
+enum PopulationPlanner {
+    Fixed(Arc<Int4SemanticSourceDocumentBatchPlanner>),
+    Question(Arc<Int4SemanticQuestionDocumentBatchPlanner>),
+}
+impl PopulationPlanner {
+    fn base_execution_identity(&self) -> &ExecutionIdentity { match self {
+        Self::Fixed(p) => p.base_execution_identity(), Self::Question(p) => p.base_execution_identity(),
+    } }
+    fn judge_identity(&self) -> &ExecutionIdentity { match self {
+        Self::Fixed(p) => p.judge_identity(), Self::Question(p) => p.judge_identity(),
+    } }
+    fn group_width(&self) -> usize { match self {
+        Self::Fixed(p) => p.factory().group_width(), Self::Question(p) => p.group_width(),
+    } }
+    fn requirements(&self, limits: CorpusLimits, reserve: u64, threads: Option<usize>)
+        -> Result<Int4SourceSemanticCorpusRequirements, HostedError> { match self {
+        Self::Fixed(p) => planner_requirements(p, limits, reserve, threads),
+        Self::Question(p) => super::super::int4_semantic_question_document_corpus_requirements(
+            p.group_width(), *p.config(), p.options(), p.judge_planning_limits(), p.review_limits(),
+            p.document_encoding(), p.encoding_work_limits(), p.limits(), limits, reserve, threads),
+    } }
+    fn verify_prepared(&self, prepared: &PreparedInt4SemanticSourceDocument) -> Result<(), BatchItemFailure> {
+        match self {
+            Self::Fixed(p) => {
+                p.verify_prepared(prepared)?;
+                if !std::ptr::eq(prepared.factory(), p.factory()) {
+                    return Err(BatchItemFailure::fatal(BatchCode::Admission));
+                }
+            }
+            Self::Question(p) => {
+                p.verify_prepared(prepared)?;
+                if prepared.question_bytes() == 0 || prepared.question_bytes() > p.config().max_question_bytes
+                    || prepared.factory().retained_defaults_bytes().map_err(BatchItemFailure::fatal)?
+                        > original_capacity_bound(p.config().max_question_bytes).map_err(BatchItemFailure::fatal)? as u64 {
+                    return Err(BatchItemFailure::fatal(BatchCode::Admission));
+                }
+            }
+        }
+        Ok(())
+    }
+    fn options(&self) -> &Int4SourceSemanticOptions { match self {
+        Self::Fixed(p) => p.options(), Self::Question(p) => p.options(),
+    } }
+    fn limits(&self) -> Int4SemanticSourceDocumentBatchLimits { match self {
+        Self::Fixed(p) => p.limits(), Self::Question(p) => p.limits(),
+    } }
+    fn document_encoding(&self) -> &UntrustedEncoding { match self {
+        Self::Fixed(p) => p.document_encoding(), Self::Question(p) => p.document_encoding(),
+    } }
+    fn encoding_work_limits(&self) -> Option<SafeBpeWorkLimits> { match self {
+        Self::Fixed(p) => p.encoding_work_limits(), Self::Question(p) => p.encoding_work_limits(),
+    } }
+    fn max_result_bytes(&self) -> u64 { self.options().limits.max_output_bytes }
+}
+
 struct StreamInput<R, W> {
-    planner: Arc<Int4SemanticSourceDocumentBatchPlanner>,
+    planner: PopulationPlanner,
     vocabulary: Arc<ExtractionVocabulary>,
     reader: R,
     writer: W,
@@ -104,7 +164,7 @@ impl NlpEngine {
         limits: CorpusLimits, reduction_reserve_bytes: u64, kernel: PackedInt4Kernel,
         reader: R, writer: W, cancellation: CancellationToken) -> Result<BatchSummary, HostedError>
     where R: BufRead + Send + 'static, W: Write + Send + 'static {
-        self.run_int4_semantic_source_documents(model, planner, vocabulary, limits,
+        self.run_int4_semantic_source_documents(model, PopulationPlanner::Fixed(planner), vocabulary, limits,
             reduction_reserve_bytes, kernel, None, reader, writer, cancellation)
     }
 
@@ -117,13 +177,39 @@ impl NlpEngine {
         limits: CorpusLimits, reduction_reserve_bytes: u64, kernel: PackedInt4Kernel, compute_threads: usize,
         reader: R, writer: W, cancellation: CancellationToken) -> Result<BatchSummary, HostedError>
     where R: BufRead + Send + 'static, W: Write + Send + 'static {
-        self.run_int4_semantic_source_documents(model, planner, vocabulary, limits,
+        self.run_int4_semantic_source_documents(model, PopulationPlanner::Fixed(planner), vocabulary, limits,
+            reduction_reserve_bytes, kernel, Some(compute_threads), reader, writer, cancellation)
+    }
+
+    /// Synthesize the answer to each record's own private question, then
+    /// review it against that record's complete original source. Every
+    /// attempted record spends the same invocation-wide authority.
+    #[allow(clippy::too_many_arguments)]
+    pub fn corpus_int4_semantic_question_documents<R, W>(&self, model: &ResidentInt4,
+        planner: Arc<Int4SemanticQuestionDocumentBatchPlanner>, vocabulary: Arc<ExtractionVocabulary>,
+        limits: CorpusLimits, reduction_reserve_bytes: u64, kernel: PackedInt4Kernel,
+        reader: R, writer: W, cancellation: CancellationToken) -> Result<BatchSummary, HostedError>
+    where R: BufRead + Send + 'static, W: Write + Send + 'static {
+        self.run_int4_semantic_source_documents(model, PopulationPlanner::Question(planner), vocabulary, limits,
+            reduction_reserve_bytes, kernel, None, reader, writer, cancellation)
+    }
+
+    /// One persistent team spans every question's discovery, all hierarchy
+    /// levels and final original-source review. Original source/question
+    /// allocations and their charges remain owned until physical worker join.
+    #[allow(clippy::too_many_arguments)]
+    pub fn corpus_int4_semantic_question_documents_with_threads<R, W>(&self, model: &ResidentInt4,
+        planner: Arc<Int4SemanticQuestionDocumentBatchPlanner>, vocabulary: Arc<ExtractionVocabulary>,
+        limits: CorpusLimits, reduction_reserve_bytes: u64, kernel: PackedInt4Kernel, compute_threads: usize,
+        reader: R, writer: W, cancellation: CancellationToken) -> Result<BatchSummary, HostedError>
+    where R: BufRead + Send + 'static, W: Write + Send + 'static {
+        self.run_int4_semantic_source_documents(model, PopulationPlanner::Question(planner), vocabulary, limits,
             reduction_reserve_bytes, kernel, Some(compute_threads), reader, writer, cancellation)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn run_int4_semantic_source_documents<R, W>(&self, model: &ResidentInt4,
-        planner: Arc<Int4SemanticSourceDocumentBatchPlanner>, vocabulary: Arc<ExtractionVocabulary>,
+        planner: PopulationPlanner, vocabulary: Arc<ExtractionVocabulary>,
         limits: CorpusLimits, reduction_reserve_bytes: u64, kernel: PackedInt4Kernel, threads: Option<usize>,
         reader: R, writer: W, cancellation: CancellationToken) -> Result<BatchSummary, HostedError>
     where R: BufRead + Send + 'static, W: Write + Send + 'static {
@@ -138,10 +224,10 @@ impl NlpEngine {
             constrained_int4::check_profile(identity, model.model_identity().group_width())
                 .map_err(|_| HostedError::ModelIdentity)?;
         }
-        if planner.factory().group_width() != model.model_identity().group_width() {
+        if planner.group_width() != model.model_identity().group_width() {
             return Err(HostedError::ModelIdentity);
         }
-        let required = planner_requirements(&planner, limits, reduction_reserve_bytes, threads)?;
+        let required = planner.requirements(limits, reduction_reserve_bytes, threads)?;
         let lease = self.resources().acquire_lease();
         let input = Pending::reserve(&lease, MemoryClass::JobBuffers, required.input_bytes)?;
         let kv = Pending::reserve(&lease, MemoryClass::KvPages, required.native.kv_bytes)?;
@@ -195,12 +281,21 @@ impl<R: BufRead, W: Write> StreamExecution<R, W> {
             }
             let admission = DocumentAdmission { model: weights.identity(), planner: &input.planner,
                 required, owners: &owners };
-            let result = {
+            let result = match &input.planner {
+                PopulationPlanner::Fixed(planner) => {
                 let mut processor = NativeInt4SemanticSourceDocumentBatch::new_shared(
-                    Arc::clone(&input.planner), &mut engine, &input.vocabulary, admission)
+                    Arc::clone(planner), &mut engine, &input.vocabulary, admission)
                     .map_err(HostedError::BatchSetup)?;
                 stream::deferred::run_ndjson_deferred(&mut input.reader, &mut input.writer,
                     &mut processor, limits.transport, control).map_err(HostedError::Batch)
+                }
+                PopulationPlanner::Question(planner) => {
+                    let mut processor = NativeInt4SemanticQuestionDocumentBatch::new_shared(
+                        Arc::clone(planner), &mut engine, &input.vocabulary, admission)
+                        .map_err(HostedError::BatchSetup)?;
+                    stream::deferred::run_ndjson_deferred(&mut input.reader, &mut input.writer,
+                        &mut processor, limits.transport, control).map_err(HostedError::Batch)
+                }
             };
             drop(engine);
             result
@@ -220,7 +315,7 @@ impl<R, W: Write> DeferredDocumentStream<R, W> {
 
 struct DocumentAdmission<'a> {
     model: &'a Int4ModelIdentity,
-    planner: &'a Int4SemanticSourceDocumentBatchPlanner,
+    planner: &'a PopulationPlanner,
     required: Int4SourceSemanticCorpusRequirements,
     owners: &'a Arc<StreamOwners>,
 }
@@ -231,9 +326,10 @@ impl Int4SemanticSourceDocumentBatchAdmission for DocumentAdmission<'_> {
         self.planner.verify_prepared(request.prepared)?;
         let prepared = request.prepared;
         let fail = || BatchItemFailure::fatal(BatchCode::Admission);
-        let factory = self.planner.factory();
-        if !std::ptr::eq(prepared.factory(), factory)
-            || prepared.group_width() != self.model.group_width()
+        // Ownership was checked against the population above. A dynamic
+        // question's immutable derived factory is its sealed source authority.
+        let factory = prepared.factory();
+        if prepared.group_width() != self.model.group_width()
             || request.kv_reservation_bytes != self.required.native.kv_bytes
             || prepared.options().max_model_work != self.planner.options().max_model_work
             || !fits(prepared.options().max_model_work, self.planner.limits().max_model_work)

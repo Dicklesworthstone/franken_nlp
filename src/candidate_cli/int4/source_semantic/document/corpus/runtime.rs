@@ -1,20 +1,21 @@
 //! One owned resident population; exact admission precedes model and source IO.
 use super::*;
 use std::{io::{BufRead, BufReader}, time::{Duration, Instant}};
-use super::super::{population::FixedPolicy, runtime::{cancelled, host_error}};
+use super::super::{population::{PopulationPolicy, PopulationPlanner}, runtime::{cancelled, host_error}};
 use crate::{
     MemoryClass, NlpEngine,
     candidate_cli::batch::CandidateWriter,
     hosted::{CancellationToken, Int4SourceSemanticCorpusRequirements, NativeLimits, RunLimits,
-        corpus::CorpusLimits as HostCorpusLimits, int4_source_semantic_document_corpus_requirements},
+        corpus::CorpusLimits as HostCorpusLimits},
     native_engine::{decode::DecodeCancellationKind, generation::grouped_int4::INT4_SOURCE_FORMAT,
         strict_int4::weights::snapshot::INT4_SNAPSHOT_VERSION},
     tasks::source_planning::grouped_int4::semantic::SOURCE_SEMANTIC_CALIBRATION,
 };
 
 pub(super) fn execute<R: Read + Send + 'static, W: Write + Send + 'static>(args: Int4Args,
-    command: CorpusArgs, document: source_map::MapLimits, input: R, output: W) -> Result<(), Failure> {
+    command: CorpusArgs, _document: source_map::MapLimits, input: R, output: W) -> Result<(), Failure> {
     let started = Instant::now();
+    let document = command.validate(&args)?;
     let deadline = Duration::from_secs(args.timeout_seconds);
     let remaining = || deadline.checked_sub(started.elapsed()).filter(|time| !time.is_zero())
         .ok_or_else(|| cancelled(DecodeCancellationKind::Deadline));
@@ -24,24 +25,18 @@ pub(super) fn execute<R: Read + Send + 'static, W: Write + Send + 'static>(args:
     let lease = engine.resources().acquire_lease();
     let _caller = lease.reserve(MemoryClass::JobBuffers, initial.preparation_bytes)
         .map_err(|_| CandidateError::Memory)?.commit().map_err(|_| CandidateError::Memory)?;
-    let fixed = FixedPolicy::read(&args, &command.document, document, &remaining)?;
+    let fixed = PopulationPolicy::read(&args, &command.document, command.questions, document, &remaining)?;
     let limits = command.policy_limits(&args, fixed.limits, &fixed.task, &fixed.options)?;
     let team = (initial.compute.threads > 1).then_some(initial.compute.threads);
-    let quote = int4_source_semantic_document_corpus_requirements(args.group_width, &fixed.task,
-        fixed.budget, fixed.planning, fixed.limits.mapping, &fixed.options, judge_limits(&fixed.options),
-        limits.review, &fixed.encoding, fixed.encoding_limits, limits.work,
+    let quote = fixed.corpus_requirements(args.group_width, limits.work, limits.question,
         host_limits(&args, limits, remaining()?), fixed.limits.reduction_reserve_bytes, team).map_err(host_error)?;
     let common = admit_memory(&args, initial, quote)?;
     remaining()?;
     let cancellation = CancellationToken::default();
     let model = crate::candidate_cli::int4::runtime::load_model_with_failure(&engine, &args, common,
         remaining()?, cancellation.clone(), host_error)?;
-    let (planner, vocabulary) = fixed.into_planner(&model, limits.source, limits.work)?;
-    let factory = planner.factory();
-    let actual = int4_source_semantic_document_corpus_requirements(factory.group_width(), factory.task(),
-        factory.task_budget(), factory.planning_limits(), factory.document_limits(), planner.options(),
-        planner.judge_planning_limits(), planner.review_limits(), planner.document_encoding(),
-        planner.encoding_work_limits(), planner.limits(), host_limits(&args, limits, remaining()?),
+    let (planner, vocabulary) = fixed.into_planner(&model, limits.source, limits.work, limits.question)?;
+    let actual = planner.corpus_requirements(host_limits(&args, limits, remaining()?),
         limits.document.reduction_reserve_bytes, team).map_err(host_error)?;
     if actual != quote { return Err(CandidateError::Identity.into()); }
     let mut snapshot = common.snapshot_pin.map(|_| SnapshotRecord::new("loaded", common.snapshot_need));
@@ -59,6 +54,7 @@ pub(super) fn execute<R: Read + Send + 'static, W: Write + Send + 'static>(args:
     let provenance = Provenance {
         protocol: PROTOCOL, schema_version: 1, scope: "real-source-current-candidate-int4", evidence: "non_authoritative",
         task: command.document.document.kind.name(), source_mode: "complete_document",
+        question_source: planner.question_source(), max_question_bytes: limits.question.map(|c| c.max_question_bytes),
         document_mode: generation_mode(limits.document),
         same_model_correlated: true, calibration: SOURCE_SEMANTIC_CALIBRATION,
         evidence_scope: "complete_original_source_for_every_final_claim",
@@ -79,13 +75,20 @@ pub(super) fn execute<R: Read + Send + 'static, W: Write + Send + 'static>(args:
             crate::local_io::open_document(&args.input).map_err(|_| CandidateError::Input)?))
     };
     let host = host_limits(&args, limits, remaining()?);
-    let summary = if common.compute.threads > 1 {
-        engine.corpus_int4_semantic_source_documents_with_threads(&model, planner, vocabulary, host,
-            limits.document.reduction_reserve_bytes, common.kernel, common.compute.threads,
-            reader, writer, cancellation.clone())
-    } else {
-        engine.corpus_int4_semantic_source_documents(&model, planner, vocabulary, host,
-            limits.document.reduction_reserve_bytes, common.kernel, reader, writer, cancellation.clone())
+    let reserve = limits.document.reduction_reserve_bytes;
+    let summary = match planner {
+        PopulationPlanner::Fixed(planner) if common.compute.threads > 1 =>
+            engine.corpus_int4_semantic_source_documents_with_threads(&model, planner, vocabulary, host,
+                reserve, common.kernel, common.compute.threads, reader, writer, cancellation.clone()),
+        PopulationPlanner::Fixed(planner) =>
+            engine.corpus_int4_semantic_source_documents(&model, planner, vocabulary, host,
+                reserve, common.kernel, reader, writer, cancellation.clone()),
+        PopulationPlanner::PerRecord(planner) if common.compute.threads > 1 =>
+            engine.corpus_int4_semantic_question_documents_with_threads(&model, planner, vocabulary, host,
+                reserve, common.kernel, common.compute.threads, reader, writer, cancellation.clone()),
+        PopulationPlanner::PerRecord(planner) =>
+            engine.corpus_int4_semantic_question_documents(&model, planner, vocabulary, host,
+                reserve, common.kernel, reader, writer, cancellation.clone()),
     }.map_err(host_error)?;
     if let Some(cause) = cancellation.cause() { return Err(cancelled(cause)); }
     remaining()?;
@@ -131,6 +134,8 @@ impl SnapshotRecord {
 struct Provenance<'a> {
     protocol: &'static str, schema_version: u32, scope: &'static str, evidence: &'static str,
     task: &'static str, source_mode: &'static str, document_mode: &'static str,
+    question_source: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")] max_question_bytes: Option<usize>,
     same_model_correlated: bool, calibration: &'static str, evidence_scope: &'static str,
     model_id: &'static str, source_revision: &'a str, source_root_sha256: &'a str, model_content_sha256: &'a str,
     candidate_format: &'static str, quant_recipe: &'a str, group_width: usize, integer_kernel: &'static str,

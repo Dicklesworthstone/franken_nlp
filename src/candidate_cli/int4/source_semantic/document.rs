@@ -1,6 +1,8 @@
 //! Final complete-document summaries and synthesized answers with full-source review.
 use super::*;
 use crate::{
+    batch::source::grouped_int4::{document::Int4SourceDocumentTask,
+        question::Int4QuestionDocumentBatchConfig},
     candidate_cli::stream::Failure,
     tasks::{judge::{FaithfulnessAggregationPolicy,
         grouped_int4::faithfulness_map::Int4FaithfulnessMapLimits}, mapreduce::ChunkLimits},
@@ -44,6 +46,52 @@ struct ReviewArgs {
     review_minimum_classified_coverage_ppm: u32,
 }
 
+/// Population policy contains either the actual shared task or a bounded
+/// per-record question contract. It never manufactures a placeholder question.
+pub(super) enum PopulationTask {
+    Fixed(Int4SourceDocumentTask),
+    PerRecord(Int4QuestionDocumentBatchConfig),
+}
+impl PopulationTask {
+    fn verification(&self, mapping: crate::tasks::source_planning::grouped_int4::long::Int4SourceMapLimits)
+        -> crate::validation::grounded_fields::GroundingBudget {
+        match self { Self::Fixed(task) => task.verification(mapping), Self::PerRecord(config) => config.verification }
+    }
+    fn summary_scan_steps(&self) -> u64 {
+        match self { Self::Fixed(task) => task.summary_scan_steps(), Self::PerRecord(_) => 0 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct PopulationQuestionArgs { max_question_bytes: Option<usize> }
+impl PopulationQuestionArgs {
+    fn definition(command: clap::Command) -> clap::Command {
+        command.mut_arg("question", |arg| arg.required(false).help(
+            "Optional exact question file shared by every record; omit to require task_args.question on each record"))
+            .arg(clap::Arg::new("max_question_bytes").long("max-question-bytes")
+                .value_parser(clap::value_parser!(usize)).value_name("BYTES")
+                .conflicts_with("question")
+                .help("Decoded per-record question ceiling; defaults to min(16384, semantic max_claim_bytes)"))
+    }
+    fn from_matches(matches: &clap::ArgMatches) -> Self {
+        Self { max_question_bytes: matches.try_get_one::<usize>("max_question_bytes").ok().flatten().copied() }
+    }
+    fn validate(self, document: &DocumentArgs) -> Result<(), CandidateError> {
+        if self.max_question_bytes.is_some_and(|bytes| !(1..=crate::candidate_cli::source::OPTIONS_BYTES).contains(&bytes))
+            || (self.max_question_bytes.is_some()
+                && (document.document.kind != Kind::Answer || document.document.question_path().is_some())) {
+            return Err(CandidateError::Arguments);
+        }
+        Ok(())
+    }
+    fn capacity(self, options: &Int4SourceSemanticOptions) -> Result<usize, CandidateError> {
+        let cap = self.max_question_bytes.unwrap_or(crate::candidate_cli::source::OPTIONS_BYTES
+            .min(options.limits.max_claim_bytes));
+        if cap == 0 || cap > options.limits.max_claim_bytes { return Err(CandidateError::Arguments); }
+        Ok(cap)
+    }
+}
+
 pub(in crate::candidate_cli::int4) fn definitions() -> Vec<clap::Command> {
     source_map::semantic_document_definitions().into_iter().map(|command| {
         let answer = command.get_name() == "answer-map";
@@ -76,6 +124,12 @@ impl DocumentArgs {
             review: ReviewArgs::from_arg_matches(matches)? })
     }
     fn validate(&self, args: &Int4Args) -> Result<source_map::MapLimits, CandidateError> {
+        if self.document.kind == Kind::Answer && self.document.question_path().is_none() {
+            return Err(CandidateError::Arguments);
+        }
+        self.validate_population(args)
+    }
+    fn validate_population(&self, args: &Int4Args) -> Result<source_map::MapLimits, CandidateError> {
         crate::candidate_cli::extract::check_schema_path(&self.semantic_options)?;
         let remote = |path: &std::path::Path| path.to_str().is_some_and(|text| text.contains("://"));
         if remote(&self.semantic_options) || self.document.source.options_path().is_some_and(remote)

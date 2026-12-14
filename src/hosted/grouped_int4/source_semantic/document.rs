@@ -66,6 +66,25 @@ pub fn int4_semantic_source_document_requirements(width: usize, task: &Int4Sourc
     limits.native.run.validate()?;
     check_configuration(task, budget, planning, mapping, width, options,
         judge_planning, review, encoding, encoding_limits).map_err(document_error)?;
+    let passes = source_passes(task, mapping.chunks.max_chunks)?;
+    let generation = super::super::source_map::workspace::document_bytes(
+        task, budget, mapping, limits.reduction_reserve_bytes)?;
+    let question = task.retained_bytes().map_err(HostedError::BatchSetup)?;
+    complete_document_requirements(width, budget, planning, mapping, passes, generation,
+        question, options, judge_planning, review, encoding, encoding_limits, limits, compute_threads)
+}
+
+/// Common simultaneous ownership arithmetic after either a fixed-task or a
+/// bounded per-record-question declaration has been independently checked.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn complete_document_requirements(width: usize, budget: TaskBudget,
+    planning: SourcePlanningLimits, mapping: Int4SourceMapLimits, source_passes: u64,
+    generation: u64, question: u64, options: &Int4SourceSemanticOptions,
+    judge_planning: JudgeLimits, review: Int4FaithfulnessMapLimits,
+    encoding: &UntrustedEncoding, encoding_limits: Option<SafeBpeWorkLimits>,
+    limits: Int4SemanticSourceDocumentHostLimits, compute_threads: Option<usize>)
+    -> Result<Int4SemanticSourceDocumentRequirements, HostedError> {
+    limits.native.run.validate()?;
     if limits.preparation_reserve_bytes < MIN_FAITHFULNESS_MAP_PREPARATION_BYTES
         || limits.reduction_reserve_bytes == 0 || limits.native.allocator_reserve_bytes == 0
         || planning.max_context_tokens != limits.native.context_tokens
@@ -85,7 +104,6 @@ pub fn int4_semantic_source_document_requirements(width: usize, task: &Int4Sourc
         source.index.max_matches].contains(&0) || source.index.max_build_steps == 0 {
         return Err(HostedError::Limits("INT4 semantic document retained source program"));
     }
-    let source_passes = source_passes(task, mapping.chunks.max_chunks)?;
     // The original preparation and its execution reconstruction can coexist.
     // This conservative bound also covers every permitted synthesis program;
     // early termination never discounts a still-possible allocation peak.
@@ -97,8 +115,6 @@ pub fn int4_semantic_source_document_requirements(width: usize, task: &Int4Sourc
         SOURCE_DOCUMENT_CHUNK_METADATA_BYTES, 65_536,
     ])?;
     let programs = product(product(source_passes, per_program)?, 2)?;
-    let generation = super::super::source_map::workspace::document_bytes(
-        task, budget, mapping, limits.reduction_reserve_bytes)?;
     let review_memory = Int4FaithfulnessMapMemoryLimits {
         context_tokens: limits.native.context_tokens,
         preparation_reserve_bytes: limits.preparation_reserve_bytes,
@@ -114,7 +130,6 @@ pub fn int4_semantic_source_document_requirements(width: usize, task: &Int4Sourc
         .ok_or(HostedError::Limits("INT4 semantic document shared review reserve"))?;
     let reviews = product(options.limits.max_statements as u64,
         sum(&[review_variable, review_memory.output_reservation_bytes])?)?;
-    let question = task.retained_bytes().map_err(HostedError::BatchSetup)?;
     let tokens = product(source_passes, u64::from(budget.max_output_tokens))?;
     let required = Int4SemanticSourceDocumentRequirements {
         native, workspace_bytes: review_memory.workspace_bytes,

@@ -22,7 +22,7 @@ fn complete_document_qa_requires_its_private_question_on_both_load_routes() {
     assert!(source.cohort.is_none());
     assert_eq!(source.mapping.reduction.map_batch_chunks, 1);
     assert_eq!(args.max_input_bytes, 1_048_576);
-    assert_eq!(map.question.as_ref().unwrap().path(), std::path::Path::new("private-question.txt"));
+    assert_eq!(map.question.as_ref().unwrap().path(), Some(std::path::Path::new("private-question.txt")));
     assert!(!format!("{map:?}").contains("private-question"));
     let digest = "ab".repeat(32);
     let matches = definitions().into_iter().find(|c| c.get_name() == "answer-map").unwrap()
@@ -77,7 +77,7 @@ fn independent_complete_document_verification_bounds_refuse_before_io() {
     }
     for path in ["", "-"] {
         let (mut map, args) = arguments(&[]);
-        map.question.as_mut().unwrap().question = PathBuf::from(path);
+        map.question.as_mut().unwrap().question = Some(PathBuf::from(path));
         assert_eq!(map.execute(args, &mut NoRead, &mut Vec::new()), Err(CandidateError::Arguments));
     }
     let (map, args) = arguments(&["--max-qa-citations", "7", "--max-source-fields", "11"]);

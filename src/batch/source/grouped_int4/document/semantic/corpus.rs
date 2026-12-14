@@ -50,7 +50,7 @@ pub struct Int4SemanticDocumentEncodingReservation {
     pub pair_bytes: u64,
 }
 impl Int4SemanticDocumentEncodingReservation {
-    fn add(self, document: SafeBpeWorkLimits, cap: SafeBpeWorkLimits) -> Option<Self> {
+    pub(in crate::batch::source::grouped_int4) fn add(self, document: SafeBpeWorkLimits, cap: SafeBpeWorkLimits) -> Option<Self> {
         let next = Self {
             input_bytes: self.input_bytes.checked_add(document.max_input_bytes)?,
             output_tokens: self.output_tokens.checked_add(document.max_output_tokens)?,
@@ -361,7 +361,7 @@ fn add_verification(a: GroundingBudget, b: GroundingBudget) -> Option<GroundingB
         max_matches: a.max_matches.checked_add(b.max_matches)?,
         max_scan_steps: a.max_scan_steps.checked_add(b.max_scan_steps)? })
 }
-fn semantic_failure(error: Int4SemanticSourceDocumentError, fatal: bool) -> BatchItemFailure {
+pub(in crate::batch::source::grouped_int4) fn semantic_failure(error: Int4SemanticSourceDocumentError, fatal: bool) -> BatchItemFailure {
     if let Some(cause) = error.cancellation() { return BatchItemFailure::fatal(BatchFault::cancelled(cause)); }
     match error {
         Int4SemanticSourceDocumentError::Source(error) => {

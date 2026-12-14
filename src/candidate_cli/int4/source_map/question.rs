@@ -10,8 +10,8 @@ pub(super) const QUESTION_BYTES: usize = shared::OPTIONS_BYTES;
 #[derive(Args, Clone, Eq, PartialEq)]
 pub(super) struct QuestionArgs {
     /// Exact UTF-8 question file; stdin is reserved for the complete document.
-    #[arg(long, value_name = "FILE")]
-    question: PathBuf,
+    #[arg(long, value_name = "FILE", required = true)]
+    question: Option<PathBuf>,
     #[command(flatten)]
     policy: QuestionPolicyArgs,
     #[command(flatten)]
@@ -39,14 +39,14 @@ pub(super) fn definition(command: clap::Command) -> clap::Command {
 }
 impl QuestionArgs {
     pub(super) fn validate(&self) -> Result<(), CandidateError> {
-        if self.question.as_os_str().is_empty() || self.question.as_os_str() == "-" {
+        if self.question.as_ref().is_some_and(|path| path.as_os_str().is_empty() || path.as_os_str() == "-") {
             return Err(CandidateError::Arguments);
         }
         self.verification()?;
         self.synthesis.validate()?;
         Ok(())
     }
-    pub(super) fn path(&self) -> &std::path::Path { &self.question }
+    pub(super) fn path(&self) -> Option<&std::path::Path> { self.question.as_deref() }
     pub(super) fn planning(&self, planning: crate::tasks::source_planning::SourcePlanningLimits)
         -> crate::tasks::source_planning::SourcePlanningLimits {
         self.synthesis.planning(planning)

@@ -27,6 +27,7 @@ use crate::{
 mod planning;
 mod backend;
 pub mod memory;
+pub mod semantic;
 use planning::{Expected, NativePlan};
 use backend::Backend;
 use super::document::encoding;

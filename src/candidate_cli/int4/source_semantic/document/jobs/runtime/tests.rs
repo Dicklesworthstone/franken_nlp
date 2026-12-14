@@ -9,9 +9,9 @@ use crate::{
 };
 
 fn fixed(command: &JobCommand, args: &Int4Args, mapping: source_map::MapLimits,
-    options: Int4SourceSemanticOptions, task: Int4SourceDocumentTask) -> FixedPolicy {
-    FixedPolicy { limits: mapping, review: command.args.document.review_limits(args, mapping.common, &options).unwrap(),
-        task, budget: command.args.document.document.source.budget(args, mapping.common),
+    options: Int4SourceSemanticOptions, task: Int4SourceDocumentTask) -> PopulationPolicy {
+    PopulationPolicy { limits: mapping, review: command.args.document.review_limits(args, mapping.common, &options).unwrap(),
+        task: PopulationTask::Fixed(task), budget: command.args.document.document.source.budget(args, mapping.common),
         planning: command.args.document.document.planning(args),
         encoding: mapping.encoding.map_or(UntrustedEncoding::ByteFallback, source_map::encoding::EncodingLimits::policy),
         encoding_limits: mapping.encoding.map(|settings| settings.complete), options }

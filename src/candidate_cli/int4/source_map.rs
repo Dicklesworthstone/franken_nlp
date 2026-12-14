@@ -248,6 +248,9 @@ impl MapArgs {
     }
     fn validate_mode(&self, args: &Int4Args, map_only: bool, document_job: bool,
         semantic_review: bool) -> Result<MapLimits, CandidateError> {
+        if self.kind == Kind::Answer && !semantic_review && self.question_path().is_none() {
+            return Err(CandidateError::Arguments);
+        }
         let m = self.mapping;
         let threaded = args.compute.threads() != 1;
         let prefill = args.prefill()?;
@@ -444,7 +447,30 @@ impl MapArgs {
             cohort_chunks: self.cohort_chunks, cohort, hierarchy_cohorts, hierarchy_preparation_bytes, encoding })
     }
     pub(super) fn question_path(&self) -> Option<&std::path::Path> {
-        self.question.as_ref().map(question::QuestionArgs::path)
+        self.question.as_ref().and_then(question::QuestionArgs::path)
+    }
+    /// Immutable per-record QA policy; the actual question is supplied only by
+    /// the strict population record and is never replaced by a default.
+    #[cfg(feature = "asupersync-runtime")]
+    pub(super) fn question_config(&self, args: &Int4Args, limits: MapLimits,
+        raw: Option<&str>, max_question_bytes: usize)
+        -> Result<crate::batch::source::grouped_int4::question::Int4QuestionDocumentBatchConfig, CandidateError> {
+        let question = self.question.as_ref().ok_or(CandidateError::Arguments)?;
+        if self.kind != Kind::Answer || question.path().is_some() || limits.question_synthesis.is_none() {
+            return Err(CandidateError::Arguments);
+        }
+        let verification = question.verification()?;
+        let mut planning = self.planning(args);
+        planning.max_input_bytes = planning.max_input_bytes.max(max_question_bytes);
+        let config = crate::batch::source::grouped_int4::question::Int4QuestionDocumentBatchConfig {
+            options: question::options(raw)?, budget: self.source.budget(args, limits.common), planning,
+            mapping: limits.mapping, verification, synthesis: limits.question_synthesis,
+            hierarchy: limits.question_hierarchy, max_question_bytes,
+            max_model_work: limits.mapping.max_model_work, max_mask_visits: limits.mapping.max_mask_visits,
+            max_map_verification: limits.mapping.verification, max_verification: verification,
+        };
+        config.validate().map_err(|_| CandidateError::Arguments)?;
+        Ok(config)
     }
     pub(super) fn document_verification(&self, limits: MapLimits) -> Result<GroundingBudget, CandidateError> {
         if let Some(entity) = limits.entities {

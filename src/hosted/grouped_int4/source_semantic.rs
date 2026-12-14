@@ -18,6 +18,9 @@ use crate::{
 
 mod corpus;
 mod document;
+mod question;
+pub use question::{int4_semantic_question_document_corpus_requirements,
+    int4_semantic_question_document_requirements};
 pub use document::{Int4SemanticSourceDocumentHostLimits, Int4SemanticSourceDocumentRequirements,
     int4_semantic_source_document_requirements, int4_source_semantic_document_corpus_requirements};
 #[cfg(all(feature = "metadata-store", target_os = "linux",

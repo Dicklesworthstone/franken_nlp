@@ -7,7 +7,7 @@ use crate::tasks::{
     summarize::SourceCitation,
     source_planning::grouped_int4::long::{
         keyphrases::Int4KeyphraseLimits,
-        question::{SourceQuestion, synthesis::{SourceQuestionSynthesis,
+        question::{SourceQuestion, synthesis::{SourceQuestionSynthesis, QuestionSynthesisLimits,
             hierarchy::QuestionHierarchyLimits}},
         summary::synthesis::{SourceSummarySynthesis, hierarchy::SummaryHierarchyLimits},
     },
@@ -66,8 +66,12 @@ impl Workspace {
 
     pub(super) fn question_synthesis(self, chunks: usize, task: &SourceQuestionSynthesis)
         -> Result<u64, HostedError> {
-        let verification = task.question.verification;
-        let limits = task.limits;
+        self.question_synthesis_limits(chunks, task.question.verification, task.limits)
+    }
+
+    fn question_synthesis_limits(self, chunks: usize,
+        verification: crate::validation::grounded_fields::GroundingBudget, limits: QuestionSynthesisLimits)
+        -> Result<u64, HostedError> {
         let fields = multiply(verification.max_fields as u64,
             (std::mem::size_of::<PassageCitation>() + std::mem::size_of::<SourceCitation>()) as u64)?;
         let spans = multiply(verification.max_matches as u64,
@@ -123,5 +127,23 @@ pub(in crate::hosted::grouped_int4) fn document_bytes(task: &Int4SourceDocumentT
         Int4SourceDocumentTask::QuestionSynthesis(request) => workspace.question_synthesis(chunks, request),
         Int4SourceDocumentTask::QuestionHierarchy { request, limits } =>
             workspace.question_hierarchy(chunks, request, *limits),
+    }
+}
+
+/// The private question is not needed to price evidence, citations or retained
+/// hierarchy transcripts. Dynamic populations use their declared byte bound
+/// separately and never allocate a dummy question for memory quotation.
+pub(in crate::hosted::grouped_int4) fn question_document_bytes(
+    config: crate::batch::source::grouped_int4::question::Int4QuestionDocumentBatchConfig,
+    reserve_bytes: u64) -> Result<u64, HostedError> {
+    let workspace = Workspace { budget: config.budget, mapping: config.mapping, reserve_bytes };
+    let synthesis = config.synthesis.ok_or(HostedError::Limits("INT4 semantic question requires synthesis"))?;
+    let base = workspace.question_synthesis_limits(config.mapping.chunks.max_chunks, config.verification, synthesis)?;
+    match config.hierarchy {
+        Some(hierarchy) => {
+            hierarchy.validate().map_err(map_error)?;
+            sum(&[base, workspace.hierarchy(hierarchy.max_passes, hierarchy.max_levels)?])
+        }
+        None => Ok(base),
     }
 }

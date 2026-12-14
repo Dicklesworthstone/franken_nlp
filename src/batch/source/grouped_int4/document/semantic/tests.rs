@@ -26,7 +26,7 @@ struct Stop(DecodeCancellationKind);
 impl DecodeStepControl for Stop {
     fn checkpoint(&mut self, _: usize) -> Option<DecodeCancellationKind> { Some(self.0) }
 }
-fn model() -> &'static Int4ModelIdentity {
+pub(crate) fn model() -> &'static Int4ModelIdentity {
     static MODEL: OnceLock<Int4ModelIdentity> = OnceLock::new();
     MODEL.get_or_init(|| projection_fixture(WIDTH).0.identity().clone())
 }

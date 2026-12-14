@@ -208,7 +208,7 @@ pub(super) fn execute(args: Int4Args, options: MapArgs, _admitted: MapLimits,
     let budget = options.source.budget(&args, common);
     let (text, task) = if let Some(question) = &options.question {
         if text.trim().is_empty() { return Err(CandidateError::Input); }
-        let question_text = read_input(&mut crate::local_io::open_document(question.path())
+        let question_text = read_input(&mut crate::local_io::open_document(question.path().ok_or(CandidateError::Input)?)
             .map_err(|_| CandidateError::Input)?, question::QUESTION_BYTES)?;
         remaining()?;
         let task = question.task(question_text, option_json.as_deref())?;
