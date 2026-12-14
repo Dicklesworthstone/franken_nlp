@@ -281,3 +281,21 @@ fn all_typed_native_cancellations_survive_a_later_deadline_and_final_verificatio
     }).err().unwrap();
     assert_eq!(error.cancellation(), Some(PollQuota));
 }
+
+// The original logical-window collector retains blank rows and excludes them
+// from native accounting. Scripted completions are not native engine evidence.
+pub(in crate::tasks::source_planning::quantized::long)
+fn complete_synthesis(prepared: &PreparedInt8Question<'_>, abstain: bool) -> Int8QuestionCohortRun {
+    let admitted = ids(prepared); let windows = prepared.cohort_windows(8192).unwrap();
+    prepared.collect_cohorts(&admitted, &windows, &mut Continue, |window, _| {
+        let mut run = scripted(prepared, window);
+        if abstain {
+            for row in &mut run.sequences {
+                let SourceTaskResult::Answer(raw) = &mut row.result else { panic!("answer") };
+                raw.status = AnswerStatus::Abstained; raw.answerable = false;
+                raw.answer = None; raw.citations.clear();
+            }
+        }
+        Ok(run)
+    }).unwrap()
+}

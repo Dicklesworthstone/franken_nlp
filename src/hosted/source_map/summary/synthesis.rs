@@ -1,6 +1,7 @@
 //! One charged hosted invocation for discovery plus evidence-only synthesis.
 use super::*;
 mod hierarchy;
+mod cohort;
 use crate::tasks::{summarize::SUMMARIZE_TASK_VERSION,
     source_planning::quantized::long::summary::synthesis::{SourceSummarySynthesis, Int8SummarySynthesisRun}};
 

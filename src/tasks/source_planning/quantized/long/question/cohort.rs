@@ -55,17 +55,34 @@ impl Int8QuestionPreflight {
         run: &Int8QuestionCohortRun, control: &mut C) -> Result<(), Int8SourceMapError> {
         checkpoint(control)?;
         self.verify_completed_with_control(&run.document, control)?;
+        if run.cohort_chunks != self.cohort_chunks || run.schema_version != 1
+            || run.execution != INT8_QUESTION_COHORT_EXECUTION {
+            return Err(Int8SourceError::InvalidResult.into());
+        }
+        self.check_cohort_schedule_with_control(&run.document, run.cohorts, control)?;
+        let cap = self.max_result_bytes.checked_add(COHORT_ENVELOPE_BYTES).ok_or(Int8SourceMapError::WorkLimit)?;
+        if run.result_binding != result_binding(run, cap, control)? {
+            return Err(Int8SourceError::InvalidResult.into());
+        }
+        checkpoint(control)?; Ok(())
+    }
+
+    /// Logical windows include blank source ranges. Only actual native rows
+    /// contribute discovery engines and group steps in a composed result.
+    pub(in crate::tasks::source_planning::quantized::long)
+    fn check_cohort_schedule_with_control<C: DecodeStepControl>(&self,
+        document: &Int8QuestionRun, stats: Int8SourceMapCohortStats, control: &mut C)
+        -> Result<(), Int8SourceMapError> {
+        checkpoint(control)?;
         let width = self.cohort_chunks;
         if !(1..=MAX_BATCH_ROWS).contains(&width) || self.selected_rows.is_none()
-            || run.cohort_chunks != width || run.schema_version != 1
-            || run.execution != INT8_QUESTION_COHORT_EXECUTION
-            || run.document.mapped.map_batches() != self.chunks.div_ceil(width)
-            || run.cohorts.chunks != self.native_chunks as u64
-            || run.cohorts.planned_work != self.work || run.cohorts.model_work != run.document.model_work {
+            || document.mapped.map_batches() != self.chunks.div_ceil(width)
+            || stats.chunks != self.native_chunks as u64
+            || stats.planned_work != self.work || stats.model_work != document.model_work {
             return Err(Int8SourceError::InvalidResult.into());
         }
         let mut cohorts = 0_u64; let mut steps = 0_u64; let mut longest = 0_u64; let mut native = false;
-        for (index, chunk) in run.document.mapped.root().value().chunks().enumerate() {
+        for (index, chunk) in document.mapped.root().value().chunks().enumerate() {
             checkpoint(control)?;
             if chunk.status != QuestionChunkStatus::WhitespaceOnly {
                 native = true;
@@ -80,9 +97,7 @@ impl Int8QuestionPreflight {
                 native = false; longest = 0;
             }
         }
-        let cap = self.max_result_bytes.checked_add(COHORT_ENVELOPE_BYTES).ok_or(Int8SourceMapError::WorkLimit)?;
-        if cohorts == 0 || run.cohorts.cohorts != cohorts || run.cohorts.group_steps != steps
-            || run.result_binding != result_binding(run, cap, control)? {
+        if cohorts == 0 || stats.cohorts != cohorts || stats.group_steps != steps {
             return Err(Int8SourceError::InvalidResult.into());
         }
         checkpoint(control)?; Ok(())
@@ -342,4 +357,4 @@ fn reserved<T>(count: usize) -> Result<Vec<T>, Int8SourceMapError> {
     let mut values = Vec::new(); values.try_reserve_exact(count).map_err(|_| Int8SourceMapError::Allocation)?; Ok(values)
 }
 
-#[cfg(test)] mod tests;
+#[cfg(test)] pub(super) mod tests;

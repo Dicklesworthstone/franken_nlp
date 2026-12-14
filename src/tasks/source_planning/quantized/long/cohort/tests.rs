@@ -286,3 +286,22 @@ fn terminal_checkpoint_preserves_an_earlier_native_cancellation_cause() {
     }).err().unwrap();
     assert_eq!(error.cancellation(), Some(DecodeCancellationKind::PollQuota));
 }
+
+// Synthesis fixtures use the same private window collector and source
+// finalizers. These scripted rows make no native execution or quality claim.
+pub(in crate::tasks::source_planning::quantized::long)
+fn complete_summary(prepared: &PreparedInt8SourceMap<'_>, options: SummaryOptions,
+    eos: u32, empty: bool) -> Int8SourceMapCohortRun {
+    let admitted = ids(prepared); let windows = prepared.cohort_windows(8192).unwrap();
+    let task = SourceMapTask::Summarize(options);
+    prepared.collect_cohorts(&admitted, &windows, &mut Continue, |window, _| {
+        let mut run = scripted(prepared, &task, window, eos);
+        if empty {
+            for row in &mut run.sequences {
+                let SourceTaskResult::Summarize(raw) = &mut row.result else { panic!("summary") };
+                raw.bullets.clear();
+            }
+        }
+        Ok(run)
+    }).unwrap()
+}

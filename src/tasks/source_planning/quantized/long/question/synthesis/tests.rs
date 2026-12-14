@@ -7,12 +7,12 @@ struct Continue;
 impl DecodeStepControl for Continue { fn checkpoint(&mut self, _: usize) -> Option<DecodeCancellationKind> { None } }
 struct Stop;
 impl DecodeStepControl for Stop { fn checkpoint(&mut self, _: usize) -> Option<DecodeCancellationKind> { Some(DecodeCancellationKind::Deadline) } }
-fn planner() -> SourceTaskPlanner {
+pub(super) fn planner() -> SourceTaskPlanner {
     let controls = pinned_controls::pinned().unwrap();
     let eos = controls.template_controls().entries().iter().find(|e| e.special && e.surface == IM_END).unwrap().id;
     SourceTaskPlanner::pinned(controls.template_controls(), eos).unwrap()
 }
-fn identity(p: &SourceTaskPlanner) -> ExecutionIdentity {
+pub(super) fn identity(p: &SourceTaskPlanner) -> ExecutionIdentity {
     let d = Sha256Digest::of_bytes(b"private synthesis test fixture");
     ExecutionIdentity { schema_version: 1, source_revision: "fixture".to_owned(), logical_model_digest: d,
         artifact_format: "fixture".to_owned(), quant_recipe: "int8-fixture".to_owned(), packing_set_digest: d,
@@ -23,11 +23,11 @@ fn identity(p: &SourceTaskPlanner) -> ExecutionIdentity {
         calibration_digest: d, decision_policy_digest: d, backend_semantic_version: STRICT_INT8_EXECUTION.to_owned(),
         host_class: None, compiler_identity: None }
 }
-fn budget() -> TaskBudget {
+pub(super) fn budget() -> TaskBudget {
     TaskBudget { max_input_tokens: 8192, max_output_tokens: 64, max_output_bytes: 1 << 20,
         max_grammar_states: 4096, max_kv_bytes: 1 << 31 }
 }
-fn limits() -> Int8SourceMapLimits {
+pub(super) fn limits() -> Int8SourceMapLimits {
     Int8SourceMapLimits { chunks: ChunkLimits { max_input_bytes: 8192, max_chunk_bytes: 64, max_chunk_tokens: 64,
         context_tokens: 8192, reserved_tokens: 64, max_chunks: 256, max_tokenizer_calls: 1024 },
         reduction: ExecutionLimits { map_batch_chunks: 2, reduce_fan_in: 2, max_value_bytes: 4 << 20, ..ExecutionLimits::default() },
@@ -35,7 +35,7 @@ fn limits() -> Int8SourceMapLimits {
             projections: ProjectionWork { dot_products: u64::MAX, multiply_accumulates: u64::MAX } },
         mask_limits: MaskWorkLimits::default(), mask_visits_per_chunk: 1000, max_mask_visits: 257_000 }
 }
-fn request() -> SourceQuestionSynthesis {
+pub(super) fn request() -> SourceQuestionSynthesis {
     SourceQuestionSynthesis { question: SourceQuestion { question: "Who is named?".to_owned(),
         options: AnswerOptions::default(), verification: GroundingBudget::default() },
         limits: QuestionSynthesisLimits { max_evidence_passages: 32, max_evidence_bytes: 8192 } }

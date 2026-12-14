@@ -7,6 +7,7 @@ use crate::{
             Int8SourceMapCohortRequirement, Int8SourceMapCohortRun, COHORT_ENVELOPE_BYTES}}},
 };
 mod aggregate;
+pub(super) mod synthesis;
 
 impl<T> SourceMapConfig<T> {
     /// Source/model-independent peak for one simultaneous native chunk window.

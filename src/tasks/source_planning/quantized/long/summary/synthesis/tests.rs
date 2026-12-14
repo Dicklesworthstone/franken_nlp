@@ -10,16 +10,16 @@ impl DecodeStepControl for Control {
     }
 }
 fn continuing() -> Control { Control { calls: 0, stop: usize::MAX } }
-fn planner() -> SourceTaskPlanner {
+pub(super) fn planner() -> SourceTaskPlanner {
     let registry = pinned_controls::pinned().unwrap(); let c = registry.template_controls();
     let eos = c.entries().iter().find(|e| e.special && e.surface == crate::template::IM_END).unwrap().id;
     SourceTaskPlanner::pinned(c, eos).unwrap()
 }
-fn budget() -> TaskBudget {
+pub(super) fn budget() -> TaskBudget {
     TaskBudget { max_input_tokens: 8192, max_output_tokens: 64, max_output_bytes: 1 << 20,
         max_grammar_states: 4096, max_kv_bytes: 1 << 31 }
 }
-fn identity(p: &SourceTaskPlanner) -> ExecutionIdentity {
+pub(super) fn identity(p: &SourceTaskPlanner) -> ExecutionIdentity {
     let d = Sha256Digest::of_bytes(b"summary-synthesis-pinned-planning-fixture");
     ExecutionIdentity { schema_version: 1, source_revision: "fixture".to_owned(), logical_model_digest: d,
         artifact_format: "fixture".to_owned(), quant_recipe: "int8-fixture".to_owned(), packing_set_digest: d,
@@ -31,7 +31,7 @@ fn identity(p: &SourceTaskPlanner) -> ExecutionIdentity {
         calibration_digest: d, decision_policy_digest: d, backend_semantic_version: STRICT_INT8_EXECUTION.to_owned(),
         host_class: None, compiler_identity: None }
 }
-fn mapping() -> Int8SourceMapLimits {
+pub(super) fn mapping() -> Int8SourceMapLimits {
     Int8SourceMapLimits {
         chunks: ChunkLimits { max_input_bytes: 4096, max_chunk_bytes: 6, max_chunk_tokens: 6,
             context_tokens: 8192, reserved_tokens: 64, max_chunks: 64, max_tokenizer_calls: 1024 },
@@ -40,7 +40,7 @@ fn mapping() -> Int8SourceMapLimits {
         mask_limits: MaskWorkLimits::default(), mask_visits_per_chunk: 1000, max_mask_visits: 64_000,
     }
 }
-fn request() -> SourceSummarySynthesis {
+pub(super) fn request() -> SourceSummarySynthesis {
     SourceSummarySynthesis { map_options: SummaryOptions::default(), synthesis_options: SummaryOptions::default(),
         limits: SummarySynthesisLimits { max_evidence_segments: 64, max_evidence_bytes: 4096,
             verification: GroundingBudget::default() } }

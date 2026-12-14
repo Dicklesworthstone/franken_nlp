@@ -6,6 +6,8 @@ use crate::native_engine::portable_int8::ProjectionWork;
 mod evidence;
 /// Explicit bounded quotation selection when all evidence exceeds one context.
 pub mod hierarchy;
+/// Native selected-row discovery followed by the original scalar evidence pass.
+pub mod cohort;
 
 pub const INT8_QUESTION_SYNTHESIS_EXECUTION: &str = "portable-int8-question-verbatim-evidence-synthesis-v1";
 const SEMANTICS: &str = "answer-from-collected-quotes-not-full-document-equivalence-v1";
@@ -159,11 +161,36 @@ impl SourceTaskPlanner {
         request: &SourceQuestionSynthesis, budget: TaskBudget, context: &PlanContext<'_>,
         planning: SourcePlanningLimits, mapping: Int8SourceMapLimits, control: &mut C)
         -> Result<PreparedInt8QuestionSynthesis<'s>, Int8SourceMapError> {
+        self.plan_int8_question_synthesis_strategy(source, request, budget, context, planning, mapping, None, control)
+    }
+
+    /// Select discovery projection before reserving the complete invocation.
+    /// The final evidence pass keeps the unchanged dense scalar reservation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_int8_question_synthesis_selected_with_control<'s, C: DecodeStepControl>(&self, source: &'s str,
+        request: &SourceQuestionSynthesis, budget: TaskBudget, context: &PlanContext<'_>,
+        planning: SourcePlanningLimits, mapping: Int8SourceMapLimits,
+        selected: constrained_int8::sparse::Int8JsonSparseLimits, control: &mut C)
+        -> Result<PreparedInt8QuestionSynthesis<'s>, Int8SourceMapError> {
+        selected.validate().map_err(Int8SourceError::from)?;
+        self.plan_int8_question_synthesis_strategy(source, request, budget, context, planning, mapping, Some(selected), control)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_int8_question_synthesis_strategy<'s, C: DecodeStepControl>(&self, source: &'s str,
+        request: &SourceQuestionSynthesis, budget: TaskBudget, context: &PlanContext<'_>,
+        planning: SourcePlanningLimits, mapping: Int8SourceMapLimits,
+        selected: Option<constrained_int8::sparse::Int8JsonSparseLimits>, control: &mut C)
+        -> Result<PreparedInt8QuestionSynthesis<'s>, Int8SourceMapError> {
         checkpoint(control)?;
         let operation = self.retain_map_document_operation().map_err(Int8SourceError::from)?;
         let (discovery_limits, reserve) = reserve(request.limits, budget, planning, mapping)?;
-        let map = self.plan_int8_question_with_control(source, &request.question, budget, context,
-            planning, discovery_limits, control)?;
+        let map = match selected {
+            Some(selected) => self.plan_int8_question_selected_with_control(source, &request.question, budget, context,
+                planning, discovery_limits, selected, control),
+            None => self.plan_int8_question_with_control(source, &request.question, budget, context,
+                planning, discovery_limits, control),
+        }?;
         let expected = expectation(map.preflight_metadata(), reserve, request.limits, mapping, control)?;
         checkpoint(control)?;
         Ok(PreparedInt8QuestionSynthesis { source, question: copy(&request.question.question)?, map, operation,

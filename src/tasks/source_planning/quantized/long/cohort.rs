@@ -17,6 +17,9 @@ use crate::{
 #[cfg(any(feature = "asupersync-runtime", test))]
 use crate::native_engine::strict_int8::projection::Int8ProjectionExecutor;
 
+/// Sequential cohort discovery and scalar synthesis with a private completion seal.
+pub mod synthesis;
+
 pub const INT8_SOURCE_MAP_COHORT_EXECUTION: &str = "portable-int8-selected-source-document-cohorts-v1";
 pub const COHORT_ENVELOPE_BYTES: u64 = 4096;
 
@@ -104,17 +107,34 @@ impl Int8SourceMapPreflight {
         run: &Int8SourceMapCohortRun, control: &mut C) -> Result<(), Int8SourceMapError> {
         checkpoint(control)?;
         self.verify_completed_with_control(&run.document, control)?;
+        if run.cohort_chunks != self.cohort_chunks || run.schema_version != 1
+            || run.execution != INT8_SOURCE_MAP_COHORT_EXECUTION {
+            return Err(Int8SourceError::InvalidResult.into());
+        }
+        self.check_cohort_schedule_with_control(&run.document, run.cohorts, control)?;
+        let cap = self.max_result_bytes.checked_add(COHORT_ENVELOPE_BYTES).ok_or(Int8SourceMapError::WorkLimit)?;
+        if run.result_binding != result_binding(run, cap, control)? {
+            return Err(Int8SourceError::InvalidResult.into());
+        }
+        checkpoint(control)?; Ok(())
+    }
+
+    /// Reuse the exact discovery schedule after a composed task has verified
+    /// the original semantic completion. This does not create a native receipt.
+    pub(in crate::tasks::source_planning::quantized::long)
+    fn check_cohort_schedule_with_control<C: DecodeStepControl>(&self,
+        document: &Int8SourceMapRun, stats: Int8SourceMapCohortStats, control: &mut C)
+        -> Result<(), Int8SourceMapError> {
+        checkpoint(control)?;
         if !(1..=MAX_BATCH_ROWS).contains(&self.cohort_chunks)
-            || run.cohort_chunks != self.cohort_chunks || run.schema_version != 1
-            || run.execution != INT8_SOURCE_MAP_COHORT_EXECUTION
-            || run.cohorts.cohorts != self.chunks.div_ceil(self.cohort_chunks) as u64
-            || run.cohorts.cohorts != run.document.mapped.map_batches() as u64
-            || run.cohorts.chunks != self.chunks as u64
-            || run.cohorts.planned_work != self.work || run.cohorts.model_work != run.document.model_work {
+            || stats.cohorts != self.chunks.div_ceil(self.cohort_chunks) as u64
+            || stats.cohorts != document.mapped.map_batches() as u64
+            || stats.chunks != self.chunks as u64
+            || stats.planned_work != self.work || stats.model_work != document.model_work {
             return Err(Int8SourceError::InvalidResult.into());
         }
         let mut steps = 0_u64; let mut longest = 0_u64;
-        for (index, row) in run.document.mapped.root().value().chunks().enumerate() {
+        for (index, row) in document.mapped.root().value().chunks().enumerate() {
             checkpoint(control)?;
             longest = longest.max(row.native.model_work.forward_positions);
             if (index + 1) % self.cohort_chunks == 0 || index + 1 == self.chunks {
@@ -122,9 +142,7 @@ impl Int8SourceMapPreflight {
                 longest = 0;
             }
         }
-        let cap = self.max_result_bytes.checked_add(COHORT_ENVELOPE_BYTES).ok_or(Int8SourceMapError::WorkLimit)?;
-        if run.cohorts.group_steps != steps || steps == 0
-            || run.result_binding != result_binding(run, cap, control)? {
+        if stats.group_steps != steps || steps == 0 {
             return Err(Int8SourceError::InvalidResult.into());
         }
         checkpoint(control)?; Ok(())
@@ -443,4 +461,4 @@ fn reserved<T>(count: usize) -> Result<Vec<T>, Int8SourceMapError> {
     let mut values = Vec::new(); values.try_reserve_exact(count).map_err(|_| Int8SourceMapError::Allocation)?; Ok(values)
 }
 
-#[cfg(test)] mod tests;
+#[cfg(test)] pub(super) mod tests;

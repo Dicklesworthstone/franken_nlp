@@ -121,13 +121,17 @@ fn input_bytes(source_capacity: usize, config: &SourceMapConfig<SourceQuestion>,
 /// alongside all retained lifted evidence, including on refusal paths.
 fn question_reduction_bytes(config: &SourceMapConfig<SourceQuestion>, chunks: usize)
     -> Result<u64, HostedError> {
-    let verification = config.task.verification;
+    sum(&[reduction_bytes(config, chunks)?, question_verification_bytes(config.task.verification)?])
+}
+
+fn question_verification_bytes(verification: crate::validation::grounded_fields::GroundingBudget)
+    -> Result<u64, HostedError> {
     let fields = (verification.max_fields as u64).checked_mul(std::mem::size_of::<SourceFieldEvidence>() as u64)
         .ok_or(HostedError::Limits("INT8 question verification field arithmetic"))?;
     let spans = (verification.max_matches as u64).checked_mul(std::mem::size_of::<VerifiedSourceSpan>() as u64)
         .and_then(|bytes| bytes.checked_mul(2))
         .ok_or(HostedError::Limits("INT8 question verification occurrence arithmetic"))?;
-    sum(&[reduction_bytes(config, chunks)?, fields, spans])
+    sum(&[fields, spans])
 }
 
 #[cfg(test)] mod tests;

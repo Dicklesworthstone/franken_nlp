@@ -23,6 +23,8 @@ production graph and DSR prerequisites remain separate blockers.
 | Complete exact summary reduction | `NlpEngine::summarize_int8_source_cohorts` | `NlpEngine::summarize_int8_source_cohorts_with_threads` |
 | Complete exact keyphrase reduction | `NlpEngine::keyphrases_int8_source_cohorts` | `NlpEngine::keyphrases_int8_source_cohorts_with_threads` |
 | Independent passage QA | `NlpEngine::answer_int8_document_cohorts` | `NlpEngine::answer_int8_document_cohorts_with_threads` |
+| Flat cited-summary synthesis | `NlpEngine::synthesize_int8_summary_cohorts` | `NlpEngine::synthesize_int8_summary_cohorts_with_threads` |
+| Flat document-answer synthesis | `NlpEngine::synthesize_int8_document_answer_cohorts` | `NlpEngine::synthesize_int8_document_answer_cohorts_with_threads` |
 
 All families accept the existing resident model, owned source, shared planner
 and vocabulary, map configuration, explicit `Int8JsonSparseLimits`, kernel and
@@ -56,6 +58,20 @@ lower-level prepared map exposes `execute_summary_cohorts_with_control` and
 `execute_keyphrases_cohorts_with_control` for callers that already own native
 memory and the model.
 
+Flat synthesis uses `SourceMapConfig<SourceSummarySynthesis>` or
+`SourceMapConfig<SourceQuestionSynthesis>`. It runs the complete original
+discovery map in native cohorts, verifies that map, then uses the existing
+single evidence-only synthesis pass. Every discovery engine has dropped
+before a fresh scalar engine allocates its context. The scalar engine is
+created only when verified evidence exists; empty evidence preserves the
+original abstention behavior. One persistent numerical team can serve both
+phases without retaining discovery contexts during the continuation.
+
+The prepared synthesis types expose `cohort_requirements`,
+`preflight_cohorts_with_control` and `execute_cohorts_with_control`.
+Hierarchical synthesis and durable/corpus scheduling retain their separate
+entrypoints.
+
 ## Selected projection before admission
 
 `Int8ExtractionBatchPlanner::plan_document_selected_with_control` and
@@ -71,6 +87,15 @@ Object extraction uses
 `preflight_int8_question_selected_with_control`. They install the selected
 policy before summing complete-document work, while preserving both original
 and partial schema authorities or the exact repeated question and manifest.
+
+Flat synthesis starts with
+`SourceTaskPlanner::plan_int8_summary_synthesis_selected_with_control` or
+`plan_int8_question_synthesis_selected_with_control`. Only discovery receives
+the selected-row policy. Planning first reserves the complete dense final
+pass, then admits selected discovery within the remaining original model
+work and mask allowances. A small selected-row ceiling cannot discount the
+final pass. The same retained document-encoding operation spans discovery
+and evidence compilation; no phase receives a fresh compact-input ledger.
 
 `max_rows_per_step` ranges from 1 through 166144. Every legal token remains a
 candidate: if the complete legal set exceeds the ceiling, decoding refuses
@@ -103,6 +128,22 @@ verification fields plus two sets of occurrence spans. Native token arrays
 remain in transient workspace/reduction storage; the final QA result has a
 tokenless output claim. The same verification reservation also applies to
 ordinary hosted QA.
+
+`SourceMapConfig::synthesis_cohort_requirements` and prepared synthesis plans
+add the full scalar context through
+`Int8SourceMapCohortRequirement::with_synthesis_context`. KV, RoPE and native
+scratch use the componentwise maximum of the discovery-window peak and the
+scalar continuation. They are sequential physical allocations; the
+continuation's original per-task KV limit still applies even if discovery
+uses short windows or ultimately yields no evidence. Input, plans, complete
+discovery, evidence preparation, verification and final-output claims remain
+separate simultaneous charges.
+
+The synthesis host retains those claims through physical team join.
+Summary output storage includes all discovery token transcripts and the one
+final transcript. QA independently funds the original verification fields,
+two occurrence-span sets and question capacity; its final envelope does not
+retain native token IDs.
 
 The quote includes all simultaneous native contexts, native scratch and RoPE,
 decoder/task workspace, and the complete transient per-row result envelopes.
@@ -160,6 +201,19 @@ while all native results are retained, then seals those counters alongside
 the reduced output; a final top-k result cannot reconstruct discarded rows.
 An equal-length foreign source or a changed scan limit cannot authorize the
 completion.
+
+Synthesis returns `Int8SummarySynthesisCohortRun` or
+`Int8QuestionSynthesisCohortRun`. Their `document` is the original complete
+synthesis result, while `discovery_cohorts` reports only the physical
+discovery schedule. Final scalar work remains in the document's synthesis
+accounting and is not counted as another discovery row or window. Preserve
+the original synthesis preflight and call
+`verify_completed_cohorts_with_control` before accepting the result.
+Verification checks the original nested completions, the actual discovery
+schedule and a private binding over the complete outer envelope. Changing
+either phase, its source/request authority or a schedule counter refuses
+publication. QA blank ranges retain the original logical coverage without
+becoming native discovery rows.
 
 Extraction retains exact JSON strings, including bounded decimal spellings;
 it does not round-trip them through a numeric JSON value. Source membership

@@ -14,6 +14,8 @@ use crate::validation::grounded_fields::scan_occurrences;
 mod evidence;
 /// Separate opt-in hierarchical quote compression; the single-pass API is unchanged.
 pub mod hierarchy;
+/// Native selected-row discovery followed by the original scalar quote-only pass.
+pub mod cohort;
 
 pub const INT8_SUMMARY_SYNTHESIS_EXECUTION: &str = "portable-int8-verbatim-evidence-summary-synthesis-v1";
 const SEMANTICS: &str = "summary-from-collected-quotes-not-full-document-equivalence-v1";
@@ -199,6 +201,27 @@ impl SourceTaskPlanner {
         request: SourceSummarySynthesis, budget: TaskBudget, context: &PlanContext<'_>,
         planning: SourcePlanningLimits, mapping: Int8SourceMapLimits, control: &mut C)
         -> Result<PreparedInt8SummarySynthesis<'s>, Int8SourceMapError> {
+        self.plan_int8_summary_synthesis_strategy(source, request, budget, context, planning, mapping, None, control)
+    }
+
+    /// Install selected projection for discovery before whole-document work
+    /// admission. The final synthesis retains its full dense work reservation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_int8_summary_synthesis_selected_with_control<'s, C: DecodeStepControl>(&self, source: &'s str,
+        request: SourceSummarySynthesis, budget: TaskBudget, context: &PlanContext<'_>,
+        planning: SourcePlanningLimits, mapping: Int8SourceMapLimits,
+        selected: constrained_int8::sparse::Int8JsonSparseLimits, control: &mut C)
+        -> Result<PreparedInt8SummarySynthesis<'s>, Int8SourceMapError> {
+        selected.validate().map_err(Int8SourceError::from)?;
+        self.plan_int8_summary_synthesis_strategy(source, request, budget, context, planning, mapping, Some(selected), control)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_int8_summary_synthesis_strategy<'s, C: DecodeStepControl>(&self, source: &'s str,
+        request: SourceSummarySynthesis, budget: TaskBudget, context: &PlanContext<'_>,
+        planning: SourcePlanningLimits, mapping: Int8SourceMapLimits,
+        selected: Option<constrained_int8::sparse::Int8JsonSparseLimits>, control: &mut C)
+        -> Result<PreparedInt8SummarySynthesis<'s>, Int8SourceMapError> {
         checkpoint(control)?;
         let operation = self.retain_map_document_operation().map_err(Int8SourceError::from)?;
         request.validate(planning)?;
@@ -209,7 +232,12 @@ impl SourceTaskPlanner {
         let capacity = self.int8_map_capacity_with_control(&task, budget, context, planning, control)?;
         let mut discovery_limits = discovery_limits;
         discovery_limits.chunks = capacity.constrain_chunks(discovery_limits.chunks)?;
-        let map = self.plan_int8_map_with_control(source, &task, budget, context, planning, discovery_limits, control)?;
+        let map = match selected {
+            Some(selected) => self.plan_int8_map_selected_with_control(source, &task, budget, context,
+                planning, discovery_limits, selected, control),
+            None => self.plan_int8_map_with_control(source, &task, budget, context,
+                planning, discovery_limits, control),
+        }?;
         let last = map.chunks.chunks().last().ok_or(Int8SourceMapError::EmptySource)?.span();
         let request_binding = binding::document_request(b"fnlp-int8-summary-synthesis-request-v1",
             source, &(request.map_options, request.synthesis_options, request.limits.max_evidence_segments,

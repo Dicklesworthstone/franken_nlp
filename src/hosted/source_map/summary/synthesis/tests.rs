@@ -5,7 +5,7 @@ use crate::{execution_identity::{NumericsProfile, ThinkingMode, ToolMode},
     tasks::{mapreduce::{ChunkLimits, ExecutionLimits}, summarize::SummaryOptions,
         source_planning::quantized::long::summary::synthesis::SummarySynthesisLimits},
     validation::grounded_fields::GroundingBudget};
-fn config() -> SourceMapConfig<SourceSummarySynthesis> {
+pub(super) fn config() -> SourceMapConfig<SourceSummarySynthesis> {
     let d = Sha256Digest::of_bytes(b"host-summary-synthesis-model-free-fixture");
     SourceMapConfig {
         identity: ExecutionIdentity { schema_version: 1, source_revision: "fixture".to_owned(), logical_model_digest: d,

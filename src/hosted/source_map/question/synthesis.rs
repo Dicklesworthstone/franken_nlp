@@ -4,6 +4,7 @@ use crate::tasks::source_planning::quantized::long::question::synthesis::{
     SourceQuestionSynthesis, Int8QuestionSynthesisRun, QuestionSynthesisLimits};
 use crate::validation::grounded_fields::GroundingBudget;
 mod hierarchy;
+mod cohort;
 
 impl NlpEngine {
     /// The final pass is funded before discovery. All stages use the original
