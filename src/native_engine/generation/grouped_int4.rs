@@ -232,6 +232,8 @@ impl<C: DecodeStepControl> Driver for Int4Session<'_, '_, C> {
 }
 
 mod prefill;
+mod prefix;
+pub use prefix::{INT4_PREFIX_GENERATION_VERSION, Int4PrefixGenerationBudget};
 pub mod batch;
 
 #[cfg(test)] mod tests;

@@ -220,6 +220,30 @@ fn check_work(work: Int4Work, budget: Int4RunBudget) -> Result<(), StrictInt4Err
 }
 
 impl<'weights> StrictInt4Engine<'weights> {
+    /// Authenticate the current generation plan against the imported prefix,
+    /// including its exact role/namespace/key and current kernel/group route.
+    /// Matching position counts alone never authorize reuse of private KV.
+    pub(crate) fn validate_prefix_input<C: DecodeStepControl>(
+        &self, identity: &ExecutionIdentity, input: PrefixInput<'_>, control: &mut C,
+    ) -> Result<usize, StrictInt4Error> {
+        let prefix = self.prefix.as_ref().ok_or(StrictInt4Error::Prefix)?;
+        let positions = prefix.positions();
+        if self.state.active || self.state.poisoned {
+            return Err(StrictInt4Error::EngineUnavailable);
+        }
+        if self.cache.prefix_positions() != positions || !self.cache.all_slots_have_len(positions) {
+            return Err(StrictInt4Error::Cache);
+        }
+        let route = PrefixRoute::strict_int4(self.weights.group_width(), self.kernel)
+            .map_err(|_| StrictInt4Error::Prefix)?;
+        prefix.0.key.check(identity, route, input, self.cache.capacity_positions(), control)
+            .map_err(|error| match error {
+                PrefixError::Cancelled(cause) => StrictInt4Error::Cancelled(cause),
+                _ => StrictInt4Error::Prefix,
+            })?;
+        Ok(positions)
+    }
+
     /// Authenticate before allocation and share immutable pages without
     /// copying their final partial page. Logical positions include the prefix;
     /// fresh session work counts only newly executed forwards/projections.

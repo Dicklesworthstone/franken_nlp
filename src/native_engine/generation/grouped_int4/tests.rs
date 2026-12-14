@@ -2,6 +2,8 @@
 use super::*;
 use super::super::tests::{BoundaryCancellation, CANCELLATION_KINDS, CancellingDecoder, CancellingSink};
 
+mod prefix;
+
 fn identity(width: usize) -> ExecutionIdentity {
     let d = Sha256Digest::of_bytes(b"synthetic-int4-fixture");
     ExecutionIdentity { schema_version: 1, source_revision: PINNED_REVISION.to_owned(), logical_model_digest: d,
