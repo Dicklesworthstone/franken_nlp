@@ -18,11 +18,11 @@ fn rewind<C: DecodeStepControl>(cache: &mut KvCache, state: &mut RunState,
     hidden: &mut Option<Vec<Bf16>>, positions: usize, control: &mut C) -> Result<(), StrictInt8Error> {
     state.check()?;
     let completed = cache.len_for_slot(0).map_err(|_| StrictInt8Error::Cache)?;
-    if positions > completed || !cache.all_slots_have_len(completed) {
+    if positions < cache.prefix_positions() || positions > completed || !cache.all_slots_have_len(completed) {
         return Err(StrictInt8Error::Cache);
     }
     // Once replay begins, cancellation before or after truncation is fatal to
-    // this session. Its existing Drop guard clears all 44 logical slots.
+    // this session. Its Drop guard clears private work and retains the immutable baseline.
     state.poisoned = true;
     poll(control)?;
     cache.rewind_completed(positions).map_err(|_| StrictInt8Error::Cache)?;

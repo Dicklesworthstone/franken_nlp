@@ -33,6 +33,8 @@ use super::{
     tensor::Bf16,
 };
 mod weights;
+pub mod prefix;
+pub use prefix::{Int8Prefix, Int8PrefixBudget, Int8PrefixError, Int8PrefixMemoryRequirement, prepare_int8_prefix};
 pub(crate) mod projection;
 pub use weights::Int8WeightView;
 use weights::Int8Layer;
@@ -47,7 +49,7 @@ pub const STRICT_INT8_EXECUTION: &str = "portable-int8-bf16-rails-eager-gqa-v1";
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StrictInt8Error {
     Weights, Input, Context, Memory, Work, Allocation, Cache, Rope, Attention,
-    Primitive, Boundary, EmptyHidden, EngineUnavailable, ProjectionExecutor, Linear(LinearError),
+    Primitive, Boundary, EmptyHidden, EngineUnavailable, ProjectionExecutor, Prefix, Linear(LinearError),
     Cancelled(DecodeCancellationKind),
 }
 impl fmt::Display for StrictInt8Error {
@@ -67,6 +69,7 @@ impl fmt::Display for StrictInt8Error {
             Self::EmptyHidden => "strict int8 projection requires a completed forward",
             Self::EngineUnavailable => "strict int8 engine is active or poisoned",
             Self::ProjectionExecutor => "strict int8 admitted projection executor refused or failed",
+            Self::Prefix => "strict int8 immutable prefix route refused",
             Self::Linear(_) => "strict int8 projection failed",
             Self::Cancelled(_) => "strict int8 execution cancelled",
         })
@@ -353,6 +356,7 @@ impl RunState {
 pub struct StrictInt8Engine<'weights> {
     weights: Int8WeightView<'weights>, cache: KvCache, rope: RopeTablesF32,
     activation: ActivationBuffer, workspace: DecoderWorkspace, state: RunState,
+    prefix: Option<Int8Prefix>,
     // Keep the public Send + Sync auto-traits when a private coordinator owns
     // Send-only reply receivers. Exclusive methods use get_mut(); this slot
     // never takes a runtime lock or enters the host with a lock held.
@@ -365,7 +369,7 @@ impl<'weights> StrictInt8Engine<'weights> {
             rope: RopeTablesF32::nanbeige(context).map_err(|_| StrictInt8Error::Rope)?,
             activation: ActivationBuffer::try_new(I)?,
             workspace: DecoderWorkspace::try_new(context).map_err(|_| StrictInt8Error::Allocation)?,
-            state: RunState::default(), projection: Mutex::new(None) })
+            state: RunState::default(), prefix: None, projection: Mutex::new(None) })
     }
     /// Install one already hardware-checked kernel for all decoder/head rows.
     /// Existing callers retain the process-selected handle in their view.
@@ -386,23 +390,41 @@ impl<'weights> StrictInt8Engine<'weights> {
     pub fn artifact_identity(&self) -> &ArtifactIdentity { self.weights.identity }
     pub fn kv_cache(&self) -> &KvCache { &self.cache }
     pub fn is_poisoned(&self) -> bool { self.state.poisoned }
+    /// Open a cold sequence. Prepared task drivers rely on position zero.
     pub fn session<'run, C: DecodeStepControl>(&'run mut self, budget: Int8RunBudget, control: &'run mut C)
         -> Result<Int8Session<'run, 'weights, C>, StrictInt8Error> {
-        if !self.cache.all_slots_have_len(0) { return Err(StrictInt8Error::Cache); }
+        if self.prefix.is_some() { return Err(StrictInt8Error::Prefix); }
+        self.open_session(budget, control)
+    }
+    /// Explicitly resume an imported immutable prefix. Work starts at zero;
+    /// positions and attention context start at the completed prefix length.
+    pub fn prefix_session<'run, C: DecodeStepControl>(&'run mut self, budget: Int8RunBudget, control: &'run mut C)
+        -> Result<Int8Session<'run, 'weights, C>, StrictInt8Error> {
+        if self.prefix.is_none() { return Err(StrictInt8Error::Prefix); }
+        self.open_session(budget, control)
+    }
+    fn open_session<'run, C: DecodeStepControl>(&'run mut self, budget: Int8RunBudget, control: &'run mut C)
+        -> Result<Int8Session<'run, 'weights, C>, StrictInt8Error> {
+        let baseline = self.prefix.as_ref().map_or(0, Int8Prefix::positions);
+        if self.cache.prefix_positions() != baseline || !self.cache.all_slots_have_len(baseline) {
+            return Err(StrictInt8Error::Cache);
+        }
+        if self.state.active || self.state.poisoned { return Err(StrictInt8Error::EngineUnavailable); }
         // Builder chaining must not change the kernel after an executor was
         // bound. A mismatched model or kernel refuses before session mutation.
         if let Some(executor) = self.projection.get_mut().map_err(|_| StrictInt8Error::ProjectionExecutor)?.as_ref() {
             projection::check_binding(self.weights.artifact_identity(), self.weights.kernel_kind(), &**executor)?;
         }
+        let hidden = self.prefix.as_ref().map(|prefix| prefix.session_hidden(self.weights.kernel_kind(), control)).transpose()?;
         self.state.open()?;
         Ok(Int8Session { engine: self, control, remaining_positions: budget.max_forward_positions,
             remaining_attention: budget.max_attention_pairs, ledger: ProjectionLedger::new(budget.max_projection_work),
-            hidden: None, work: Int8Work::default() })
+            hidden, work: Int8Work::default() })
     }
 }
 
-/// RAII request/sequence. Drop clears all 44 logical slots while retaining
-/// storage. Errors during native work, cancellation and unwinding poison the
+/// RAII request/sequence. Drop clears private suffix positions while retaining
+/// their storage and any imported immutable baseline. Errors during native work, cancellation and unwinding poison the
 /// engine. Forgetting a session leaves active=true and blocks future admission.
 /// Budget preflight refusals before native work do not destroy a valid prefix.
 pub struct Int8Session<'run, 'weights, C: DecodeStepControl> {
@@ -497,7 +519,7 @@ impl<C: DecodeStepControl> Drop for Int8Session<'_, '_, C> {
 fn end_session(cache: &mut KvCache, state: &mut RunState) {
     // Also covers an unwind in a task's sampler/decoder/sink BETWEEN forwards.
     state.poisoned |= std::thread::panicking();
-    cache.clear(); state.active = false;
+    cache.reset_to_prefix(); state.active = false;
 }
 
 struct Executor<'a, 'executor, C> {

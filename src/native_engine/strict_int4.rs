@@ -27,6 +27,8 @@ pub mod weights;
 pub mod scoring;
 pub mod prefill;
 pub mod cohort;
+pub mod prefix;
+pub use prefix::{Int4Prefix, Int4PrefixBudget, Int4PrefixError, Int4PrefixMemoryRequirement, prepare_int4_prefix};
 pub(crate) mod projection;
 pub use weights::{Int4ModelError, Int4ModelIdentity, Int4ModelLoadBudget,
     Int4ModelLoadRequirement, Int4ModelWeights};
@@ -43,7 +45,7 @@ pub const STRICT_INT4_EXECUTION: &str = "grouped-int4-bf16-rails-eager-gqa-v1";
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StrictInt4Error {
     Input, Context, Memory, Work, Allocation, Cache, Rope, Attention,
-    Primitive, Boundary, EmptyHidden, EngineUnavailable, ProjectionExecutor,
+    Primitive, Boundary, EmptyHidden, EngineUnavailable, ProjectionExecutor, Prefix,
     Linear(GroupedInt4Error), Cancelled(DecodeCancellationKind),
 }
 impl fmt::Display for StrictInt4Error {
@@ -62,6 +64,7 @@ impl fmt::Display for StrictInt4Error {
             Self::EmptyHidden => "strict INT4 projection requires a completed forward",
             Self::EngineUnavailable => "strict INT4 engine is active or poisoned",
             Self::ProjectionExecutor => "strict INT4 admitted projection executor refused or failed",
+            Self::Prefix => "strict INT4 immutable prefix route refused",
             Self::Linear(_) => "strict INT4 group-scaled projection failed",
             Self::Cancelled(_) => "strict INT4 execution cancelled",
         })
@@ -184,6 +187,7 @@ pub struct StrictInt4Engine<'weights> {
     weights: &'weights Int4ModelWeights, cache: KvCache, rope: RopeTablesF32,
     activation: ActivationBuffer, workspace: DecoderWorkspace,
     unpack: Vec<i8>, kernel: PackedInt4Kernel, state: RunState,
+    prefix: Option<Int4Prefix>,
     // Preserve the engine's public Send + Sync auto-traits even when its
     // private coordinator owns a Send-only reply receiver. Exclusive engine
     // methods use get_mut(); this slot is never locked at runtime.
@@ -197,7 +201,7 @@ impl<'weights> StrictInt4Engine<'weights> {
             activation: ActivationBuffer::try_new(I)?,
             workspace: DecoderWorkspace::try_new(context).map_err(|_| StrictInt4Error::Allocation)?,
             unpack: filled(weights.group_width(), 0_i8)?,
-            kernel: PackedInt4Kernel::scalar(), state: RunState::default(), projection: Mutex::new(None) })
+            kernel: PackedInt4Kernel::scalar(), state: RunState::default(), prefix: None, projection: Mutex::new(None) })
     }
     /// The caller supplies a real-host-checked handle before opening a session.
     pub fn with_kernel(mut self, kernel: PackedInt4Kernel) -> Self { self.kernel = kernel; self }
@@ -216,22 +220,41 @@ impl<'weights> StrictInt4Engine<'weights> {
     pub fn model_identity(&self) -> &Int4ModelIdentity { self.weights.identity() }
     pub fn kv_cache(&self) -> &KvCache { &self.cache }
     pub fn is_poisoned(&self) -> bool { self.state.poisoned }
+    /// Open a cold sequence. Prepared task drivers rely on position zero.
     pub fn session<'run, C: DecodeStepControl>(&'run mut self, budget: Int4RunBudget, control: &'run mut C)
         -> Result<Int4Session<'run, 'weights, C>, StrictInt4Error> {
-        if !self.cache.all_slots_have_len(0) { return Err(StrictInt4Error::Cache); }
+        if self.prefix.is_some() { return Err(StrictInt4Error::Prefix); }
+        self.open_session(budget, control)
+    }
+    /// Explicitly resume an imported immutable prefix. Work starts at zero;
+    /// positions and attention context start at the completed prefix length.
+    pub fn prefix_session<'run, C: DecodeStepControl>(&'run mut self, budget: Int4RunBudget, control: &'run mut C)
+        -> Result<Int4Session<'run, 'weights, C>, StrictInt4Error> {
+        if self.prefix.is_none() { return Err(StrictInt4Error::Prefix); }
+        self.open_session(budget, control)
+    }
+    fn open_session<'run, C: DecodeStepControl>(&'run mut self, budget: Int4RunBudget, control: &'run mut C)
+        -> Result<Int4Session<'run, 'weights, C>, StrictInt4Error> {
+        let baseline = self.prefix.as_ref().map_or(0, Int4Prefix::positions);
+        if self.cache.prefix_positions() != baseline || !self.cache.all_slots_have_len(baseline) {
+            return Err(StrictInt4Error::Cache);
+        }
+        if self.state.active || self.state.poisoned { return Err(StrictInt4Error::EngineUnavailable); }
         // Recheck after builder chaining: with_kernel must not silently change
         // the kernel reported for an already installed projection executor.
         if let Some(executor) = self.projection.get_mut().map_err(|_| StrictInt4Error::ProjectionExecutor)?.as_ref() {
             projection::check_binding(self.weights.identity(), self.kernel.kind(), &**executor)?;
         }
+        let hidden = self.prefix.as_ref().map(|prefix| prefix.session_hidden(self.kernel.kind(), control)).transpose()?;
         self.state.open()?;
         Ok(Int4Session { engine: self, control, remaining_positions: budget.max_forward_positions,
             remaining_attention: budget.max_attention_pairs, ledger: ProjectionLedger::new(budget.max_projection_work),
-            hidden: None, work: Int4Work::default() })
+            hidden, work: Int4Work::default() })
     }
 }
 
-/// Drop clears all 44 slots without discarding their allocated capacity.
+/// Drop clears all private suffix positions without discarding their capacity.
+/// An imported immutable prefix remains the baseline for the next session.
 /// Native failures and unwinding poison the engine permanently. Preflight
 /// refusal does not discard a valid prefix; forgetting a session blocks reuse.
 pub struct Int4Session<'run, 'weights, C: DecodeStepControl> {
@@ -327,7 +350,7 @@ fn rewind_for_replay<C: DecodeStepControl>(cache: &mut KvCache, state: &mut RunS
     hidden: &mut Option<Vec<Bf16>>, positions: usize, control: &mut C) -> Result<(), StrictInt4Error> {
     state.check()?;
     let completed = cache.len_for_slot(0).map_err(|_| StrictInt4Error::Cache)?;
-    if positions > completed || !cache.all_slots_have_len(completed) {
+    if positions < cache.prefix_positions() || positions > completed || !cache.all_slots_have_len(completed) {
         return Err(StrictInt4Error::Cache);
     }
     // Once a valid replay starts, cancellation may not turn the current
@@ -344,7 +367,7 @@ impl<C: DecodeStepControl> Drop for Int4Session<'_, '_, C> {
     fn drop(&mut self) { end_session(&mut self.engine.cache, &mut self.engine.state); }
 }
 fn end_session(cache: &mut KvCache, state: &mut RunState) {
-    state.poisoned |= std::thread::panicking(); cache.clear(); state.active = false;
+    state.poisoned |= std::thread::panicking(); cache.reset_to_prefix(); state.active = false;
 }
 
 struct Executor<'a, 'executor, C> {

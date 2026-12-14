@@ -142,7 +142,7 @@ impl Int8GenerationPlan {
     }
 }
 
-fn check_model(identity: &ExecutionIdentity, source: &ArtifactIdentity) -> Result<(), Int8GenerationError> {
+pub(crate) fn check_model(identity: &ExecutionIdentity, source: &ArtifactIdentity) -> Result<(), Int8GenerationError> {
     // Compare the actual materialized view, not just caller-declared plan IDs.
     // The bridge has no packing/authenticity certificate; those host-owned
     // fields remain exactly bound in ExecutionIdentity, never fabricated here.

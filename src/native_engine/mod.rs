@@ -20,6 +20,7 @@ pub mod lmhead;
 pub mod looprun;
 pub mod nn;
 pub mod portable_int8;
+pub mod prefix;
 pub mod quant_algebra;
 pub mod rope;
 pub mod sampler;
