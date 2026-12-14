@@ -1,6 +1,6 @@
 //! Local model persistence through the same process-owned physical invocation.
 use super::*;
-use std::{fs::{self, File, OpenOptions}, path::Path};
+use std::{fs::{self, File, OpenOptions}, io::Seek, path::Path};
 use crate::local_io::LocalIoError;
 use crate::native_engine::strict_int4::weights::snapshot::{Int4SnapshotBudget, Int4SnapshotPin, Int4SnapshotRequirements};
 
@@ -17,6 +17,9 @@ impl Int4LoadRequirements {
             staging_bytes: need.scratch_bytes })
     }
 }
+
+enum SnapshotInput { Path(PathBuf), File(File) }
+
 impl NlpEngine {
     /// Restore an explicit externally pinned local snapshot without touching
     /// original source files or rerunning quantization. The full model remains
@@ -32,10 +35,41 @@ impl NlpEngine {
     pub fn load_int4_snapshot(&self, path: PathBuf, pin: Int4SnapshotPin,
         budget: Int4SnapshotBudget, allocator_reserve_bytes: u64, run: RunLimits,
         cancellation: CancellationToken) -> Result<ResidentInt4, HostedError> {
+        self.load_int4_snapshot_input(SnapshotInput::Path(path), pin, budget,
+            allocator_reserve_bytes, run, cancellation)
+    }
+
+    /// Restore a pinned snapshot from a caller-owned model-store descriptor.
+    /// All descriptor inspection, seeking, reads and model allocation happen
+    /// after admission inside the existing physical blocking invocation. The
+    /// descriptor must identify an exact-length regular file; it is read from
+    /// byte zero regardless of its initial cursor. Access is read-only.
+    ///
+    /// The caller keeps the backing file immutable until this call returns and
+    /// must not use a cloned descriptor sharing its cursor during the call.
+    /// The independent pin is the existing source/role/shape/recipe-bound model
+    /// content digest, not a raw file checksum or publisher-authenticity claim.
+    /// Complete value validation, exact EOF and that digest must pass before
+    /// the model becomes resident. No pathname, source conversion, catalog or
+    /// network fallback is consulted, even after refusal or cancellation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_int4_snapshot_file(&self, file: File, pin: Int4SnapshotPin,
+        budget: Int4SnapshotBudget, allocator_reserve_bytes: u64, run: RunLimits,
+        cancellation: CancellationToken) -> Result<ResidentInt4, HostedError> {
+        self.load_int4_snapshot_input(SnapshotInput::File(file), pin, budget,
+            allocator_reserve_bytes, run, cancellation)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_int4_snapshot_input(&self, input: SnapshotInput, pin: Int4SnapshotPin,
+        budget: Int4SnapshotBudget, allocator_reserve_bytes: u64, run: RunLimits,
+        cancellation: CancellationToken) -> Result<ResidentInt4, HostedError> {
         dispatch::preflight(self, run)?;
         let charges = Int4LoadRequirements::for_snapshot(pin, budget, allocator_reserve_bytes, run)?;
         let need = Int4SnapshotRequirements::for_group_width(pin.group_width).map_err(snapshot_error)?;
-        if path.as_os_str().is_empty() { return Err(HostedError::Limits("explicit snapshot path required")); }
+        if matches!(&input, SnapshotInput::Path(path) if path.as_os_str().is_empty()) {
+            return Err(HostedError::Limits("explicit snapshot path required"));
+        }
         let lease = self.resources().acquire_lease();
         let resident = Pending::reserve(&lease, MemoryClass::Weights, charges.resident_bytes)?;
         let staging = Pending::reserve(&lease, MemoryClass::Staging, charges.staging_bytes)?;
@@ -44,10 +78,23 @@ impl NlpEngine {
             // cancellation while queued or inside a blocking file operation.
             let staging = staging.commit()?;
             snapshot_poll(control)?;
-            let mut file = open_snapshot(&path, need.file_bytes, crate::local_io::open_document)?;
+            let mut file = match input {
+                SnapshotInput::Path(path) => open_snapshot(&path, need.file_bytes, crate::local_io::open_document)?,
+                SnapshotInput::File(file) => { check_snapshot_file(&file, need.file_bytes)?; file }
+            };
             snapshot_poll(control)?;
-            let loaded = allocate(resident, || Int4ModelWeights::read_snapshot(&mut file, pin, budget, control)
-                .map_err(snapshot_error))?;
+            file.rewind().map_err(|_| snapshot_error(Int4SnapshotError::Io))?;
+            snapshot_poll(control)?;
+            let loaded = allocate(resident, || {
+                let weights = Int4ModelWeights::read_snapshot(&mut file, pin, budget, control)
+                    .map_err(snapshot_error)?;
+                snapshot_poll(control)?;
+                // Revalidate the same held descriptor after the complete
+                // digest pass, before committing its one resident charge.
+                check_snapshot_file(&file, need.file_bytes)?;
+                snapshot_poll(control)?;
+                Ok(weights)
+            })?;
             drop(file); drop(staging);
             Ok(ResidentInt4 { inner: Arc::new(ResidentModel { loaded, lease }) })
         })
@@ -107,9 +154,12 @@ fn open_snapshot(
         LocalIoError::UnsafeFile | LocalIoError::InvalidPath => Int4SnapshotError::Format,
         _ => Int4SnapshotError::Io,
     }))?;
-    let metadata = file.metadata().map_err(|_| snapshot_error(Int4SnapshotError::Io))?;
-    file_geometry(metadata.is_file(), metadata.len(), expected_bytes)?;
+    check_snapshot_file(&file, expected_bytes)?;
     Ok(file)
+}
+fn check_snapshot_file(file: &File, expected_bytes: u64) -> Result<(), HostedError> {
+    let metadata = file.metadata().map_err(|_| snapshot_error(Int4SnapshotError::Io))?;
+    file_geometry(metadata.is_file(), metadata.len(), expected_bytes)
 }
 fn snapshot_error(error: Int4SnapshotError) -> HostedError { HostedError::Int4(Int4HostError::Snapshot(error)) }
 fn snapshot_poll(control: &mut RunControl) -> Result<(), HostedError> {
@@ -192,6 +242,19 @@ mod tests {
     }
     #[cfg(unix)]
     #[test]
+    fn held_snapshot_geometry_survives_path_replacement_and_detects_late_length_changes() {
+        let root = fixture_path(); let path = root.join("snapshot");
+        let mut held = fixture_file(&path, b"expected");
+        fs::rename(&path, root.join("retained-snapshot")).unwrap();
+        let replacement = fixture_file(&path, b"new");
+        check_snapshot_file(&held, 8).unwrap();
+        assert_eq!(held.stream_position().unwrap(), 8, "metadata checks never read or seek");
+        format_error(check_snapshot_file(&replacement, 8).unwrap_err());
+        held.set_len(9).unwrap();
+        format_error(check_snapshot_file(&held, 8).unwrap_err());
+    }
+    #[cfg(unix)]
+    #[test]
     fn symlink_snapshot_is_refused_without_following_its_target() {
         let root = fixture_path(); let target = root.join("target"); let link = root.join("snapshot");
         let _file = fixture_file(&target, b"expected");
@@ -204,5 +267,66 @@ mod tests {
         assert!(matches!(error, HostedError::Int4(Int4HostError::Snapshot(Int4SnapshotError::Integrity))));
         assert_eq!(error.to_string(), "hosted source-candidate INT4 loading or execution failed");
         assert!(error.source().is_some());
+    }
+
+    #[test]
+    #[ignore = "controller-only independently pinned real INT4 snapshot and fresh host process; no lifecycle claim until executed"]
+    fn caller_model_store_snapshot_checks_pin_and_shares_one_resident_charge() {
+        use crate::{LeakResponsePolicy, ResourceHostConfig, RuntimePreset,
+            execution_identity::Sha256Digest};
+        use std::io::SeekFrom;
+        let mut file = File::open(std::env::var_os("FNLP_PINNED_INT4_SNAPSHOT")
+            .expect("caller-approved group-width-128 snapshot required")).unwrap();
+        let pin = Int4SnapshotPin { group_width: 128,
+            model_content_sha256: Sha256Digest::from_hex(&std::env::var("FNLP_PINNED_INT4_MODEL_SHA256")
+                .expect("independently supplied model-content pin required")).unwrap().into_bytes() };
+        let need = Int4SnapshotRequirements::for_group_width(pin.group_width).unwrap();
+        let budget = Int4SnapshotBudget { max_weight_bytes: need.weight_payload_bytes,
+            max_scratch_bytes: need.scratch_bytes, max_io_bytes: need.read_io_bytes().unwrap() };
+        let run = RunLimits { max_elapsed: Duration::from_secs(1800),
+            max_checkpoints: 1_000_000_000, cleanup_reserve_bytes: 65536 };
+        let allocator = 64 << 20;
+        let host = NlpEngine::builder().resource_config(ResourceHostConfig {
+            runtime_preset: RuntimePreset::CurrentThread, runtime_workers: 1,
+            max_blocking_coordinators: 1, scoped_cpu_children_per_coordinator: 0,
+            helper_threads: 0, thread_ceiling: 2, memory_ceiling_bytes: 16_u64 << 30,
+            leak_response_policy: LeakResponsePolicy::PanicInLabOrCi,
+        }).build().unwrap();
+        let resources = Arc::clone(host.resources());
+        let initial_leases = resources.active_lease_count();
+        let mut wrong = pin; wrong.model_content_sha256[0] ^= 1;
+        file.seek(SeekFrom::Start(37)).unwrap();
+        let error = host.load_int4_snapshot_file(file.try_clone().unwrap(), wrong, budget,
+            allocator, run, CancellationToken::default()).err().unwrap();
+        assert!(matches!(error, HostedError::Int4(Int4HostError::Snapshot(Int4SnapshotError::Integrity))));
+        assert_eq!(file.stream_position().unwrap(),
+            crate::native_engine::strict_int4::weights::snapshot::SNAPSHOT_HEADER_BYTES as u64);
+        let memory = resources.memory_snapshot();
+        assert_eq!(memory.reserved_bytes, 0); assert_eq!(memory.committed_bytes, 0);
+        assert_eq!(memory.outstanding_obligations, 0); assert_eq!(memory.recorded_leaks, 0);
+        assert_eq!(resources.outstanding_closure_snapshot().active_closures, 0);
+        assert_eq!(resources.active_lease_count(), initial_leases);
+
+        file.seek(SeekFrom::Start(37)).unwrap();
+        let model = host.load_int4_snapshot_file(file, pin, budget,
+            allocator, run, CancellationToken::default()).unwrap();
+        assert_eq!(model.model_identity().snapshot_pin(), pin);
+        let committed = resources.memory_snapshot().committed_bytes;
+        assert_eq!(committed, need.weight_payload_bytes + allocator);
+        let shared = model.clone();
+        assert!(Arc::ptr_eq(&model.inner, &shared.inner));
+        assert!(Arc::ptr_eq(shared.resources(), &resources));
+        assert_eq!(resources.memory_snapshot().committed_bytes, committed);
+        assert_eq!(resources.active_lease_count(), initial_leases + 1);
+        drop(model); drop(host);
+        assert_eq!(shared.model_identity().snapshot_pin(), pin);
+        assert_eq!(shared.resources().memory_snapshot().committed_bytes, committed);
+        assert_eq!(shared.resources().active_lease_count(), 1);
+        drop(shared);
+        let memory = resources.memory_snapshot();
+        assert_eq!(memory.reserved_bytes, 0); assert_eq!(memory.committed_bytes, 0);
+        assert_eq!(memory.outstanding_obligations, 0); assert_eq!(memory.recorded_leaks, 0);
+        assert_eq!(resources.active_lease_count(), 0);
+        assert_eq!(resources.outstanding_closure_snapshot().active_closures, 0);
     }
 }

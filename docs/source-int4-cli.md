@@ -529,6 +529,59 @@ resident lifetime, physical-completion host and explicit file operations. Loaded
 models use the same `Int4ChatPlanner::for_model` and `execute_int4_chat` as source
 conversion. No weights are cloned into a second model and no runtime is created.
 
+An embedding application with its own model store can transfer an already-open
+`std::fs::File` to `NlpEngine::load_int4_snapshot_file`. This entry point accepts
+the same independent `Int4SnapshotPin`, codec budget, allocator reserve, run
+limits and cancellation token as path loading. It does not look up a pathname or
+select another model. Descriptor inspection, seeking and reading begin only
+after process memory admission, on the existing blocking coordinator. Loading
+starts at byte zero even when the caller's cursor was elsewhere. For example:
+
+```rust
+use std::fs::File;
+use franken_nlp::{NlpEngine, hosted::{CancellationToken, HostedError,
+    Int4HostError, ResidentInt4, RunLimits}};
+use franken_nlp::native_engine::strict_int4::weights::snapshot::{
+    Int4SnapshotBudget, Int4SnapshotPin, Int4SnapshotRequirements,
+};
+
+fn load_from_model_store(
+    engine: &NlpEngine,
+    immutable_file: File,
+    trusted_pin: Int4SnapshotPin,
+    run: RunLimits,
+    cancellation: CancellationToken,
+) -> Result<ResidentInt4, HostedError> {
+    let need = Int4SnapshotRequirements::for_group_width(trusted_pin.group_width)
+        .map_err(|error| HostedError::Int4(Int4HostError::Snapshot(error)))?;
+    let max_io_bytes = need.read_io_bytes()
+        .map_err(|error| HostedError::Int4(Int4HostError::Snapshot(error)))?;
+    let budget = Int4SnapshotBudget {
+        max_weight_bytes: need.weight_payload_bytes,
+        max_scratch_bytes: need.scratch_bytes,
+        max_io_bytes,
+    };
+    engine.load_int4_snapshot_file(immutable_file, trusted_pin, budget,
+        64 * 1024 * 1024, run, cancellation)
+}
+```
+
+The supplied handle must refer to a regular file with the exact length derived
+from the trusted group width. The loader uses read-only operations and checks
+the held descriptor again after full value and model-content verification,
+before committing the resident charge. The caller keeps the backing bytes
+immutable and must not concurrently use another descriptor sharing its cursor.
+This API does not impose a model-store permission or publication policy on the
+caller, and the content pin remains distinct from a raw file SHA-256.
+
+Both loading routes retain one invocation control through inspection, bounded
+codec reads, content hashing and final descriptor validation. Failure drains
+the partial model and all load reservations before returning; it never stores
+a reusable partial model or attempts source conversion. Successful clones of
+`ResidentInt4` share the same immutable model, its one resident charge and its
+resource-host lease. Dropping the original `NlpEngine` cannot retire those
+resources while a resident clone still owns them.
+
 The 128-byte header is fixed: bytes 0..8 are `FNLPI4S\0`; 8..12 contain u32le
 version 1; 12..16 are zero; 16..24 contain u64le group width; 24..32 contain
 u64le complete weight-payload length; 32..64 contain source-root SHA-256 bytes;
@@ -578,3 +631,17 @@ typed cancellation causes at bounded hash and metadata checkpoints, retained
 descriptor revalidation, and real-host poll exhaustion with complete reservation
 drain before retry. Their Rust execution and full-source/model acceptance remain
 UNRUN pending the controller-selected DSR checkpoint.
+
+Caller-file regression definitions additionally cover denied admission and
+reentry before seeking, all eleven original cancellation causes, regular-file
+and derived-length refusal, unchanged file contents, terminal poll exhaustion
+through a failed descriptor stage, and held-file revalidation after pathname
+replacement or length changes. The ignored
+`caller_model_store_snapshot_checks_pin_and_shares_one_resident_charge` fixture
+requires a fresh host process, `FNLP_PINNED_INT4_SNAPSHOT` pointing to an existing
+group-width-128 snapshot, and independently obtained
+`FNLP_PINNED_INT4_MODEL_SHA256`. It opens that snapshot read-only, first requires
+a changed pin to fail, then loads the correct pin from a nonzero file cursor and
+checks shared model/charge/host lifetime through the final clone. It never
+creates, modifies or downloads model bytes. These Rust and model-present
+regressions remain unexecuted pending controller authorization.
