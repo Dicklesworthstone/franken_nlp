@@ -2,6 +2,7 @@
 //! Original source, compiler and native ownership survive physical worker join.
 //! Only a complete validated original-coordinate result may enter the spool.
 use super::*;
+pub(super) mod cohort;
 use crate::{
     batch::source::quantized::summary::{Int8SummaryDocumentBatchConfig,
         memory::{Int8SummaryDocumentMemoryLimits, Int8SummaryDocumentMemoryRequirement}},

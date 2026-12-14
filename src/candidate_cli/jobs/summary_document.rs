@@ -12,8 +12,10 @@ use crate::{
         summary_corpus::{self as summary, SummaryDocumentArgs, SummaryDocumentLimits}, stream::Failure},
     error::ErrorCode,
     jobs::{JobLimits, population::PopulationReadLimits, summary_document::{
-        Int8SummaryDocumentJobMemoryLimits, Int8SummaryDocumentJobMemoryRequirement}},
-    native_engine::strict_int8::prefill::Int8PrefillLimits,
+        Int8SummaryDocumentJobMemoryLimits, Int8SummaryDocumentJobMemoryRequirement,
+        Int8SummaryDocumentCohortJobMemoryRequirement}},
+    native_engine::{strict_int8::prefill::Int8PrefillLimits,
+        constrained_int8::sparse::Int8JsonSparseLimits},
     tasks::summarize::SummaryOptions,
     validation::grounded_fields::GroundingBudget,
 };
@@ -26,12 +28,20 @@ pub(in crate::candidate_cli) struct JobArgs {
     pub(in crate::candidate_cli) input: PathBuf,
     pub(in crate::candidate_cli) document: SummaryDocumentArgs,
     pub(in crate::candidate_cli) storage: StorageArgs,
+    cohort_chunks: Option<usize>,
+    max_selected_rows: Option<usize>,
 }
 #[derive(Args)]
 struct InputArgs {
     /// COMPLETE original NDJSON population; omit only with --use-retained-input.
     #[arg(default_value = "-")]
     input: PathBuf,
+    /// Execute independent discovery chunks together; fixed across resumes.
+    #[arg(long, value_name = "N", conflicts_with = "prefill_rows")]
+    cohort_chunks: Option<usize>,
+    /// Exact legal-token row cap for discovery; an over-cap grammar refuses.
+    #[arg(long, value_name = "N", requires = "cohort_chunks")]
+    max_selected_rows: Option<usize>,
 }
 
 pub(in crate::candidate_cli) fn definition() -> clap::Command {
@@ -39,6 +49,7 @@ pub(in crate::candidate_cli) fn definition() -> clap::Command {
         let command = summary::document_definition(clap::Command::new(name).about(about))
             .long_about("Retain complete original {id,text,task_args?} NDJSON documents with fixed SummaryOptions. task_args may be absent, null or an empty object; per-record policy overrides are rejected. Exact bullet/evidence union and final document-wide ranking is the default. --synthesize-summary adds a new summary from verified original-source quotations; --hierarchical-summary explicitly permits bounded lossy quotation selection. Generated map bullets never become source facts. All discovery and allowed continuation calls, source verification, independent quotation verification and reducer scans are reserved under immutable per-document and lifetime ceilings. Every selected pass must validate before one whole document result commits. Mode, both option sets, reduction/evidence limits, encoding and prompt schedule are authenticated and must match on resume. Requires --store-results, an existing protected --job-dir, --key-file, --job-id and immutable --limits. JobLimits.max_input_bytes_per_item bounds the encoded record including escaping, id and framing. JobLimits.max_work is the sole lifetime native/mask allowance, including failed attempts. Source verification, synthesis verification and deterministic scans are each conservatively bounded by the corresponding complete-document reservation times immutable max_attempts. Restarts never replenish these allowances. Supply the COMPLETE original population on resume unless explicit retained-input replay is selected. Compact tokenizer totals apply to one original source through preparation, reconstruction, failed grouping probes and every continuation; they are invocation-local rather than journal counters. --prefill-rows composes with one persistent projection team; worker width may change on resume while semantic policy remains fixed. Complete population, source owners, native state, summary frontiers and output are admitted before key/model/population IO. Stdout reports metadata only. --materialize publishes private results after all items commit. Citation membership is structural and does not establish entailment. Requires metadata-store and asupersync-runtime on Linux x86-64/AArch64.")
             .after_help(job_cli::INPUT_RETENTION_HELP)
+            .after_long_help("--cohort-chunks N executes native discovery cohorts within each original document (1..=64, no larger than --max-chunks). --max-selected-rows R bounds exact legal-token rows without pruning. Both values are authenticated and must match on resume. --compute-threads remains an independent worker count. Cohorts support exact union, synthesis, hierarchy, original input and retained replay; they cannot combine with --prefill-rows. No chunk or partial summary commits independently.")
             .mut_arg("max_checkpoints", |arg| arg.help("Cooperative invocation ceiling; durable work and attempts never renew"));
         let command = StorageArgs::augment_args(InputArgs::augment_args(command))
             .mut_arg("store_results", |arg| arg.help("Required consent to retain private complete summary results"))
@@ -61,6 +72,8 @@ pub(in crate::candidate_cli) struct JobExecutionLimits {
     pub(in crate::candidate_cli) config: Int8SummaryDocumentBatchConfig,
     pub(in crate::candidate_cli) transport: PopulationReadLimits,
     pub(in crate::candidate_cli) memory: Int8SummaryDocumentJobMemoryRequirement,
+    pub(in crate::candidate_cli) cohort: Option<Int8SummaryDocumentCohortJobMemoryRequirement>,
+    pub(in crate::candidate_cli) selected: Option<Int8JsonSparseLimits>,
     pub(in crate::candidate_cli) execution_bytes: u64,
     pub(in crate::candidate_cli) minimum_memory_bytes: u64,
     pub(in crate::candidate_cli) io_reserve_bytes: u64,
@@ -68,7 +81,32 @@ pub(in crate::candidate_cli) struct JobExecutionLimits {
     pub(in crate::candidate_cli) serialization_reserve_bytes: u64,
 }
 
+impl JobExecutionLimits {
+    pub(in crate::candidate_cli) fn execution(&self) -> &'static str {
+        use crate::tasks::source_planning::quantized::long::{
+            summary::INT8_CORPUS_SUMMARY_COHORT_EXECUTION,
+            cohort::synthesis::{INT8_SYNTHESIS_COHORT_EXECUTION, INT8_HIERARCHY_COHORT_EXECUTION},
+        };
+        if self.selected.is_none() { return self.document.execution(); }
+        if self.document.hierarchy.is_some() { INT8_HIERARCHY_COHORT_EXECUTION }
+        else if self.document.synthesis.is_some() { INT8_SYNTHESIS_COHORT_EXECUTION }
+        else { INT8_CORPUS_SUMMARY_COHORT_EXECUTION }
+    }
+}
+
 impl JobArgs {
+    pub(in crate::candidate_cli) fn selected_rows(&self) -> Result<Option<Int8JsonSparseLimits>, Failure> {
+        match self.cohort_chunks {
+            Some(width) if (1..=64).contains(&width) => {
+                let selected = Int8JsonSparseLimits { max_rows_per_step: self.max_selected_rows
+                    .unwrap_or(crate::native_engine::lmhead::NANBEIGE_VOCAB_SIZE) };
+                selected.validate().map_err(|_| Failure::usage("int8_summary_document_job_cohorts"))?;
+                Ok(Some(selected))
+            }
+            None if self.max_selected_rows.is_none() => Ok(None),
+            _ => Err(Failure::usage("int8_summary_document_job_cohorts")),
+        }
+    }
     /// Validate all path/numeric policy before even bounded limits/options IO.
     pub(in crate::candidate_cli) fn validate(&self) -> Result<SummaryDocumentLimits, Failure> {
         let storage = &self.storage;
@@ -80,8 +118,17 @@ impl JobArgs {
             || storage.journal_memory_mib == 0 || storage.serialization_memory_mib == 0 {
             return Err(Failure::usage("int8_summary_document_job_storage"));
         }
-        let document = self.document.admit(self.input.clone())
+        let mut document = self.document.admit(self.input.clone())
             .map_err(|_| Failure::usage("int8_summary_document_job_options"))?;
+        if self.selected_rows()?.is_some() {
+            let width = self.cohort_chunks.ok_or_else(|| Failure::usage("int8_summary_document_job_cohorts"))?;
+            if document.prefill.is_some() || width > document.mapping.chunks.max_chunks {
+                return Err(Failure::usage("int8_summary_document_job_cohorts"));
+            }
+            document.shared.compute = document.common.compute.admit_cohort_rows(width)
+                .map_err(|_| Failure::usage("int8_summary_document_job_cohorts"))?;
+            document.mapping.reduction.map_batch_chunks = width;
+        }
         for mib in [storage.journal_memory_mib, storage.serialization_memory_mib] {
             if mib.checked_mul(MIB).is_none_or(|bytes| bytes > document.shared.memory_bytes) {
                 return Err(Failure::usage("int8_summary_document_job_memory_options"));
@@ -96,6 +143,11 @@ impl JobArgs {
     pub(in crate::candidate_cli) fn lifetime_limits(&self, document: SummaryDocumentLimits,
         job: JobLimits, options: SummaryOptions) -> Result<JobExecutionLimits, Failure> {
         job.validate().map_err(|_| Failure::usage("job_limits"))?;
+        let selected = self.selected_rows()?;
+        if document.mapping.reduction.map_batch_chunks != self.cohort_chunks.unwrap_or(1)
+            || (selected.is_some() && document.prefill.is_some()) {
+            return Err(Failure::usage("int8_summary_document_job_cohorts"));
+        }
         let passes = document.hierarchy.map_or(usize::from(document.synthesis.is_some()), |limits| limits.max_passes);
         let calls = document.mapping.chunks.max_chunks.checked_add(passes)
             .and_then(|calls| u64::try_from(calls).ok())
@@ -124,11 +176,19 @@ impl JobArgs {
         let io_reserve_bytes = product(IO_BUFFER_BYTES as u64, 2)?;
         let journal_reserve_bytes = product(self.storage.journal_memory_mib, MIB)?;
         let serialization_reserve_bytes = product(self.storage.serialization_memory_mib, MIB)?;
-        let mut memory = Int8SummaryDocumentJobMemoryLimits {
+        let memory_limits = Int8SummaryDocumentJobMemoryLimits {
             document: summary::document_memory_limits(&document, io_reserve_bytes), transport,
             journal_reserve_bytes, serialization_reserve_bytes,
-        }.requirements(config, job, self.storage.input_retention.input_memory().map_err(storage_failure)?)
-            .map_err(|_| Failure::usage("int8_summary_document_job_population_limits"))?;
+        };
+        let input = self.storage.input_retention.input_memory().map_err(storage_failure)?;
+        let cohort = selected.map(|selected| memory_limits.cohort_requirements(config, job, input, selected))
+            .transpose().map_err(|_| Failure::usage("int8_summary_document_job_cohort_population_limits"))?;
+        let mut memory = match cohort {
+            Some(required) => Int8SummaryDocumentJobMemoryRequirement { document: required.document,
+                population_buffer_bytes: required.population_buffer_bytes },
+            None => memory_limits.requirements(config, job, input)
+                .map_err(|_| Failure::usage("int8_summary_document_job_population_limits"))?,
+        };
         let prefill_bytes = document.prefill.map(Int8PrefillLimits::validate).transpose()
             .map_err(|_| Failure::usage("int8_summary_document_job_prefill"))?.unwrap_or(0);
         memory.document.workspace_bytes = sum(&[memory.document.workspace_bytes, prefill_bytes])?;
@@ -144,7 +204,7 @@ impl JobArgs {
             return Err(Failure { exit: ErrorCode::AdmissionOrResourceLimit,
                 code: "int8_summary_document_job_population_memory", cancellation: None });
         }
-        Ok(JobExecutionLimits { document, config, transport, memory, execution_bytes,
+        Ok(JobExecutionLimits { document, config, transport, memory, cohort, selected, execution_bytes,
             minimum_memory_bytes, io_reserve_bytes, journal_reserve_bytes, serialization_reserve_bytes })
     }
 }
@@ -159,8 +219,9 @@ impl SummaryDocumentJobCommand {
             _ => return Err(clap::Error::raw(clap::error::ErrorKind::InvalidSubcommand,
                 "summary document job operation refused")),
         };
+        let input = InputArgs::from_arg_matches(matches)?;
         Ok(Self { mode, args: JobArgs {
-            input: InputArgs::from_arg_matches(matches)?.input,
+            input: input.input, cohort_chunks: input.cohort_chunks, max_selected_rows: input.max_selected_rows,
             document: SummaryDocumentArgs::from_matches(matches)?, storage: StorageArgs::from_arg_matches(matches)?,
         } })
     }

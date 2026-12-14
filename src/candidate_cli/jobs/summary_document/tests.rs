@@ -147,3 +147,58 @@ fn changing_result_caps_or_native_lifetime_cannot_hide_behind_population_size() 
     fixed.max_work.model.forward_positions = document.mapping.max_model_work.forward_positions - 1;
     assert!(selected.args.lifetime_limits(document, fixed, SummaryOptions::default()).is_err());
 }
+
+#[test]
+fn durable_cohorts_cover_all_modes_and_input_lifetimes_with_independent_workers() {
+    use crate::tasks::source_planning::quantized::long::cohort::COHORT_ENVELOPE_BYTES;
+    for operation in ["start", "resume"] {
+        for mode in 0..3 {
+            let mut flags = vec!["--cohort-chunks", "3", "--max-selected-rows", "4096",
+                "--compute-threads", "4", "--input-encoding", "safe-bpe-v1"];
+            if mode > 0 { flags.push("--synthesize-summary"); }
+            if mode == 2 { flags.extend(["--hierarchical-summary", "--summary-max-passes", "4"]); }
+            if operation == "resume" { flags.extend(["--use-retained-input", "--max-retained-input-mib", "8"]); }
+            else { flags.extend(["--spool-input", "--max-retained-input-mib", "8"]); }
+            let selected = parsed(operation, &flags);
+            selected.args.storage.input_retention.validate(selected.mode, &selected.args.input).unwrap();
+            let document = selected.args.validate().unwrap(); let mut fixed = lifetime(&document);
+            fixed.max_result_bytes += COHORT_ENVELOPE_BYTES as usize;
+            let limits = selected.args.lifetime_limits(document, fixed, SummaryOptions::default()).unwrap();
+            let cohort = limits.cohort.unwrap();
+            assert_eq!(limits.config.mapping.reduction.map_batch_chunks, 3);
+            assert_eq!(limits.document.shared.compute.threads, 4);
+            assert_eq!(limits.selected.unwrap().max_rows_per_step, 4096);
+            assert!(limits.document.prefill.is_none());
+            assert_eq!(cohort.document, limits.memory.document);
+            assert_eq!(cohort.population_buffer_bytes, limits.memory.population_buffer_bytes);
+            assert_eq!(cohort.document.max_output_bytes, limits.config.max_result_bytes() + COHORT_ENVELOPE_BYTES);
+            assert_eq!(limits.config.max_model_work, fixed.max_work.model);
+            assert_eq!(limits.config.max_mask_visits, fixed.max_work.mask_node_visits);
+            assert_ne!(limits.execution(), limits.document.execution());
+            assert_eq!(limits.document.shared.compute,
+                limits.document.common.compute.admit_cohort_rows(3).unwrap());
+        }
+    }
+}
+
+#[test]
+fn invalid_cohort_selections_and_unfunded_envelopes_refuse_before_private_io() {
+    for flags in [vec!["--cohort-chunks", "0"], vec!["--cohort-chunks", "65"],
+        vec!["--cohort-chunks", "4", "--max-chunks", "3"],
+        vec!["--cohort-chunks", "3", "--max-selected-rows", "0"],
+        vec!["--cohort-chunks", "3", "--max-selected-rows", "166145"]] {
+        let command = parsed("start", &flags);
+        let mut diagnostics = Vec::new();
+        assert_eq!(command.run_owned(NoIo, &mut NoIo, &mut diagnostics), ErrorCode::Usage.as_process_exit());
+    }
+    for flags in [vec!["--max-selected-rows", "4096"],
+        vec!["--cohort-chunks", "3", "--prefill-rows", "4"]] {
+        let mut words = argv("start"); words.extend(flags.into_iter().map(str::to_owned));
+        assert!(definition().try_get_matches_from(words).is_err());
+    }
+    let command = parsed("start", &["--cohort-chunks", "3"]);
+    let document = command.args.validate().unwrap(); let fixed = lifetime(&document);
+    assert_eq!(command.args.selected_rows().unwrap().unwrap().max_rows_per_step,
+        crate::native_engine::lmhead::NANBEIGE_VOCAB_SIZE);
+    assert!(command.args.lifetime_limits(document, fixed, SummaryOptions::default()).is_err());
+}

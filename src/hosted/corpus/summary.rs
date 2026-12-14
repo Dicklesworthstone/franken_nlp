@@ -4,6 +4,7 @@ use super::*;
 mod cohort;
 pub use cohort::{Int8SummaryDocumentCohortCorpusRequirements,
     int8_summary_document_cohort_corpus_requirements};
+pub(in crate::hosted::corpus) use cohort::CohortAdmission;
 use crate::{
     batch::source::quantized::summary::{Int8SummaryDocumentBatchConfig,
         Int8SummaryDocumentBatchPlanner, NativeInt8SummaryDocumentBatch,

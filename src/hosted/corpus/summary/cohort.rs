@@ -169,13 +169,23 @@ impl<R: BufRead, W: Write> Execution<R, W> {
     }
 }
 
-struct CohortAdmission<'a> {
+pub(in crate::hosted::corpus) struct CohortAdmission<'a> {
     lease: &'a EngineLease,
     model: &'a ArtifactIdentity,
     base: &'a ExecutionIdentity,
     config: Int8SummaryDocumentBatchConfig,
     selected: Int8JsonSparseLimits,
     required: Int8SummaryDocumentCohortCorpusRequirements,
+}
+impl<'a> CohortAdmission<'a> {
+    pub(in crate::hosted::corpus) fn new(lease: &'a EngineLease, model: &'a ArtifactIdentity,
+        base: &'a ExecutionIdentity, config: Int8SummaryDocumentBatchConfig,
+        selected: Int8JsonSparseLimits, memory: Int8SummaryDocumentCohortMemoryRequirement) -> Self {
+        Self { lease, model, base, config, selected,
+            required: Int8SummaryDocumentCohortCorpusRequirements {
+                document: memory.document, cohort: memory.cohort, team_workspace_bytes: 0,
+            } }
+    }
 }
 impl Int8SummaryDocumentBatchAdmission for CohortAdmission<'_> {
     type Guard = Pending;

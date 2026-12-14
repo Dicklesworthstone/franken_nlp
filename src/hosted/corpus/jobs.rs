@@ -21,6 +21,8 @@ pub use question_document::{Int8QuestionDocumentJobRequirements,
 mod summary_document;
 pub use summary_document::{Int8SummaryDocumentJobRequirements,
     int8_summary_document_job_requirements};
+pub use summary_document::cohort::{Int8SummaryDocumentCohortJobRequirements,
+    int8_summary_document_cohort_job_requirements};
 pub(crate) use extract::document::extraction_document_job_workspace;
 pub(crate) use source_document::source_document_job_workspace;
 pub use manage::{JobManagementLimits, StoredJobOperation, StoredJobRequest};

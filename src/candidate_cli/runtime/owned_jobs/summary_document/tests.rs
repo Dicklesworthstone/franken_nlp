@@ -132,7 +132,8 @@ fn mode_metadata_exposes_only_public_policy_and_preserves_terminal_flush_cancell
             summary_synthesis: document.synthesis.map(summary::SynthesisPolicy::from),
             summary_hierarchy: document.hierarchy, input_encoding: None,
             document_encoding_work_limits: None, document_encoding_work_scope: None,
-            compute_threads: None, prefill_schedule: None, output: &true,
+            compute_threads: None, prefill_schedule: None, cohort_chunks: None, max_selected_rows: None,
+            output: &true,
         };
         let value = serde_json::to_value(response).unwrap();
         assert_eq!(value["execution"], document.execution());
@@ -155,4 +156,39 @@ fn mode_metadata_exposes_only_public_policy_and_preserves_terminal_flush_cancell
     assert_eq!(publish_report(&true, &mut output, &|| Ok(Duration::from_secs(1)), &cancellation)
         .unwrap_err().cancellation, Some(DecodeCancellationKind::ParentCancelled));
     assert_eq!(output.bytes, b"true\n");
+}
+
+#[test]
+fn cohort_runtime_quotes_match_all_modes_without_dense_native_or_population_double_charge() {
+    for mode in 0..3 {
+        for retained in [false, true] {
+            let mut flags = vec!["--cohort-chunks", "3", "--max-selected-rows", "4096",
+                "--compute-threads", "4", "--input-encoding", "safe-bpe-v1"];
+            if mode > 0 { flags.push("--synthesize-summary"); }
+            if mode == 2 { flags.extend(["--hierarchical-summary", "--summary-max-passes", "4"]); }
+            if retained { flags.extend(["--use-retained-input", "--max-retained-input-mib", "8"]); }
+            let selected = parsed(&flags);
+            let document = selected.args.validate().unwrap(); let mut fixed = lifetime(&document);
+            fixed.max_result_bytes += crate::tasks::source_planning::quantized::long::cohort::COHORT_ENVELOPE_BYTES as usize;
+            let remaining = Duration::from_millis(17_321);
+            let make = || selected.args.lifetime_limits(selected.args.validate().unwrap(), fixed,
+                summary::parse_options(None).unwrap()).unwrap();
+            let limits = make();
+            check_host_quote(&selected.args, &limits, fixed, remaining).unwrap();
+            assert_eq!(limits.memory.document.native, limits.cohort.unwrap().cohort.native);
+            assert_eq!(limits.memory.document, limits.cohort.unwrap().document);
+            for axis in 0..6 {
+                let mut short = make();
+                match axis {
+                    0 => short.memory.document.native.kv_bytes -= 1,
+                    1 => short.memory.document.document_workspace_bytes -= 1,
+                    2 => short.memory.population_buffer_bytes -= 1,
+                    3 => short.document.shared.compute.workspace_bytes -= 1,
+                    4 => short.selected.as_mut().unwrap().max_rows_per_step += 1,
+                    _ => short.cohort = None,
+                }
+                assert!(check_host_quote(&selected.args, &short, fixed, remaining).is_err());
+            }
+        }
+    }
 }

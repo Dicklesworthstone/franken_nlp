@@ -117,6 +117,29 @@ frames remain valid if a later record fails; whole-stream success additionally
 requires the terminal `run_complete` frame and exit status zero.
 Terminal completion follows physical worker join.
 
+## Native discovery cohorts
+
+Both `summarize-corpus` and `summarize-job start|resume` accept
+`--cohort-chunks N`. This executes up to N independent discovery chunks from
+one original document together. The supported width is 1 through 64, no larger
+than `--max-chunks`. `--compute-threads` independently selects the persistent
+projection worker count; adding workers does not change the chunk width.
+
+`--max-selected-rows R` bounds exact legal-token projection during discovery.
+It requires `--cohort-chunks` and defaults to the full 166,144-token vocabulary.
+An over-cap grammar refuses the document instead of pruning legal choices.
+Selected discovery completes before any scalar synthesis or hierarchy pass.
+The memory quote covers every simultaneous chunk's KV and scratch, plus the
+complete discovery and reduction frontiers. Discovery and continuation share
+their sequential native peak, without retaining an unused scalar engine.
+
+Cohorts support all three summary modes and `safe-bpe-v1`. They cannot be
+combined with `--prefill-rows`. To choose cohorts in the examples on this page,
+replace `--prefill-rows 8` with `--cohort-chunks 4 --max-selected-rows 4096`.
+The row cap is a resource choice: a particular grammar may require a larger
+cap. Each result still belongs to one complete original document; individual
+chunks do not become separate durable results.
+
 ## Authenticated durable jobs
 
 The durable command additionally requires `metadata-store` on
@@ -160,6 +183,17 @@ The recipe binds both map and synthesis options, exact aggregation policy,
 evidence limits, hierarchy limits, native/mask/verification ceilings, encoding
 and prefill schedule. A same-memory-size policy change still rejects resume.
 Worker width remains a physical execution choice and may change independently.
+For cohort jobs the recipe also binds the declared chunk width, selected-row
+cap and cohort execution version. Start and resume must supply the same values,
+including when two choices have the same modeled memory requirement. Dense jobs
+keep their existing recipe representation and cannot silently resume as cohorts.
+
+The immutable `JobLimits.max_result_bytes` for a cohort job must cover
+`--max-map-result-bytes` plus the 4,096-byte cohort result envelope. For example,
+the default 16,777,216-byte map result cap needs a durable result limit of at
+least 16,781,312 bytes. Spool and materialization limits remain additional
+whole-job ceilings. The quote rejects an underfunded result envelope before
+key, artifact, population or journal IO.
 
 Add `--spool-input --max-retained-input-mib N` when creating a job to
 retain the exact encoded input envelopes. Later resume may omit the input
@@ -240,6 +274,18 @@ its layer-major and persistent-team variants. Durable callers use
 `int8_summary_document_corpus_requirements` and
 `int8_summary_document_job_requirements` quote complete ownership
 before private input or model access.
+
+For cohort jobs, use `Int8SummaryDocumentCohortJobPlanner`,
+`Int8SummaryDocumentCohortJobProcessor`, and
+`NlpEngine::job_int8_summary_document_cohorts` or its `_with_threads` variant.
+`int8_summary_document_cohort_job_requirements` quotes the complete hosted
+payload; `Int8SummaryDocumentJobMemoryLimits::cohort_requirements` provides the
+same feature-independent document, cohort and population fields. The document
+native fields already contain the cohort/continuation peak and must not be
+added to the cohort native fields again. Original input and authenticated
+retained replay share the existing journal and result-spool protocol. Every
+attempt reserves selected discovery and all permitted dense continuations;
+failed attempts and process restarts do not refund any durable work axis.
 
 The new population routes compose the existing native tasks; they do not
 replace generic source-document jobs or change their stored recipes.

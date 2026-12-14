@@ -13,9 +13,11 @@ use crate::{
                 checked_stage, cancelled}, source_tasks::{Session, source_identity}}, stream::Failure},
     error::ErrorCode,
     hosted::{CancellationToken, HostedError, NativeLimits, RunLimits,
-        corpus::jobs::{int8_summary_document_job_requirements, HostedJobError, JobHostLimits, SourceJobRequest}},
+        corpus::jobs::{int8_summary_document_job_requirements, int8_summary_document_cohort_job_requirements,
+            HostedJobError, JobHostLimits, SourceJobRequest}},
     jobs::{JobError, JobLimits, JobSecret,
-        runner::{JobRunError, source::summary_document::Int8SummaryDocumentJobPlanner}},
+        runner::{JobRunError, source::summary_document::{Int8SummaryDocumentJobPlanner,
+            cohort::Int8SummaryDocumentCohortJobPlanner}}},
     native_engine::strict_int8::prefill::{Int8PrefillLimits, LAYER_MAJOR_PREFILL_VERSION},
     tasks::{BuiltInTask, extract::ExtractionVocabulary, source_planning::{SourceTaskPlanner, SourcePlanningError}},
     tokenizer::{pinned_controls, untrusted::{SafeBpeWorkLimits, UntrustedEncoding}},
@@ -27,8 +29,11 @@ pub(in crate::candidate_cli) fn execute<R: Read + Send + 'static>(mode: RunMode,
     job.storage.input_retention.validate(mode, &job.input).map_err(storage_failure)?;
     // This first owner outlives bounded configuration, compiler, vocabulary,
     // authenticated population, model and final report delivery on every exit.
-    let session = Session::new_with_prefill(&admitted.common, admitted.shared, admitted.prefill)
-        .map_err(setup_failure)?;
+    let session = match job.selected_rows()? {
+        Some(_) => Session::new_with_cohort_rows(&admitted.common, admitted.shared,
+            admitted.mapping.reduction.map_batch_chunks),
+        None => Session::new_with_prefill(&admitted.common, admitted.shared, admitted.prefill),
+    }.map_err(setup_failure)?;
     let check = || session.remaining().map(|_| ());
     let lifetime = checked_stage(read_config(&job.storage.limits_file, job_cli::LIMIT_BYTES, &check)
         .and_then(|text| job_cli::parse_limits(&text).map_err(storage_failure)), &check, |error| error)?;
@@ -55,16 +60,27 @@ pub(in crate::candidate_cli) fn execute<R: Read + Send + 'static>(mode: RunMode,
     let identity = checked_stage(source_identity(&facts, &compiler, BuiltInTask::Summarize), &check, setup_failure)?;
     let batch = checked_stage(Int8SummaryDocumentBatchPlanner::for_model(&facts,
         Arc::new(compiler), identity, limits.config), &check, batch_failure)?;
-    let planner = checked_stage(Int8SummaryDocumentJobPlanner::new(batch, lifetime), &check, batch_failure)?;
-    let planner = checked_stage(match document.encoding_work {
-        Some(total) => planner.with_map_document_encoding(document.encoding.clone(), total),
-        None => Ok(planner),
+    let batch = checked_stage(match document.encoding_work {
+        Some(total) => batch.with_map_document_encoding(document.encoding.clone(), total),
+        None => Ok(batch),
     }, &check, batch_failure)?;
-    let planner = checked_stage(match document.prefill {
-        Some(prefill) => planner.with_layer_major_prefill(prefill),
-        None => Ok(planner),
-    }, &check, batch_failure)?;
-    checked_stage(check_planner_quote(&planner, &limits, lifetime), &check, |error| error)?;
+    let planner = match limits.selected {
+        Some(selected) => {
+            let planner = checked_stage(Int8SummaryDocumentCohortJobPlanner::new(batch, lifetime, selected),
+                &check, batch_failure)?;
+            checked_stage(check_cohort_planner_quote(&planner, &limits, lifetime), &check, |error| error)?;
+            Planner::Cohort(planner)
+        }
+        None => {
+            let planner = checked_stage(Int8SummaryDocumentJobPlanner::new(batch, lifetime), &check, batch_failure)?;
+            let planner = checked_stage(match document.prefill {
+                Some(prefill) => planner.with_layer_major_prefill(prefill),
+                None => Ok(planner),
+            }, &check, batch_failure)?;
+            checked_stage(check_planner_quote(&planner, &limits, lifetime), &check, |error| error)?;
+            Planner::Dense(planner)
+        }
+    };
     let vocabulary = Arc::new(checked_stage(ExtractionVocabulary::pinned(controls), &check,
         |_| setup_failure(CandidateError::Planning))?);
     let identity = planner.execution_identity().clone();
@@ -79,13 +95,21 @@ pub(in crate::candidate_cli) fn execute<R: Read + Send + 'static>(mode: RunMode,
     let request = SourceJobRequest { root: job.storage.job_dir, key, job_id,
         limits: lifetime, mode: open, materialize };
     let host = host_limits(&limits, session.remaining().map_err(setup_failure)?);
-    let progress = checked_stage(if document.shared.compute.threads == 1 {
-        session.engine.job_int8_summary_documents(&model, planner, vocabulary, request,
-            host, document.reduction_reserve_bytes, reader, cancellation.clone())
-    } else {
-        session.engine.job_int8_summary_documents_with_threads(&model, planner, vocabulary, request,
-            host, document.reduction_reserve_bytes, crate::native_engine::simd::config::process_kernel(),
-            document.shared.compute.threads, reader, cancellation.clone())
+    let threads = document.shared.compute.threads;
+    let kernel = crate::native_engine::simd::config::process_kernel();
+    let progress = checked_stage(match planner {
+        Planner::Dense(planner) if threads == 1 => session.engine.job_int8_summary_documents(
+            &model, planner, vocabulary, request, host, document.reduction_reserve_bytes,
+            reader, cancellation.clone()),
+        Planner::Dense(planner) => session.engine.job_int8_summary_documents_with_threads(
+            &model, planner, vocabulary, request, host, document.reduction_reserve_bytes,
+            kernel, threads, reader, cancellation.clone()),
+        Planner::Cohort(planner) if threads == 1 => session.engine.job_int8_summary_document_cohorts(
+            &model, planner, vocabulary, request, host, document.reduction_reserve_bytes,
+            kernel, reader, cancellation.clone()),
+        Planner::Cohort(planner) => session.engine.job_int8_summary_document_cohorts_with_threads(
+            &model, planner, vocabulary, request, host, document.reduction_reserve_bytes,
+            kernel, threads, reader, cancellation.clone()),
     }, &check, job_failure)?;
     if let Some(cause) = cancellation.cause() { return Err(cancelled(cause)); }
     let report = checked_stage(progress_report(progress, job_id, lifetime, materialize, mode, "summarize"),
@@ -93,7 +117,7 @@ pub(in crate::candidate_cli) fn execute<R: Read + Send + 'static>(mode: RunMode,
     let response = Response {
         protocol: "fnlp-candidate-int8-summary-document-job-v1", schema_version: 1,
         scope: "real-artifact-current-candidate", evidence: "non_authoritative", task: "summarize",
-        execution: document.execution(), durable_unit: "complete_original_document",
+        execution: limits.execution(), durable_unit: "complete_original_document",
         model_id: &facts.model_id, source_revision: &facts.revision,
         source_root_sha256: &facts.source_root_sha256, logical_model_sha256: &facts.logical_model_sha256,
         candidate_format: &identity.artifact_format, quant_recipe: &facts.recipe_id,
@@ -103,6 +127,8 @@ pub(in crate::candidate_cli) fn execute<R: Read + Send + 'static>(mode: RunMode,
         document_encoding_work_scope: document.encoding_work.map(|_| document.encoding_scope()),
         compute_threads: (document.shared.compute.threads > 1).then_some(document.shared.compute.threads),
         prefill_schedule: document.prefill.map(PrefillSchedule::new).transpose().map_err(setup_failure)?,
+        cohort_chunks: limits.selected.map(|_| limits.config.mapping.reduction.map_batch_chunks),
+        max_selected_rows: limits.selected.map(|selected| selected.max_rows_per_step),
         output: &report,
     };
     // Durable progress may already exist when external report delivery fails.
@@ -110,19 +136,56 @@ pub(in crate::candidate_cli) fn execute<R: Read + Send + 'static>(mode: RunMode,
     publish_report(&response, output, &|| session.remaining().map_err(setup_failure), &cancellation)
 }
 
+enum Planner {
+    Dense(Int8SummaryDocumentJobPlanner),
+    Cohort(Int8SummaryDocumentCohortJobPlanner),
+}
+impl Planner {
+    fn execution_identity(&self) -> &crate::execution_identity::ExecutionIdentity {
+        match self {
+            Self::Dense(planner) => planner.execution_identity(),
+            Self::Cohort(planner) => planner.execution_identity(),
+        }
+    }
+}
+
 fn check_host_quote(job: &JobArgs, limits: &JobExecutionLimits, lifetime: JobLimits, remaining: Duration)
     -> Result<(), Failure> {
     let document = &limits.document;
-    let quote = int8_summary_document_job_requirements(limits.config, lifetime,
-        host_limits(limits, remaining), job.storage.input_retention.input_memory().map_err(storage_failure)?,
-        document.reduction_reserve_bytes, document.prefill,
-        (document.shared.compute.threads > 1).then_some(document.shared.compute.threads)).map_err(job_failure)?;
+    let input = job.storage.input_retention.input_memory().map_err(storage_failure)?;
+    let threads = (document.shared.compute.threads > 1).then_some(document.shared.compute.threads);
+    let (memory, buffers, team, total) = match limits.selected {
+        Some(selected) => {
+            let quote = int8_summary_document_cohort_job_requirements(limits.config, lifetime,
+                host_limits(limits, remaining), input, document.reduction_reserve_bytes, selected, threads)
+                .map_err(job_failure)?;
+            let expected = limits.cohort.ok_or_else(|| Failure::usage("int8_summary_document_job_host_quote"))?;
+            if document.prefill.is_some() || expected.document != quote.document
+                || expected.cohort != quote.cohort || expected.population_buffer_bytes != quote.population_buffer_bytes {
+                return Err(Failure::usage("int8_summary_document_job_host_quote"));
+            }
+            (quote.document, quote.population_buffer_bytes, quote.team_workspace_bytes,
+                quote.total_bytes().map_err(host_failure)?)
+        }
+        None => {
+            if limits.cohort.is_some() { return Err(Failure::usage("int8_summary_document_job_host_quote")); }
+            let quote = int8_summary_document_job_requirements(limits.config, lifetime,
+                host_limits(limits, remaining), input, document.reduction_reserve_bytes, document.prefill, threads)
+                .map_err(job_failure)?;
+            (quote.document, quote.population_buffer_bytes, quote.team_workspace_bytes,
+                quote.total_bytes().map_err(host_failure)?)
+        }
+    };
+    let compute = match limits.selected {
+        Some(_) => document.common.compute.admit_cohort_rows(limits.config.mapping.reduction.map_batch_chunks),
+        None => document.common.compute.admit_prefill(document.prefill),
+    }.map_err(setup_failure)?;
     if document.aggregation != limits.config.aggregation
         || document.synthesis != limits.config.synthesis || document.hierarchy != limits.config.hierarchy
-        || quote.document != limits.memory.document || quote.population_buffer_bytes != limits.memory.population_buffer_bytes
-        || quote.team_workspace_bytes != document.shared.compute.workspace_bytes
-        || quote.total_bytes().map_err(host_failure)? != limits.execution_bytes
-        || document.shared.compute != document.common.compute.admit_prefill(document.prefill).map_err(setup_failure)?
+        || job.selected_rows()? != limits.selected
+        || memory != limits.memory.document || buffers != limits.memory.population_buffer_bytes
+        || team != document.shared.compute.workspace_bytes || total != limits.execution_bytes
+        || document.shared.compute != compute
         || limits.minimum_memory_bytes > document.shared.memory_bytes {
         return Err(Failure::usage("int8_summary_document_job_host_quote"));
     }
@@ -138,7 +201,8 @@ fn check_planner_quote(planner: &Int8SummaryDocumentJobPlanner, limits: &JobExec
         UntrustedEncoding::SafeBpeV1(call) => call.requirements().map_err(|_| Failure::usage("summary_job_encoding"))?
             .workspace_bytes.checked_add(1024).ok_or_else(|| Failure::usage("summary_job_encoding"))?,
     };
-    if planner.document_encoding() != &document.encoding
+    if limits.selected.is_some() || limits.cohort.is_some()
+        || planner.document_encoding() != &document.encoding
         || planner.map_document_encoding_limits() != document.encoding_work
         || planner.encoding_workspace_bytes().map_err(batch_failure)? != workspace
         || workspace > document.shared.preparation_bytes
@@ -153,6 +217,32 @@ fn check_planner_quote(planner: &Int8SummaryDocumentJobPlanner, limits: &JobExec
         || planner.prefill_limits().map(|p| (p.max_batch_rows, p.max_extra_scratch_bytes))
             != document.prefill.map(|p| (p.max_batch_rows, p.max_extra_scratch_bytes)) {
         return Err(Failure::usage("int8_summary_document_job_planner_quote"));
+    }
+    Ok(())
+}
+
+fn check_cohort_planner_quote(planner: &Int8SummaryDocumentCohortJobPlanner, limits: &JobExecutionLimits,
+    lifetime: JobLimits) -> Result<(), Failure> {
+    let document = &limits.document;
+    planner.check_job_limits(lifetime).map_err(batch_failure)?;
+    let workspace = match &document.encoding {
+        UntrustedEncoding::ByteFallback => 0,
+        UntrustedEncoding::SafeBpeV1(call) => call.requirements().map_err(|_| Failure::usage("summary_job_encoding"))?
+            .workspace_bytes.checked_add(1024).ok_or_else(|| Failure::usage("summary_job_encoding"))?,
+    };
+    if Some(planner.selected_rows()) != limits.selected || limits.cohort.is_none() || document.prefill.is_some()
+        || planner.cohort_chunks() != limits.config.mapping.reduction.map_batch_chunks
+        || planner.document_encoding() != &document.encoding
+        || planner.map_document_encoding_limits() != document.encoding_work
+        || planner.encoding_workspace_bytes().map_err(batch_failure)? != workspace
+        || workspace > document.shared.preparation_bytes || planner.task_budget() != document.task
+        || planner.config().options != limits.config.options
+        || planner.config().synthesis_options != limits.config.synthesis_options
+        || planner.config().aggregation != limits.config.aggregation
+        || planner.config().synthesis != limits.config.synthesis || planner.config().hierarchy != limits.config.hierarchy
+        || planner.max_result_bytes() != limits.memory.document.max_output_bytes
+        || planner.max_output_tokens() != limits.memory.document.max_output_tokens {
+        return Err(Failure::usage("int8_summary_document_cohort_job_planner_quote"));
     }
     Ok(())
 }
@@ -238,6 +328,10 @@ struct Response<'a, T: Serialize> {
     compute_threads: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     prefill_schedule: Option<PrefillSchedule>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cohort_chunks: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_selected_rows: Option<usize>,
     output: &'a T,
 }
 

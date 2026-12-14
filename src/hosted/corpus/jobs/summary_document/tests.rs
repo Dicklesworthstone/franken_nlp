@@ -91,3 +91,56 @@ fn host_refuses_any_underfunded_resume_pool_or_incompatible_schedule_before_io()
     assert!(int8_summary_document_job_requirements(config, job, overflow,
         JobInputMemory::CompletePopulation, 64 << 20, None, None).is_err());
 }
+
+#[test]
+fn cohort_job_host_prices_every_row_and_one_population_for_all_summary_modes() {
+    use crate::native_engine::constrained_int8::sparse::Int8JsonSparseLimits;
+    for mode in 0..3 {
+        for rows in [1, 3, 8] {
+            let mut config = config(mode); config.mapping.reduction.map_batch_chunks = rows;
+            let job = limits(config); let host = host();
+            let selected = Int8JsonSparseLimits { max_rows_per_step: 4096 };
+            for input in [JobInputMemory::CompletePopulation, JobInputMemory::RetainedRecord] {
+                let direct = Int8SummaryDocumentJobMemoryLimits {
+                    document: Int8SummaryDocumentMemoryLimits { context_tokens: host.native.context_tokens,
+                        allocator_reserve_bytes: host.native.allocator_reserve_bytes,
+                        preparation_reserve_bytes: host.preparation_reserve_bytes,
+                        io_reserve_bytes: host.io_reserve_bytes, reduction_reserve_bytes: 64 << 20 },
+                    transport: host.transport, journal_reserve_bytes: host.journal_reserve_bytes,
+                    serialization_reserve_bytes: host.serialization_reserve_bytes,
+                }.cohort_requirements(config, job, input, selected).unwrap();
+                let serial = cohort::int8_summary_document_cohort_job_requirements(config, job, host,
+                    input, 64 << 20, selected, None).unwrap();
+                let team = cohort::int8_summary_document_cohort_job_requirements(config, job, host,
+                    input, 64 << 20, selected, Some(4)).unwrap();
+                assert_eq!(serial.document, direct.document);
+                assert_eq!(serial.cohort, direct.cohort);
+                assert_eq!(serial.population_buffer_bytes, host.required_buffer_bytes_for_input(job, input).unwrap());
+                assert_eq!(team.document, serial.document);
+                assert_eq!(team.cohort, serial.cohort);
+                assert_eq!(team.team_workspace_bytes, dispatch::int8_prefill_team_workspace_bytes(4, rows).unwrap());
+                assert_eq!(team.total_bytes().unwrap() - serial.total_bytes().unwrap(), team.team_workspace_bytes);
+                assert_eq!(serial.document.native, serial.cohort.native);
+            }
+        }
+    }
+}
+
+#[test]
+fn cohort_job_host_rejects_short_durable_result_caps_and_invalid_rows_before_io() {
+    use crate::native_engine::constrained_int8::sparse::Int8JsonSparseLimits;
+    let config = config(2); let job = limits(config);
+    let selected = Int8JsonSparseLimits { max_rows_per_step: 4096 };
+    let mut short = job; short.max_result_bytes = config.max_result_bytes() as usize;
+    assert!(cohort::int8_summary_document_cohort_job_requirements(config, short, host(),
+        JobInputMemory::RetainedRecord, 64 << 20, selected, Some(4)).is_err());
+    for rows in [0, crate::native_engine::lmhead::NANBEIGE_VOCAB_SIZE + 1] {
+        assert!(cohort::int8_summary_document_cohort_job_requirements(config, job, host(),
+            JobInputMemory::CompletePopulation, 64 << 20,
+            Int8JsonSparseLimits { max_rows_per_step: rows }, None).is_err());
+    }
+    for width in [0, 65] {
+        assert!(cohort::int8_summary_document_cohort_job_requirements(config, job, host(),
+            JobInputMemory::RetainedRecord, 64 << 20, selected, Some(width)).is_err());
+    }
+}
