@@ -6,7 +6,7 @@ use crate::{
     native_engine::strict_int8::STRICT_INT8_EXECUTION,
 };
 
-fn limits(config: Int8SummaryDocumentBatchConfig) -> CorpusLimits {
+pub(super) fn limits(config: Int8SummaryDocumentBatchConfig) -> CorpusLimits {
     CorpusLimits { native: NativeLimits { context_tokens: 8192, allocator_reserve_bytes: 4096,
             run: RunLimits { max_elapsed: Duration::from_secs(1), max_checkpoints: 10_000, cleanup_reserve_bytes: 65_536 } },
         transport: BatchLimits { max_line_bytes: 8192, max_document_bytes: 4096,
@@ -14,7 +14,7 @@ fn limits(config: Int8SummaryDocumentBatchConfig) -> CorpusLimits {
             max_output_bytes: 128 << 20, ..BatchLimits::default() },
         preparation_reserve_bytes: 128 << 20, io_reserve_bytes: 65_536 }
 }
-fn identity() -> ExecutionIdentity {
+pub(super) fn identity() -> ExecutionIdentity {
     let d = Sha256Digest::of_bytes(b"synthetic-host-summary-admission");
     ExecutionIdentity { schema_version: 1, source_revision: "fixture".to_owned(), logical_model_digest: d,
         artifact_format: "fixture".to_owned(), quant_recipe: "int8-fixture".to_owned(), packing_set_digest: d,
@@ -30,7 +30,7 @@ fn capacity(config: Int8SummaryDocumentBatchConfig) -> SummaryCapacity {
     SummaryCapacity { kv_bytes: config.budget.max_kv_bytes,
         max_result_bytes: config.max_result_bytes(), max_output_tokens: config.retained_output_tokens().unwrap(), config }
 }
-fn request(config: Int8SummaryDocumentBatchConfig, identities: &[ExecutionIdentity]) -> Int8SummaryDocumentAdmission<'_> {
+pub(super) fn request(config: Int8SummaryDocumentBatchConfig, identities: &[ExecutionIdentity]) -> Int8SummaryDocumentAdmission<'_> {
     let capacity = capacity(config); let one = constrained_int8::planned_work(64, 64).unwrap();
     let continuation = constrained_int8::planned_work(8128, 64).unwrap();
     let work = (0..config.continuation_passes()).try_fold(one.checked_add(one).unwrap(),

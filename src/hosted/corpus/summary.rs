@@ -1,6 +1,9 @@
 //! Complete original documents and cited summaries on one INT8 stream.
 //! Original source owners and native reservations survive worker join.
 use super::*;
+mod cohort;
+pub use cohort::{Int8SummaryDocumentCohortCorpusRequirements,
+    int8_summary_document_cohort_corpus_requirements};
 use crate::{
     batch::source::quantized::summary::{Int8SummaryDocumentBatchConfig,
         Int8SummaryDocumentBatchPlanner, NativeInt8SummaryDocumentBatch,

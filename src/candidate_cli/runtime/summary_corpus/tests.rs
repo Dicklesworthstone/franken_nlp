@@ -99,7 +99,8 @@ fn public_provenance_names_per_document_encoding_without_private_request_authori
         model_id: "fixture", source_revision: "fixture", source_root_sha256: "public-artifact",
         logical_model_sha256: "public-model", quant_recipe: "fixture",
         input_encoding: input_encoding::reported_policy(&document.encoding),
-        document_encoding_work_limits: document.encoding_work, prefill_rows: Some(4), compute_threads: Some(4) };
+        document_encoding_work_limits: document.encoding_work, prefill_rows: Some(4), compute_threads: Some(4),
+        cohort_chunks: None, max_selected_rows: None };
     let value = serde_json::to_value(provenance).unwrap();
     assert_eq!(value["summary_mode"], "exact_bullet_evidence_union");
     assert_eq!(value["source_mode"], "complete_document");
@@ -158,6 +159,7 @@ fn mode_provenance_reports_exact_or_neural_policy_without_private_results() {
             model_id: "fixture", source_revision: "fixture", source_root_sha256: "public-artifact",
             logical_model_sha256: "public-model", quant_recipe: "fixture",
             input_encoding: None, document_encoding_work_limits: None, prefill_rows: None, compute_threads: None,
+            cohort_chunks: None, max_selected_rows: None,
         };
         let value = serde_json::to_value(provenance).unwrap();
         assert_eq!(value["summary_mode"], d.summary_mode());
@@ -180,5 +182,178 @@ fn same_geometry_hierarchy_policy_drift_cannot_reach_execution_or_provenance() {
         else { selected.config.hierarchy.as_mut().unwrap().max_tokenizer_calls -= 1; }
         assert_eq!(selected.memory, memory);
         assert_eq!(admit(&selected), Err(CandidateError::Arguments));
+    }
+}
+
+fn cohort_flags(mode: usize, threads: &'static str) -> Vec<&'static str> {
+    let mut flags = vec!["--cohort-chunks", "2", "--max-selected-rows", "4096",
+        "--compute-threads", threads, "--input-encoding", "safe-bpe-v1"];
+    if mode > 0 { flags.push("--synthesize-summary"); }
+    if mode == 2 { flags.extend(["--hierarchical-summary", "--summary-max-passes", "4"]); }
+    flags
+}
+
+#[test]
+fn compact_summary_cohorts_share_the_host_phase_peak_in_every_mode_and_team_width() {
+    use crate::native_engine::strict_int8::Int8MemoryRequirement;
+    use crate::tasks::source_planning::quantized::long::cohort::COHORT_ENVELOPE_BYTES;
+    for mode in 0..3 {
+        let mut previous_cohort = None;
+        for threads in ["1", "4"] {
+            let selected = admitted(&cohort_flags(mode, threads));
+            let d = &selected.document;
+            assert_eq!(admit(&selected).unwrap(), command::validate_peak(&selected).unwrap());
+            let quoted = int8_summary_document_cohort_corpus_requirements(selected.config,
+                corpus_limits(&selected, Duration::from_secs(1)), d.reduction_reserve_bytes,
+                selected.selected.unwrap(),
+                (d.shared.compute.threads > 1).then_some(d.shared.compute.threads)).unwrap();
+            assert_eq!(quoted.document, selected.memory);
+            assert_eq!(quoted.cohort, selected.cohort.unwrap().cohort);
+            assert_eq!(quoted.document.native, quoted.cohort.native);
+            assert_eq!(quoted.team_workspace_bytes, d.shared.compute.workspace_bytes);
+            assert_eq!(quoted.team_workspace_bytes == 0, threads == "1");
+            if let Some(previous) = previous_cohort { assert_eq!(quoted.cohort, previous); }
+            previous_cohort = Some(quoted.cohort);
+
+            let scalar = Int8MemoryRequirement::for_context(d.common.context_tokens).unwrap();
+            let grouped = Int8MemoryRequirement::for_cohort(&[d.common.context_tokens; 2]).unwrap();
+            let expected = if mode == 0 { grouped } else { Int8MemoryRequirement {
+                kv_bytes: grouped.kv_bytes.max(scalar.kv_bytes),
+                rope_bytes: grouped.rope_bytes.max(scalar.rope_bytes),
+                scratch_payload_bound: grouped.scratch_payload_bound.max(scalar.scratch_payload_bound),
+            } };
+            assert_eq!(quoted.document.native, expected);
+            assert_eq!(quoted.document.native.kv_bytes, 2 * scalar.kv_bytes);
+            let dense = command::document_memory_limits(d, selected.io_bytes)
+                .requirements(selected.config, selected.transport).unwrap();
+            assert_eq!(quoted.document.input_bytes, dense.input_bytes);
+            assert_eq!(quoted.document.max_output_bytes, dense.max_output_bytes + COHORT_ENVELOPE_BYTES);
+            assert_eq!(quoted.document.output_reservation_bytes,
+                dense.output_reservation_bytes + 4 * COHORT_ENVELOPE_BYTES);
+            let expected_tokens = if mode == 0 { 0 } else {
+                (selected.config.mapping.chunks.max_chunks + selected.config.continuation_passes()) as u64
+                    * u64::from(selected.config.budget.max_output_tokens)
+            };
+            assert_eq!(quoted.document.max_output_tokens, expected_tokens);
+            assert!(d.encoding_work.is_some());
+            assert!(d.prefill.is_none());
+        }
+    }
+}
+
+#[test]
+fn cohort_runtime_refuses_underquoted_live_owners_and_independent_native_limits() {
+    for mode in 0..3 {
+        for threads in ["1", "4"] {
+            let flags = cohort_flags(mode, threads);
+            for axis in 0..18 {
+                let mut selected = admitted(&flags);
+                match axis {
+                    0 => selected.memory.input_bytes -= 1,
+                    1 => selected.memory.document_workspace_bytes -= 1,
+                    2 => selected.memory.output_reservation_bytes -= 1,
+                    3 => selected.memory.workspace_bytes -= 1,
+                    4 => selected.memory.max_output_bytes -= 1,
+                    5 => selected.memory.max_output_tokens += 1,
+                    6 => selected.memory.native.kv_bytes -= 1,
+                    7 => selected.memory.native.rope_bytes -= 1,
+                    8 => selected.memory.native.scratch_payload_bound -= 1,
+                    9 => selected.cohort.as_mut().unwrap().cohort.native.kv_bytes -= 1,
+                    10 => selected.cohort.as_mut().unwrap().cohort.native.rope_bytes -= 1,
+                    11 => selected.cohort.as_mut().unwrap().cohort.native.scratch_payload_bound -= 1,
+                    12 => selected.cohort.as_mut().unwrap().cohort.workspace_bytes -= 1,
+                    13 => selected.cohort.as_mut().unwrap().cohort.max_result_bytes -= 1,
+                    14 => selected.cohort.as_mut().unwrap().document.input_bytes -= 1,
+                    15 => selected.document.shared.compute.workspace_bytes =
+                        selected.document.shared.compute.workspace_bytes.checked_sub(1).unwrap_or(1),
+                    16 => selected.document.shared.memory_bytes = command::validate_peak(&selected).unwrap() - 1,
+                    _ => selected.cohort = None,
+                }
+                assert_eq!(admit(&selected), Err(CandidateError::Arguments),
+                    "mode {mode}, threads {threads}, axis {axis}");
+            }
+        }
+    }
+}
+
+struct NoPrivateIo;
+impl Read for NoPrivateIo {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> { panic!("refused cohort read private input"); }
+}
+impl Write for NoPrivateIo {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> { panic!("refused cohort published output"); }
+    fn flush(&mut self) -> io::Result<()> { panic!("refused cohort flushed output"); }
+}
+
+#[test]
+fn cohort_runtime_authenticates_same_shape_selection_before_session_or_private_io() {
+    for mode in 0..3 {
+        for field in 0..5 {
+            let flags = cohort_flags(mode, "4");
+            let mut argv = vec!["summarize-corpus", "--model", "private-never-opened.fnlpq", "--memory-mib", "65536"];
+            argv.extend_from_slice(&flags);
+            let command = SummaryCorpusCommand::from_matches(&command::definition()
+                .try_get_matches_from(argv).unwrap()).unwrap();
+            let mut selected = command.admit().unwrap();
+            let memory = selected.memory;
+            match field {
+                0 => selected.selected.as_mut().unwrap().max_rows_per_step -= 1,
+                1 => selected.config.mapping.reduction.map_batch_chunks -= 1,
+                2 => selected.document.mapping.reduction.map_batch_chunks -= 1,
+                3 => selected.selected = None,
+                _ => selected.cohort = None,
+            }
+            assert_eq!(selected.memory, memory);
+            assert!(command.validate_selection(&selected).is_err() || admit(&selected).is_err());
+            let failure = execute(command, selected, NoPrivateIo, NoPrivateIo).unwrap_err();
+            assert_eq!(failure.exit, ErrorCode::Usage, "mode {mode}, field {field}");
+            assert_eq!(failure.cancellation, None);
+            assert!(!failure.code.contains("private"));
+        }
+    }
+}
+
+#[test]
+fn cohort_provenance_names_discovery_geometry_and_mode_without_private_text() {
+    use crate::tasks::source_planning::quantized::long::{
+        summary::INT8_CORPUS_SUMMARY_COHORT_EXECUTION,
+        cohort::synthesis::{INT8_SYNTHESIS_COHORT_EXECUTION, INT8_HIERARCHY_COHORT_EXECUTION},
+    };
+    for mode in 0..3 {
+        for threads in ["1", "4"] {
+            let selected = admitted(&cohort_flags(mode, threads));
+            let d = &selected.document;
+            let provenance = Provenance {
+                protocol: "fnlp-candidate-int8-summarize-corpus-v1", schema_version: 1,
+                scope: "real-artifact-current-candidate", evidence: "non_authoritative", task: "summarize",
+                source_mode: "complete_document", summary_mode: d.summary_mode(), execution: selected.execution(),
+                summary_synthesis: d.synthesis.map(command::SynthesisPolicy::from), summary_hierarchy: d.hierarchy,
+                model_id: "fixture", source_revision: "fixture", source_root_sha256: "public-artifact",
+                logical_model_sha256: "public-model", quant_recipe: "fixture",
+                input_encoding: input_encoding::reported_policy(&d.encoding),
+                document_encoding_work_limits: d.encoding_work, prefill_rows: None,
+                compute_threads: (d.shared.compute.threads > 1).then_some(d.shared.compute.threads),
+                cohort_chunks: Some(d.mapping.reduction.map_batch_chunks),
+                max_selected_rows: selected.selected.map(|rows| rows.max_rows_per_step),
+            };
+            let value = serde_json::to_value(provenance).unwrap();
+            assert_eq!(value["execution"], match mode {
+                0 => INT8_CORPUS_SUMMARY_COHORT_EXECUTION,
+                1 => INT8_SYNTHESIS_COHORT_EXECUTION,
+                _ => INT8_HIERARCHY_COHORT_EXECUTION,
+            });
+            assert_eq!(value["cohort_chunks"], 2);
+            assert_eq!(value["max_selected_rows"], 4096);
+            assert_eq!(value["summary_mode"], d.summary_mode());
+            assert_eq!(value.get("compute_threads").is_some(), threads != "1");
+            assert_eq!(value.get("summary_synthesis").is_some(), mode > 0);
+            assert_eq!(value.get("summary_hierarchy").is_some(), mode == 2);
+            assert!(value.get("document_encoding_work_limits").is_some());
+            for key in ["prefill_rows", "invocation_encoding_work_limits", "summary", "source", "text",
+                "prompt_digest", "taskir_digest", "recipe_fingerprint", "model_path", "input_path"] {
+                assert!(value.get(key).is_none(), "{key}");
+            }
+            assert!(!serde_json::to_string(&value).unwrap().contains("never-opened"));
+        }
     }
 }

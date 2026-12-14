@@ -14,7 +14,8 @@ pub use question::{Int8QuestionDocumentCorpusRequirements,
     int8_question_document_corpus_requirements};
 mod summary;
 pub use summary::{Int8SummaryDocumentCorpusRequirements,
-    int8_summary_document_corpus_requirements};
+    int8_summary_document_corpus_requirements, Int8SummaryDocumentCohortCorpusRequirements,
+    int8_summary_document_cohort_corpus_requirements};
 mod sentiment_document;
 pub use sentiment_document::{SentimentDocumentCorpusConfig,
     int8_sentiment_document_corpus_requirements};

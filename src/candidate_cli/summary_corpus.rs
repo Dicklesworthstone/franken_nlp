@@ -3,9 +3,10 @@
 use super::*;
 use crate::{
     batch::{BatchLimits, BatchWork, source::quantized::summary::{Int8SummaryDocumentBatchConfig,
-        memory::{Int8SummaryDocumentMemoryLimits, Int8SummaryDocumentMemoryRequirement}}},
+        memory::{Int8SummaryDocumentMemoryLimits, Int8SummaryDocumentMemoryRequirement,
+            Int8SummaryDocumentCohortMemoryRequirement}}},
     candidate_cli::{batch::{FRAME_ALLOWANCE, IO_BUFFER_BYTES}, stream::Failure},
-    native_engine::{portable_int8::ProjectionWork,
+    native_engine::{portable_int8::ProjectionWork, constrained_int8::sparse::Int8JsonSparseLimits,
         strict_int8::{Int8Work, prefill::Int8PrefillLimits}},
     corpus::summarize::CorpusSummaryLimits,
     tasks::{summarize::SummaryOptions, ir::TaskBudget, mapreduce::{ChunkLimits, ExecutionLimits},
@@ -277,6 +278,13 @@ pub(in crate::candidate_cli) fn document_memory_limits(limits: &SummaryDocumentL
 
 #[derive(Args)]
 struct StreamArgs {
+    /// Simultaneous native discovery chunks within each original document.
+    /// Independent of worker count; scalar synthesis follows complete discovery.
+    #[arg(long, value_name = "N", conflicts_with = "prefill_rows")]
+    cohort_chunks: Option<usize>,
+    /// Exact legal-token row cap for discovery; an over-cap grammar refuses.
+    #[arg(long, value_name = "N", requires = "cohort_chunks")]
+    max_selected_rows: Option<usize>,
     #[arg(long, default_value_t = 1000)]
     max_requests: u64,
     #[arg(long, default_value_t = 67_108_864)]
@@ -327,19 +335,47 @@ pub(in crate::candidate_cli) struct Admitted {
     pub config: Int8SummaryDocumentBatchConfig,
     pub transport: BatchLimits,
     pub memory: Int8SummaryDocumentMemoryRequirement,
+    pub cohort: Option<Int8SummaryDocumentCohortMemoryRequirement>,
+    pub selected: Option<Int8JsonSparseLimits>,
     pub output_bytes: u64,
     pub io_bytes: u64,
+}
+
+impl Admitted {
+    pub(in crate::candidate_cli) fn execution(&self) -> &'static str {
+        use crate::tasks::source_planning::quantized::long::{
+            summary::INT8_CORPUS_SUMMARY_COHORT_EXECUTION,
+            cohort::synthesis::{INT8_SYNTHESIS_COHORT_EXECUTION, INT8_HIERARCHY_COHORT_EXECUTION},
+        };
+        if self.selected.is_none() { return self.document.execution(); }
+        if self.document.hierarchy.is_some() { INT8_HIERARCHY_COHORT_EXECUTION }
+        else if self.document.synthesis.is_some() { INT8_SYNTHESIS_COHORT_EXECUTION }
+        else { INT8_CORPUS_SUMMARY_COHORT_EXECUTION }
+    }
 }
 
 pub(in crate::candidate_cli) fn definition() -> clap::Command {
     StreamArgs::augment_args(document_definition(clap::Command::new("summarize-corpus")
         .about("Summarize complete original documents on one resident INT8 model")
+        .after_long_help("Native discovery cohorts: --cohort-chunks N executes up to N independent chunks of each original document together (1..=64, at most --max-chunks). --max-selected-rows R bounds exact legal-token row selection for discovery; exceeding it refuses without pruning. --compute-threads is an independent worker count. Cohorts support exact union, synthesis, hierarchy and safe-bpe-v1; they cannot combine with --prefill-rows. Discovery drains before scalar continuation. All complete-document and invocation budgets remain in force.")
         .arg(clap::Arg::new("input").default_value("-").value_parser(clap::value_parser!(PathBuf))
             .help("NDJSON file or '-' for stdin; strict {id,text,task_args?}, with empty task_args"))))
         .long_about("Stream complete original documents through one resident INT8 model. Input is strict {id,text,task_args?} NDJSON; task_args may be absent, null or an empty object and cannot override fixed policy. Exact {\"flush\":true} controls reset duplicate-ID tracking only. By default, every cited chunk summary contributes to an exact bullet/evidence union and final ranking; --summary-bullets caps only the final selection. --synthesize-summary instead produces a new summary from verified original-source quotations. --hierarchical-summary explicitly allows bounded lossy quotation selection before the final synthesis. Generated map bullets never become source facts. All permitted continuation passes reserve native work, masks and verification before discovery. --options fixes complete SummaryOptions; --synthesis-bullets may independently cap neural reduce/final bullets. Every mode publishes one atomic document result; a failed pass never yields partial success or a fallback mode. --max-document-* bounds each complete document; the five --max-* native work flags and --max-run-* ceilings remain nonrenewable across the entire invocation, failures and flush controls. Native source verification, synthesis quotation verification and deterministic reducer scans have separate ceilings. Compact input retains one tokenizer ledger across preparation, reconstruction, failed probes and every continuation of one original source; each new record receives the same fixed document allowance. --prefill-rows and --compute-threads compose on one persistent native engine and team. Require run_complete and exit 0 for whole-stream success; earlier completed records remain valid after later failure. Citations establish exact source membership, not semantic entailment or equivalence to full-context inference.")
 }
 
 impl SummaryCorpusCommand {
+    pub(in crate::candidate_cli) fn validate_selection(&self, admitted: &Admitted)
+        -> Result<(), CandidateError> {
+        let selected = self.stream.cohort_chunks.map(|_| Int8JsonSparseLimits {
+            max_rows_per_step: self.stream.max_selected_rows
+                .unwrap_or(crate::native_engine::lmhead::NANBEIGE_VOCAB_SIZE),
+        });
+        if selected != admitted.selected
+            || self.stream.cohort_chunks.unwrap_or(1) != admitted.config.mapping.reduction.map_batch_chunks {
+            return Err(CandidateError::Arguments);
+        }
+        Ok(())
+    }
     pub(in crate::candidate_cli) fn from_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
         Ok(Self { input: matches.get_one::<PathBuf>("input").cloned().ok_or_else(||
             clap::Error::raw(clap::error::ErrorKind::MissingRequiredArgument, "input required"))?,
@@ -349,8 +385,23 @@ impl SummaryCorpusCommand {
         self.admit_options(SummaryOptions::default())
     }
     pub(in crate::candidate_cli) fn admit_options(&self, options: SummaryOptions) -> Result<Admitted, CandidateError> {
-        let document = self.document.admit(self.input.clone())?;
+        let mut document = self.document.admit(self.input.clone())?;
         let s = &self.stream;
+        let selected = match s.cohort_chunks {
+            Some(width) => {
+                if document.prefill.is_some() || width > document.mapping.chunks.max_chunks {
+                    return Err(CandidateError::Arguments);
+                }
+                document.shared.compute = document.common.compute.admit_cohort_rows(width)?;
+                document.mapping.reduction.map_batch_chunks = width;
+                let selected = Int8JsonSparseLimits { max_rows_per_step: s.max_selected_rows
+                    .unwrap_or(crate::native_engine::lmhead::NANBEIGE_VOCAB_SIZE) };
+                selected.validate().map_err(|_| CandidateError::Arguments)?;
+                Some(selected)
+            }
+            None if s.max_selected_rows.is_some() => return Err(CandidateError::Arguments),
+            None => None,
+        };
         if !(1..=100_000).contains(&s.max_requests)
             || !(1..=16 * 1024 * MIB).contains(&s.max_total_input_bytes)
             || !(1..=16 * 1024 * MIB).contains(&s.max_total_output_bytes)
@@ -377,7 +428,11 @@ impl SummaryCorpusCommand {
                 max_scan_steps: s.max_run_synthesis_scan_steps }, s.max_run_summary_scan_steps)?;
         let framing = s.max_requests.checked_add(4).and_then(|count| count.checked_mul(FRAME_ALLOWANCE))
             .ok_or(CandidateError::Arguments)?;
-        let output_line = config.mapping.reduction.max_result_bytes.checked_add(FRAME_ALLOWANCE as usize)
+        let envelope = if selected.is_some() {
+            crate::tasks::source_planning::quantized::long::cohort::COHORT_ENVELOPE_BYTES as usize
+        } else { 0 };
+        let output_line = config.mapping.reduction.max_result_bytes.checked_add(envelope)
+            .and_then(|bytes| bytes.checked_add(FRAME_ALLOWANCE as usize))
             .ok_or(CandidateError::Arguments)?;
         let transport = BatchLimits { max_line_bytes: s.max_line_bytes,
             max_document_bytes: document.common.max_input_bytes, max_id_bytes: 128,
@@ -388,9 +443,14 @@ impl SummaryCorpusCommand {
             max_work: BatchWork { forward_positions: work.forward_positions, projected_logits: work.projected_logits } };
         transport.validate().map_err(|_| CandidateError::Arguments)?;
         let io_bytes = sum(&[output_line as u64, FRAME_ALLOWANCE, 2 * IO_BUFFER_BYTES as u64])?;
-        let memory = document_memory_limits(&document, io_bytes).requirements(config, transport)
-            .map_err(|_| CandidateError::Arguments)?;
-        let admitted = Admitted { document, config, transport, memory,
+        let memory_limits = document_memory_limits(&document, io_bytes);
+        let cohort = selected.map(|selected| memory_limits.cohort_requirements(config, transport, selected))
+            .transpose().map_err(|_| CandidateError::Arguments)?;
+        let memory = match cohort {
+            Some(required) => required.document,
+            None => memory_limits.requirements(config, transport).map_err(|_| CandidateError::Arguments)?,
+        };
+        let admitted = Admitted { document, config, transport, memory, cohort, selected,
             output_bytes: s.max_total_output_bytes, io_bytes };
         validate_peak(&admitted)?;
         Ok(admitted)
@@ -411,7 +471,29 @@ impl SummaryCorpusCommand {
 
 pub(in crate::candidate_cli) fn validate_peak(admitted: &Admitted) -> Result<u64, CandidateError> {
     let d = &admitted.document; let m = admitted.memory;
-    if d.shared.compute != d.common.compute.admit_prefill(d.prefill)?
+    let compute = match admitted.selected {
+        Some(selected) => {
+            if d.prefill.is_some() || d.mapping.reduction.map_batch_chunks > d.mapping.chunks.max_chunks
+                || d.mapping.reduction.map_batch_chunks != admitted.config.mapping.reduction.map_batch_chunks {
+                return Err(CandidateError::Arguments);
+            }
+            let expected = document_memory_limits(d, admitted.io_bytes)
+                .cohort_requirements(admitted.config, admitted.transport, selected)
+                .map_err(|_| CandidateError::Arguments)?;
+            if admitted.cohort != Some(expected) || admitted.memory != expected.document {
+                return Err(CandidateError::Arguments);
+            }
+            d.common.compute.admit_cohort_rows(d.mapping.reduction.map_batch_chunks)?
+        }
+        None => {
+            if admitted.cohort.is_some() || d.mapping.reduction.map_batch_chunks != 1
+                || admitted.config.mapping.reduction.map_batch_chunks != 1 {
+                return Err(CandidateError::Arguments);
+            }
+            d.common.compute.admit_prefill(d.prefill)?
+        }
+    };
+    if d.shared.compute != compute
         || d.aggregation != admitted.config.aggregation
         || d.synthesis != admitted.config.synthesis || d.hierarchy != admitted.config.hierarchy {
         return Err(CandidateError::Arguments);

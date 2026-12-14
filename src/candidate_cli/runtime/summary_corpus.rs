@@ -4,10 +4,12 @@ use super::*;
 use super::source_tasks::{Session, SessionStageError};
 use std::{io::{BufRead, BufReader}, sync::Arc};
 use crate::{
-    batch::{BatchCode, BatchFault, source::quantized::summary::Int8SummaryDocumentBatchPlanner},
+    batch::{BatchCode, BatchFault, source::quantized::summary::{Int8SummaryDocumentBatchPlanner,
+        cohort::Int8SummaryDocumentCohortBatchPlanner}},
     candidate_cli::{batch::{CandidateWriter, IO_BUFFER_BYTES},
         summary_corpus::{self as command, Admitted, SummaryCorpusCommand}, stream::Failure},
-    hosted::{HostedError, corpus::{CorpusLimits, int8_summary_document_corpus_requirements}},
+    hosted::{HostedError, corpus::{CorpusLimits, int8_summary_document_corpus_requirements,
+        int8_summary_document_cohort_corpus_requirements}},
     native_engine::{artifact_bridge::ArtifactBridgeError, decode::DecodeCancellationKind,
         strict_int8::{CurrentCandidateInt8Error, StrictInt8Error}},
     tasks::{BuiltInTask, source_planning::{SourcePlanningError,
@@ -161,6 +163,20 @@ fn corpus_limits(admitted: &Admitted, elapsed: Duration) -> CorpusLimits {
 pub(in crate::candidate_cli) fn admit(admitted: &Admitted) -> Result<u64, CandidateError> {
     let document = &admitted.document;
     let peak = command::validate_peak(admitted)?;
+    if let Some(selected) = admitted.selected {
+        let quote = int8_summary_document_cohort_corpus_requirements(admitted.config,
+            corpus_limits(admitted, Duration::from_secs(document.common.timeout_seconds)),
+            document.reduction_reserve_bytes, selected,
+            (document.shared.compute.threads > 1).then_some(document.shared.compute.threads))
+            .map_err(|_| CandidateError::Arguments)?;
+        if quote.document != admitted.memory
+            || Some(quote.cohort) != admitted.cohort.map(|required| required.cohort)
+            || quote.team_workspace_bytes != document.shared.compute.workspace_bytes {
+            return Err(CandidateError::Arguments);
+        }
+        quote.total_bytes().map_err(|_| CandidateError::Arguments)?;
+        return Ok(peak);
+    }
     let quote = int8_summary_document_corpus_requirements(admitted.config,
         corpus_limits(admitted, Duration::from_secs(document.common.timeout_seconds)),
         document.reduction_reserve_bytes, document.prefill,
@@ -195,15 +211,24 @@ struct Provenance<'a> {
     prefill_rows: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     compute_threads: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cohort_chunks: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_selected_rows: Option<usize>,
 }
 
 pub(in crate::candidate_cli) fn execute<R: Read + Send + 'static, W: Write + Send + 'static>(
     command: SummaryCorpusCommand, declared: Admitted, mut input: R, output: W) -> Result<(), Failure> {
+    command.validate_selection(&declared).map_err(setup_failure)?;
     admit(&declared).map_err(setup_failure)?;
     // First owner: every private request, compiler/vocabulary, retained stream
     // and guarded output drops before this caller's preparation reservation.
-    let session = Session::new_with_prefill(&declared.document.common,
-        declared.document.shared, declared.document.prefill).map_err(setup_failure)?;
+    let session = match declared.selected {
+        Some(_) => Session::new_with_cohort_rows(&declared.document.common,
+            declared.document.shared, declared.config.mapping.reduction.map_batch_chunks),
+        None => Session::new_with_prefill(&declared.document.common,
+            declared.document.shared, declared.document.prefill),
+    }.map_err(setup_failure)?;
     let check = || session.remaining().map(|_| ());
     let raw_options = command.document.options.as_ref().map(|path|
         checked_stage(session.read(path, &mut input, crate::candidate_cli::source::OPTIONS_BYTES),
@@ -211,7 +236,8 @@ pub(in crate::candidate_cli) fn execute<R: Read + Send + 'static, W: Write + Sen
     let options = checked_stage(command::parse_options(raw_options.as_deref()), &check, setup_failure)?;
     drop(raw_options);
     let admitted = checked_stage(command.admit_options(options), &check, setup_failure)?;
-    if admitted.memory != declared.memory || admitted.document.shared != declared.document.shared {
+    if admitted.memory != declared.memory || admitted.document.shared != declared.document.shared
+        || admitted.cohort != declared.cohort || admitted.selected != declared.selected {
         return Err(setup_failure(CandidateError::Planning));
     }
     checked_stage(admit(&admitted), &check, setup_failure)?;
@@ -233,21 +259,25 @@ pub(in crate::candidate_cli) fn execute<R: Read + Send + 'static, W: Write + Sen
         || planner.config().synthesis_options != admitted.config.synthesis_options
         || planner.config().aggregation != admitted.config.aggregation
         || planner.config().synthesis != admitted.config.synthesis || planner.config().hierarchy != admitted.config.hierarchy
-        || planner.max_result_bytes() != admitted.memory.max_output_bytes
+        || planner.max_result_bytes().checked_add(if admitted.selected.is_some() {
+            crate::tasks::source_planning::quantized::long::cohort::COHORT_ENVELOPE_BYTES
+        } else { 0 }) != Some(admitted.memory.max_output_bytes)
         || planner.max_output_tokens() != admitted.memory.max_output_tokens {
         return Err(setup_failure(CandidateError::Planning));
     }
     let vocabulary = Arc::new(vocabulary);
     let provenance = Provenance { protocol: "fnlp-candidate-int8-summarize-corpus-v1", schema_version: 1,
         scope: "real-artifact-current-candidate", evidence: "non_authoritative", task: "summarize",
-        source_mode: "complete_document", summary_mode: document.summary_mode(), execution: document.execution(),
+        source_mode: "complete_document", summary_mode: document.summary_mode(), execution: admitted.execution(),
         summary_synthesis: document.synthesis.map(command::SynthesisPolicy::from), summary_hierarchy: document.hierarchy,
         model_id: &facts.model_id, source_revision: &facts.revision, source_root_sha256: &facts.source_root_sha256,
         logical_model_sha256: &facts.logical_model_sha256, quant_recipe: &facts.recipe_id,
         input_encoding: input_encoding::reported_policy(&document.encoding),
         document_encoding_work_limits: document.encoding_work,
         prefill_rows: document.prefill.map(|p| p.max_batch_rows),
-        compute_threads: (document.shared.compute.threads > 1).then_some(document.shared.compute.threads) };
+        compute_threads: (document.shared.compute.threads > 1).then_some(document.shared.compute.threads),
+        cohort_chunks: admitted.selected.map(|_| admitted.config.mapping.reduction.map_batch_chunks),
+        max_selected_rows: admitted.selected.map(|selected| selected.max_rows_per_step) };
     let writer = checked_stage(CandidateWriter::new(output, &provenance,
         admitted.transport.max_output_line_bytes, admitted.output_bytes), &check, setup_failure)?;
     let reader: Box<dyn BufRead + Send> = if document.common.input.as_os_str() == "-" {
@@ -263,7 +293,18 @@ pub(in crate::candidate_cli) fn execute<R: Read + Send + 'static, W: Write + Sen
     let host = corpus_limits(&admitted, checked_stage(session.remaining(), &check, setup_failure)?);
     let width = document.shared.compute.threads;
     let reduction = document.reduction_reserve_bytes;
-    let summary = checked_stage(match (width, document.prefill) {
+    let result = if let Some(selected) = admitted.selected {
+        let planner = checked_stage(Int8SummaryDocumentCohortBatchPlanner::new(planner, selected),
+            &check, batch_failure)?;
+        let kernel = crate::native_engine::simd::config::process_kernel();
+        if width == 1 {
+            session.engine.batch_int8_summary_document_cohorts(&model, planner, vocabulary, host,
+                reduction, kernel, reader, writer, cancellation)
+        } else {
+            session.engine.batch_int8_summary_document_cohorts_with_threads(&model, planner, vocabulary,
+                host, reduction, kernel, width, reader, writer, cancellation)
+        }
+    } else { match (width, document.prefill) {
         (1, None) => session.engine.batch_int8_summary_documents(&model, planner, vocabulary, host,
             reduction, reader, writer, cancellation),
         (1, Some(prefill)) => session.engine.batch_int8_summary_documents_layer_major(&model, planner,
@@ -274,7 +315,8 @@ pub(in crate::candidate_cli) fn execute<R: Read + Send + 'static, W: Write + Sen
         (_, Some(prefill)) => session.engine.batch_int8_summary_documents_layer_major_with_threads(&model,
             planner, vocabulary, host, reduction, crate::native_engine::simd::config::process_kernel(),
             width, prefill, reader, writer, cancellation),
-    }, &check, host_failure)?;
+    } };
+    let summary = checked_stage(result, &check, host_failure)?;
     // The host already published the only terminal frame after physical join.
     if summary.failed > 0 { return Err(Failure::output("int8_summary_corpus_items_failed")); }
     Ok(())

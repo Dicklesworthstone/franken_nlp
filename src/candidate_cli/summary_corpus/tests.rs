@@ -30,7 +30,8 @@ fn root_routes_owned_summary_population_with_exact_union_as_default() {
     assert!(selected.config.synthesis.is_none());
     assert_eq!(selected.memory.max_output_tokens, 0);
     for flags in [vec!["--question", "private"], vec!["--task", "answer"], vec!["--seed", "1"],
-        vec!["--store-results"], vec!["--cohort-chunks", "2"],
+        vec!["--store-results"], vec!["--max-selected-rows", "32"],
+        vec!["--cohort-chunks", "2", "--prefill-rows", "4"],
         vec!["--synthesize-summary", "--summary-bullets", "4"],
         vec!["--synthesize-summary", "--reduce-summary"], vec!["--hierarchical-summary"],
         vec!["--summary-max-passes", "4"]] {
@@ -151,4 +152,100 @@ fn complete_frontier_is_priced_and_same_geometry_policy_drift_refuses() {
     changed.config.hierarchy.as_mut().unwrap().max_tokenizer_calls -= 1;
     assert_eq!(changed.memory, original);
     assert_eq!(validate_peak(&changed), Err(CandidateError::Arguments));
+}
+
+#[test]
+fn selected_discovery_composes_with_each_summary_mode_and_compact_encoding() {
+    use crate::tasks::source_planning::quantized::long::{
+        summary::INT8_CORPUS_SUMMARY_COHORT_EXECUTION,
+        cohort::{COHORT_ENVELOPE_BYTES,
+            synthesis::{INT8_SYNTHESIS_COHORT_EXECUTION, INT8_HIERARCHY_COHORT_EXECUTION}},
+    };
+    for mode in 0..3 {
+        for encoding in ["byte-fallback", "safe-bpe-v1"] {
+            let mut flags = vec!["--cohort-chunks", "2", "--max-selected-rows", "4096",
+                "--compute-threads", "4", "--input-encoding", encoding];
+            if mode != 0 { flags.push("--synthesize-summary"); }
+            if mode == 2 { flags.extend(["--hierarchical-summary", "--summary-max-passes", "4"]); }
+            let cmd = command(&flags);
+            let selected = cmd.admit().unwrap();
+            cmd.validate_selection(&selected).unwrap();
+            assert_eq!(selected.config.mapping.reduction.map_batch_chunks, 2);
+            assert_eq!(selected.selected.unwrap().max_rows_per_step, 4096);
+            assert_eq!(selected.cohort.unwrap().document, selected.memory);
+            assert_eq!(selected.document.shared.compute,
+                selected.document.common.compute.admit_cohort_rows(2).unwrap());
+            assert_eq!(selected.memory.max_output_bytes,
+                selected.config.max_result_bytes() + COHORT_ENVELOPE_BYTES);
+            assert_eq!(selected.transport.max_output_line_bytes as u64,
+                selected.memory.max_output_bytes + FRAME_ALLOWANCE);
+            assert_eq!(selected.execution(), match mode {
+                0 => INT8_CORPUS_SUMMARY_COHORT_EXECUTION,
+                1 => INT8_SYNTHESIS_COHORT_EXECUTION,
+                _ => INT8_HIERARCHY_COHORT_EXECUTION,
+            });
+            assert!(selected.document.prefill.is_none());
+            assert_eq!(selected.document.encoding_work.is_some(), encoding == "safe-bpe-v1");
+            assert_eq!(selected.config.max_model_work,
+                command(&[]).admit().unwrap().config.max_model_work);
+        }
+    }
+}
+
+#[test]
+fn explicit_single_chunk_cohort_preserves_its_execution_and_selection_authority() {
+    let one = command(&["--cohort-chunks", "1"]);
+    let mut selected = one.admit().unwrap();
+    assert!(selected.cohort.is_some());
+    assert_eq!(selected.selected.unwrap().max_rows_per_step,
+        crate::native_engine::lmhead::NANBEIGE_VOCAB_SIZE);
+    one.validate_selection(&selected).unwrap();
+    assert_ne!(selected.execution(), selected.document.execution());
+    selected.selected = None;
+    assert_eq!(one.validate_selection(&selected), Err(CandidateError::Arguments));
+    assert_eq!(validate_peak(&selected), Err(CandidateError::Arguments));
+}
+
+#[test]
+fn invalid_selected_rows_geometry_or_simultaneous_memory_refuses_before_io() {
+    for flags in [
+        vec!["--cohort-chunks", "0"], vec!["--cohort-chunks", "65"],
+        vec!["--cohort-chunks", "3", "--max-chunks", "2"],
+        vec!["--cohort-chunks", "2", "--max-selected-rows", "0"],
+        vec!["--cohort-chunks", "2", "--max-selected-rows", "166145"],
+        vec!["--cohort-chunks", "2", "--compute-threads", "0"],
+        vec!["--cohort-chunks", "2", "--compute-threads", "65"],
+    ] {
+        let mut diagnostics = Vec::new();
+        assert_eq!(command(&flags).run_owned(NoIo, NoIo, &mut diagnostics),
+            ErrorCode::Usage.as_process_exit(), "{flags:?}");
+    }
+    let flags = ["--cohort-chunks", "2", "--compute-threads", "4"];
+    let peak = validate_peak(&command(&flags).admit().unwrap()).unwrap();
+    let mut too_small = command(&flags);
+    too_small.document.host.memory_mib = (peak - 1) / MIB;
+    assert!(too_small.admit().is_err());
+}
+
+#[test]
+fn same_geometry_selection_drift_and_short_cohort_quotes_refuse() {
+    let flags = ["--cohort-chunks", "2", "--max-selected-rows", "4096", "--compute-threads", "4"];
+    for field in 0..8 {
+        let cmd = command(&flags);
+        let mut selected = cmd.admit().unwrap();
+        match field {
+            0 => selected.selected.as_mut().unwrap().max_rows_per_step -= 1,
+            1 => selected.cohort.as_mut().unwrap().cohort.workspace_bytes -= 1,
+            2 => selected.memory.document_workspace_bytes -= 1,
+            3 => selected.memory.output_reservation_bytes -= 1,
+            4 => selected.document.shared.compute.workspace_bytes -= 1,
+            5 => selected.config.mapping.reduction.map_batch_chunks -= 1,
+            6 => selected.document.mapping.reduction.map_batch_chunks -= 1,
+            _ => selected.cohort = None,
+        }
+        // Selected-row caps can share a memory shape; the original command
+        // identity still authenticates the exact row-selection policy.
+        assert!(cmd.validate_selection(&selected).is_err()
+            || validate_peak(&selected).is_err(), "field {field}");
+    }
 }
