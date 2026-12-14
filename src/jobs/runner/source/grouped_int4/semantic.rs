@@ -2,6 +2,8 @@
 //! correlated review. One durable item owns generation and every second-reader
 //! result; a failed review cannot commit the source result on its own.
 
+pub mod document;
+
 use std::sync::Arc;
 use serde::{Serialize, Serializer};
 use super::{CompilerRecipe, PlanningRecipe};

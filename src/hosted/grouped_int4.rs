@@ -58,7 +58,8 @@ pub use source_semantic::{Int4SourceSemanticHostLimits, Int4SourceSemanticHostRe
 #[cfg(all(feature = "metadata-store", target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub use source_semantic::{Int4SourceSemanticJobRequirements, int4_source_semantic_job_requirements,
-    int4_source_semantic_job_requirements_with_prefill};
+    int4_source_semantic_job_requirements_with_prefill, Int4SemanticSourceDocumentJobRequirements,
+    int4_semantic_source_document_job_requirements};
 mod extraction_map;
 pub use extraction_map::{Int4ExtractionMapConfig, Int4ObjectExtractionMapConfig,
     int4_extraction_document_corpus_requirements, int4_extraction_document_object_corpus_requirements,

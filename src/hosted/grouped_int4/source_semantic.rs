@@ -20,6 +20,9 @@ mod corpus;
 mod document;
 pub use document::{Int4SemanticSourceDocumentHostLimits, Int4SemanticSourceDocumentRequirements,
     int4_semantic_source_document_requirements, int4_source_semantic_document_corpus_requirements};
+#[cfg(all(feature = "metadata-store", target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub use document::{Int4SemanticSourceDocumentJobRequirements, int4_semantic_source_document_job_requirements};
 pub use corpus::{Int4SourceSemanticCorpusConfig, Int4SourceSemanticCorpusRequirements,
     int4_source_semantic_corpus_requirements, int4_source_semantic_corpus_requirements_with_prefill};
 #[cfg(all(feature = "metadata-store", target_os = "linux",

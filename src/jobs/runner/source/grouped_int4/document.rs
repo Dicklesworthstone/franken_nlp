@@ -20,7 +20,7 @@ use crate::{
     tokenizer::untrusted::{SafeBpeWorkLimits, UntrustedEncoding},
 };
 pub use crate::jobs::runner::source::document::SourceDocumentArgs;
-mod recipe;
+pub(crate) mod recipe;
 mod planning;
 mod execution;
 pub use recipe::Int4SourceDocumentJobRecipe;

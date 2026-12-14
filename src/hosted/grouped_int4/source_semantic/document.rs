@@ -1,5 +1,11 @@
 //! Complete-document source generation and full-original-source review under
 //! one native ownership and cancellation lifetime.
+#[cfg(all(feature = "metadata-store", target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod jobs;
+#[cfg(all(feature = "metadata-store", target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub use jobs::{Int4SemanticSourceDocumentJobRequirements, int4_semantic_source_document_job_requirements};
 use super::*;
 use crate::{
     batch::source::grouped_int4::document::{

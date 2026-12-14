@@ -169,7 +169,7 @@ enum TaskRecipe<'a> {
     QuestionSynthesis { request: QuestionSynthesisRecipe<'a> },
     QuestionHierarchy { request: QuestionSynthesisRecipe<'a>, limits: QuestionHierarchyLimits },
 }
-fn serialize_task<S: serde::Serializer>(task: &Int4SourceDocumentTask, serializer: S) -> Result<S::Ok, S::Error> {
+pub(crate) fn serialize_task<S: serde::Serializer>(task: &Int4SourceDocumentTask, serializer: S) -> Result<S::Ok, S::Error> {
     let recipe = match task {
         Int4SourceDocumentTask::Map(task) => TaskRecipe::Map { task },
         Int4SourceDocumentTask::Keyphrases { options, limits, max_lifetime_scan_work } => TaskRecipe::Keyphrases {
