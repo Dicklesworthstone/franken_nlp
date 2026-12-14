@@ -21,6 +21,8 @@ use crate::{
     validation::grounded_fields::VerifiedSourceSpan,
 };
 
+pub mod corpus;
+
 pub const INT4_SEMANTIC_SOURCE_DOCUMENT_EXECUTION: &str =
     "grouped-int4-complete-source-generation-and-full-source-review-v1";
 pub const SEMANTIC_SOURCE_DOCUMENT_SCOPE: &str =

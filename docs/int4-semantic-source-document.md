@@ -215,8 +215,71 @@ The hosted API exposes:
 - `NlpEngine::execute_int4_semantic_source_document`
 - `NlpEngine::execute_int4_semantic_source_document_with_threads`
 
-These one-off commands do not add a durable or corpus interface. Existing
-single-context [summary/QA review](source-semantic.md) and
+## Resident complete-document corpora
+
+Use `fnlp candidate source-int4 summarize-semantic-map-corpus` or
+`answer-semantic-map-corpus --question question.txt --synthesize-answer` to
+run the same complete generation and review on ordered NDJSON with one
+resident model, vocabulary, source compiler and judge. All five generation
+modes in the table above remain available, including explicit hierarchies.
+
+```jsonl
+{"id":"document-1","text":"The complete original source."}
+{"id":"document-2","text":"Another complete original source.","task_args":{}}
+```
+
+`task_args` must be absent, null or empty. QA uses one exact private question
+file for the entire invocation. Records cannot replace the question, options,
+review policy or budgets. Every final statement is reviewed against all of
+that record's original source, never against a previous record or generated
+prose. A failed review publishes no generation-only success prefix.
+
+The one-document `--max-forward-positions`, `--max-projected-logits`,
+`--max-attention-pairs`, `--max-dot-products` and
+`--max-multiply-accumulates` flags constrain generation. The fixed
+`semantic-options.max_model_work` bounds that document's combined generation
+and review. The following independent ceilings bound the whole population:
+
+| Population flags | Charged work |
+| --- | --- |
+| `--max-run-forward-positions`, `--max-run-projected-logits`, `--max-run-attention-pairs`, `--max-run-dot-products`, `--max-run-multiply-accumulates` | Complete generation-plus-review declaration for every native attempt |
+| `--max-run-mask-node-visits` | Generation masks across all attempts |
+| `--max-run-source-fields`, `--max-run-source-evidence-spans`, `--max-run-source-scan-steps` | Original-source and synthesis verification allowances |
+| `--max-run-summary-scan-steps` | Exact summary reducer scans |
+| `--max-corpus-tokenizer-input-bytes`, `--max-corpus-tokenizer-output-tokens`, `--max-corpus-tokenizer-pair-checks`, `--max-corpus-tokenizer-pair-bytes` | Full compact-tokenizer allowance reserved before each preparation attempt |
+
+Each omitted population ceiling defaults to **one** complete document's
+allowance. Increase the necessary axes explicitly to fund more documents.
+`--max-requests` is only a transport limit. Failed attempts, early completion
+and `{"flush":true}` controls do not refund work. Flush controls only reset
+the duplicate-ID epoch. The complete-document tokenizer ledger still reports
+actual work separately from conservative population reservations.
+
+The corpus protocol is
+`fnlp-candidate-int4-semantic-source-document-corpus-v1`. Earlier completed
+records remain usable after a later failure. Require both `run_complete`
+and exit zero for complete-population success. The terminal footer is emitted
+after physical worker join. Source, private question, prepared plans, IO and
+memory owners remain retained throughout native drain and publication.
+
+`--compute-threads 2..64` selects one persistent numerical team across every
+document, hierarchy pass and full-source review. Source conversion, pinned
+snapshot reload and optional snapshot saving share the same route. Bounded
+fixed policies and the actual question are read under preparation admission;
+the complete memory peak is quoted before population or model IO. No selected
+rows, prompt prefill, native chunk/group cohorts, per-record overrides,
+sampling or repair retries are supported on this complete-document path.
+
+Embedding callers construct an
+`Int4SemanticSourceDocumentBatchPlanner` from the actual source factory,
+judge, semantic policy and `Int4SemanticSourceDocumentBatchLimits`. Use
+`int4_source_semantic_document_corpus_requirements` before private input IO,
+then `NlpEngine::corpus_int4_semantic_source_documents` or
+`corpus_int4_semantic_source_documents_with_threads`. The planner can be
+claimed by only one invocation; it retains the current original/prepared
+input through physical completion.
+
+Existing single-context [summary/QA review](source-semantic.md) and
 [retained source-review jobs](source-semantic-jobs.md) keep their own evidence
 and persistence contracts.
 

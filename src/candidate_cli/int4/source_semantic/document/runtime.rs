@@ -158,7 +158,7 @@ pub(super) fn execute(args: Int4Args, command: DocumentArgs, _admitted: source_m
     })
 }
 
-fn meet(left: Int4Work, right: Int4Work) -> Int4Work {
+pub(super) fn meet(left: Int4Work, right: Int4Work) -> Int4Work {
     Int4Work { forward_positions: left.forward_positions.min(right.forward_positions),
         projected_logits: left.projected_logits.min(right.projected_logits),
         attention_pairs: left.attention_pairs.min(right.attention_pairs),
@@ -193,14 +193,14 @@ fn admit_memory(args: &Int4Args, mut common: Int4Limits,
     if common.minimum_memory_bytes > common.memory_bytes { return Err(CandidateError::Memory.into()); }
     Ok(common)
 }
-fn read_local(path: &std::path::Path, cap: usize, remaining: &impl Fn() -> Result<Duration, Failure>)
+pub(super) fn read_local(path: &std::path::Path, cap: usize, remaining: &impl Fn() -> Result<Duration, Failure>)
     -> Result<String, Failure> {
     remaining()?;
     let text = read_input(&mut crate::local_io::open_document(path).map_err(|_| CandidateError::Input)?, cap)?;
     remaining()?;
     Ok(text)
 }
-fn source_error(error: BatchFault) -> Failure {
+pub(super) fn source_error(error: BatchFault) -> Failure {
     if let Some(cause) = error.cancellation { return cancelled(cause); }
     let (exit, code) = match error.code {
         BatchCode::WorkLimit | BatchCode::OutputLineLimit | BatchCode::OutputLimit =>
@@ -234,7 +234,7 @@ fn document_error(error: Int4SemanticSourceDocumentError) -> Failure {
     };
     Failure { exit, code, cancellation: None }
 }
-fn cancelled(cause: DecodeCancellationKind) -> Failure {
+pub(super) fn cancelled(cause: DecodeCancellationKind) -> Failure {
     use DecodeCancellationKind::*;
     let (exit, code) = match cause {
         Timeout | Deadline | PollQuota | CostBudget => (ErrorCode::BudgetOrTimeout, "semantic_source_map_budget"),
@@ -245,7 +245,7 @@ fn cancelled(cause: DecodeCancellationKind) -> Failure {
     };
     Failure { exit, code, cancellation: Some(cause) }
 }
-fn host_error(error: HostedError) -> Failure {
+pub(super) fn host_error(error: HostedError) -> Failure {
     match error {
         HostedError::Join { physical_error: Some(error), .. }
             | HostedError::Scope { physical_error: Some(error), .. } => host_error(*error),
@@ -270,6 +270,7 @@ fn host_error(error: HostedError) -> Failure {
         HostedError::Int4(Int4HostError::SourceSemantic(error)) =>
             error.cancellation().map(cancelled).unwrap_or_else(|| CandidateError::Planning.into()),
         HostedError::BatchSetup(fault) => source_error(fault),
+        HostedError::Batch(error) => source_error(error.fault),
         HostedError::Reservation(_) => CandidateError::Memory.into(),
         HostedError::ModelIdentity | HostedError::ResourceDomain
             | HostedError::Int4(Int4HostError::Snapshot(Int4SnapshotError::Format

@@ -16,6 +16,9 @@ use crate::{
     tokenizer::untrusted::SafeBpeWorkLimits,
 };
 
+mod corpus;
+pub use corpus::int4_source_semantic_document_corpus_requirements;
+
 /// Fixed process admission for the complete source, every final statement's
 /// full-source review, and publication. Native work belongs to the sealed
 /// prepared document; these byte reservations do not grant additional work.

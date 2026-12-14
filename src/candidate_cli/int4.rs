@@ -166,6 +166,7 @@ enum Int4Task {
     Source(crate::candidate_cli::source::Kind, source::SourceArgs),
     SourceSemantic(crate::candidate_cli::source::Kind, source_semantic::SemanticSourceArgs),
     SourceSemanticDocument(source_semantic::document::DocumentArgs),
+    SourceSemanticDocumentCorpus(source_semantic::document::corpus::CorpusArgs),
     SourceSemanticBatch(source_semantic::corpus::BatchArgs),
     SourceSemanticJob,
     SourceBatch(source_batch::BatchArgs),
@@ -271,6 +272,7 @@ pub(super) fn definition() -> clap::Command {
         .subcommand(semantic::jobs::definition())
         .subcommands(source_semantic::definitions().into_iter().map(prefill::definition))
         .subcommands(source_semantic::document::definitions())
+        .subcommands(source_semantic::document::corpus::definitions())
         .subcommands(source_semantic::corpus::definitions().into_iter().map(prefill::definition))
         .subcommands(source_semantic::jobs::definitions())
         .subcommand(compute::definition(extract_batch::definition()))
@@ -436,6 +438,11 @@ impl Int4Command {
                     crate::candidate_cli::source::Kind::named(name.trim_end_matches("-semantic-map")).ok_or_else(||
                         clap::Error::raw(clap::error::ErrorKind::InvalidSubcommand, "source semantic document task refused"))?,
                     matches)?),
+            "summarize-semantic-map-corpus" | "answer-semantic-map-corpus" => Int4Task::SourceSemanticDocumentCorpus(
+                source_semantic::document::corpus::CorpusArgs::from_matches(
+                    crate::candidate_cli::source::Kind::named(name.trim_end_matches("-semantic-map-corpus")).ok_or_else(||
+                        clap::Error::raw(clap::error::ErrorKind::InvalidSubcommand, "source semantic document corpus refused"))?,
+                    matches)?),
             "summarize-semantic-batch" | "answer-semantic-batch" => Int4Task::SourceSemanticBatch(
                 source_semantic::corpus::BatchArgs::from_matches(
                     crate::candidate_cli::source::Kind::named(name.trim_end_matches("-semantic-batch")).ok_or_else(||
@@ -478,6 +485,7 @@ impl Int4Command {
             | "redact" | "redact-document" | "redact-corpus" | "resolve" | "resolve-corpus"
             | "extract-batch" | "ner-batch" | "keyphrases-batch" | "summarize-batch" | "answer-batch"
             | "summarize-semantic-map" | "answer-semantic-map"
+            | "summarize-semantic-map-corpus" | "answer-semantic-map-corpus"
             | "ner-map" | "keyphrases-map" | "summarize-map" | "answer-map"
             | "ner-corpus" | "keyphrases-corpus" | "summarize-corpus" | "answer-corpus") {
             args.input_encoding = input_encoding::InputEncodingArgs::from_matches(matches)?;
@@ -490,6 +498,7 @@ impl Int4Command {
             | "extract-semantic" | "extract-semantic-map" | "extract-semantic-document-corpus" | "extract-semantic-batch" | "summarize-semantic" | "answer-semantic"
             | "summarize-semantic-batch" | "answer-semantic-batch"
             | "summarize-semantic-map" | "answer-semantic-map"
+            | "summarize-semantic-map-corpus" | "answer-semantic-map-corpus"
             | "ner-map" | "keyphrases-map" | "summarize-map" | "answer-map"
             | "ner-corpus" | "keyphrases-corpus" | "summarize-corpus" | "answer-corpus") {
             args.compute = compute::Args::from_matches(matches)?;
@@ -505,6 +514,8 @@ impl Int4Command {
                 return options.run(args, &mut input, &mut output, diagnostics),
             Self { task: Int4Task::SourceSemanticDocument(options), args, batch: None, job: None } =>
                 return options.run(args, &mut input, &mut output, diagnostics),
+            Self { task: Int4Task::SourceSemanticDocumentCorpus(options), args, batch: None, job: None } =>
+                return options.run_owned(args, input, output, diagnostics),
             Self { task: Int4Task::SemanticObjectCorpus(options), args, batch: None, job: None } =>
                 return options.run_owned(args, input, output, diagnostics),
             Self { task: Int4Task::SampledSentiment(options), args, batch: None, job: None } =>
@@ -596,7 +607,8 @@ impl Int4Command {
     pub(super) fn execute(self, input: &mut impl Read, output: &mut impl Write) -> Result<(), CandidateError> {
         // These executable routes use the typed task failure boundary above.
         if matches!(self.task, Int4Task::SemanticObjectMap(_) | Int4Task::SemanticObjectCorpus(_)
-            | Int4Task::SourceSemanticDocument(_) | Int4Task::SemanticObjectDocumentJob) {
+            | Int4Task::SourceSemanticDocument(_) | Int4Task::SourceSemanticDocumentCorpus(_)
+            | Int4Task::SemanticObjectDocumentJob) {
             return Err(CandidateError::Arguments);
         }
         if matches!(self.task, Int4Task::SampledSentiment(_) | Int4Task::SampledSentimentMap(_) | Int4Task::SampledSentimentCorpus(_) | Int4Task::SampledSentimentBatch(_) | Int4Task::SampledSentimentJob | Int4Task::SampledSentimentDocumentJob) {
@@ -650,6 +662,7 @@ impl Int4Command {
         }
         let limits = match &self.task {
             Int4Task::SemanticJob | Int4Task::SourceSemanticJob | Int4Task::SourceSemanticDocument(_)
+                | Int4Task::SourceSemanticDocumentCorpus(_)
                 | Int4Task::SemanticObjectMap(_) | Int4Task::SemanticObjectCorpus(_)
                 | Int4Task::SemanticObjectDocumentJob => return Err(CandidateError::Arguments),
             Int4Task::SampledSentiment(_) | Int4Task::SampledSentimentMap(_) | Int4Task::SampledSentimentCorpus(_) | Int4Task::SampledSentimentBatch(_) | Int4Task::SampledSentimentJob | Int4Task::SampledSentimentDocumentJob => return Err(CandidateError::Arguments),

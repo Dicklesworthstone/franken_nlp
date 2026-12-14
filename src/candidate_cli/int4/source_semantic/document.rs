@@ -8,6 +8,9 @@ use crate::{
 
 #[cfg(feature = "asupersync-runtime")]
 mod runtime;
+#[cfg(feature = "asupersync-runtime")]
+mod population;
+pub(in crate::candidate_cli::int4) mod corpus;
 #[cfg(test)]
 mod tests;
 

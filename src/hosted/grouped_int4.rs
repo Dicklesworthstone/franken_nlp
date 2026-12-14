@@ -52,6 +52,7 @@ mod source_semantic;
 pub use source_semantic::{Int4SourceSemanticHostLimits, Int4SourceSemanticHostRequirements,
     Int4SemanticSourceDocumentHostLimits, Int4SemanticSourceDocumentRequirements,
     int4_semantic_source_document_requirements,
+    int4_source_semantic_document_corpus_requirements,
     Int4SourceSemanticCorpusConfig, Int4SourceSemanticCorpusRequirements,
     int4_source_semantic_corpus_requirements, int4_source_semantic_corpus_requirements_with_prefill};
 #[cfg(all(feature = "metadata-store", target_os = "linux",

@@ -4534,6 +4534,17 @@ charged through physical join and checked publication. See the
 [complete-document INT4 summary/QA review guide](docs/int4-semantic-source-document.md)
 for the five modes, complete policy JSON, commands and resource contract.
 
+`source-int4 summarize-semantic-map-corpus` and
+`source-int4 answer-semantic-map-corpus --question FILE --synthesize-answer`
+apply those same complete-document operations to ordered NDJSON with one
+resident model and optional persistent CPU team. Each record uses the fixed
+policy and, for QA, the same exact private question. Generation plus final
+full-source review publishes as one combined result. Separate population
+native, mask, verification, reducer and tokenizer ceilings survive failures
+and flushes; they default to one document's allowance. Require `run_complete`
+and exit zero for complete-population success. The guide describes the
+record format, cumulative `--max-run-*` flags and admission contract.
+
 The single-request summary and answer review commands also accept
 `--prefill-rows 1..64` for generation and every complete-statement review.
 This composes with `--compute-threads` and compact input. Coordinator prompt
