@@ -23,6 +23,7 @@ use crate::{
         extract::{ExtractionVocabulary, quantized::{Int8ExtractPlan, Int8ExtractRun, Int8ExtractError}}},
 };
 mod dispatch;
+pub mod prefix;
 mod parallel;
 pub use parallel::{HostedInt8ChatTeamResult, HostedInt8TeamResult, Int8ComputeReceipt,
     int8_chat_team_workspace_bytes, int8_chat_prefill_team_workspace_bytes};
