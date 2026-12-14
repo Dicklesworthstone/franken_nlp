@@ -20,7 +20,7 @@ pub(super) fn execute<R: Read + Send + 'static, W: Write + Send + 'static>(
     let limits = batch.validate(&args)?;
     let common = limits.common;
     if !super::super::prefill::matches(&args, common)?
-        || common.compute != args.compute.admit_with_prefill(args.group_width, common.prefill)? {
+        || common.compute != batch.compute_admission(&args)? {
         return Err(CandidateError::Arguments);
     }
     let encoding = batch.extraction.encoding_policy(&args, common.max_prompt_tokens)?;
@@ -104,11 +104,16 @@ pub(super) fn execute<R: Read + Send + 'static, W: Write + Send + 'static>(
         io_reserve_bytes: limits.io_bytes,
     };
     let summary = if let Some(max_documents) = limits.cohort_documents {
-        let result = match common.prefill {
-            Some(prefill) => engine.batch_int4_extract_cohorts_packed(&model, planner, vocabulary, limits.native,
+        let result = match (common.prefill, common.compute.threads) {
+            (Some(prefill), 1) => engine.batch_int4_extract_cohorts_packed(&model, planner, vocabulary, limits.native,
                 corpus, max_documents, common.kernel, prefill, reader, writer, cancellation),
-            None => engine.batch_int4_extract_cohorts(&model, planner, vocabulary, limits.native,
+            (Some(prefill), threads) => engine.batch_int4_extract_cohorts_packed_with_threads(&model,
+                planner, vocabulary, limits.native, corpus, max_documents, common.kernel, threads,
+                prefill, reader, writer, cancellation),
+            (None, 1) => engine.batch_int4_extract_cohorts(&model, planner, vocabulary, limits.native,
                 corpus, max_documents, common.kernel, reader, writer, cancellation),
+            (None, threads) => engine.batch_int4_extract_cohorts_with_threads(&model, planner, vocabulary,
+                limits.native, corpus, max_documents, common.kernel, threads, reader, writer, cancellation),
         };
         result.map_err(|_| CandidateError::Batch)?.summary
     } else {

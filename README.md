@@ -427,18 +427,25 @@ remains deferred until every worker joins. See the
 [resident scoring documentation](docs/candidate-scored-batch-cli.md#grouped-int4-scoring-streams).
 
 Independent `extract-batch`, `ner-batch`, `keyphrases-batch`, `summarize-batch`
-and `answer-batch` streams now expose the same combined prompt/worker schedule.
+and `answer-batch` streams expose the same combined prompt/worker schedule.
 They execute each arriving record without waiting for a document cohort.
 Compact input and exact selected rows compose with both schedules; input,
 native reservations and worker storage remain owned through physical join.
 See [independent structured streams](docs/int4-prefill.md#independent-extraction-and-source-streams)
 for CLI and library entry points.
 
+These five streams also combine `--cohort-documents N` with
+`--compute-threads T`, including explicit `--prefill-rows P`. One persistent
+team spans all document windows and flushes. Worker storage admits
+`max(N, P)` live rows, or `N` when packing is omitted, alongside the entire
+cohort window and lookahead. Document, prompt-row and thread capacities remain
+independent; per-document identities and whole-stream work ceilings remain fixed.
+
 Retained `text-job`, `score-job`, `extract-job`, `ner-job`, `keyphrases-job`,
 `summarize-job` and `answer-job` invocations also combine both schedules while
 preserving their authenticated recipes and lifetime work. Other routes retain
-their existing restrictions. Worker teams cannot combine with `--cohort-heads`,
-`--cohort-documents` or `--cohort-chunks`. The task sections below describe
+their existing restrictions. Worker teams cannot combine with `--cohort-heads`
+or `--cohort-chunks`. The task sections below describe
 additional supported complete-document maps, corpora and retained jobs.
 Invalid widths, incompatible schedules and insufficient memory refuse before
 private IO, and a hosted request cannot exceed its installed child-thread
@@ -2006,8 +2013,13 @@ The existing `--max-selected-rows` policy can use these workers while retaining
 every legal row and its exact admission ceiling. Add `--prefill-rows 1..64`
 to process each prompt in bounded layer-major morsels on that same team.
 Coordinator prompt storage and each worker's complete row capacity are admitted
-alongside normal stream memory. Team selection cannot combine with
-`--cohort-documents`.
+alongside normal stream memory. `--cohort-documents N` shares native layers
+across complete documents on the same persistent team. For packed cohorts,
+`--prefill-rows P` caps total prompt and feedback positions per native pass;
+each worker reserves capacity for `max(N, P)` rows because a decode step can
+keep all `N` document heads live even when `P` is smaller. Plain cohorts reserve
+`N` worker rows. The complete cohort window, lookahead and worker scratch must
+fit the declared memory ceiling before schema, input or model IO.
 
 ```bash
 fnlp candidate source-int4 extract-batch documents.ndjson \
@@ -2018,16 +2030,19 @@ fnlp candidate source-int4 extract-batch documents.ndjson \
 
 Team events add `compute_schedule`, describing the selected schedule and width.
 Independent layer-major streams additionally report `prefill_schedule`, and can
-use serial compute when `--compute-threads` is omitted. Neither mode needs a
-cohort to fill before processing an input record.
+use serial compute when `--compute-threads` is omitted. Independent schedules
+process each arriving record. Cohort streams report `cohort_schedule` alongside
+the selected team width and drain partial windows at flush or EOF.
 The terminal `run_complete` is staged within the existing transport budget and
 published after every worker joins, under the same invocation deadline,
 checkpoint budget and re-entry guard. Charged input/writer storage remains
 owned through final delivery, and partial writes are never retried. Library
 callers use `batch_int4_extract_with_threads` or
 `batch_int4_extract_layer_major_with_threads` with a compatible installed
-child-thread envelope; source streams expose the corresponding
-`batch_int4_source` variants. Model parity and performance still require the retained
+child-thread envelope. Document windows use
+`batch_int4_extract_cohorts_with_threads` or
+`batch_int4_extract_cohorts_packed_with_threads`; source streams expose the
+corresponding `batch_int4_source` variants. Model parity and performance still require the retained
 controller-only fixtures and authorized validation; this is an explicit schedule.
 
 Each input document supplies `id` and exact UTF-8 `text`. IDs must be unique

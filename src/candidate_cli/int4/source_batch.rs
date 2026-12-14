@@ -53,7 +53,7 @@ pub(super) fn definitions() -> Vec<clap::Command> {
             .long_about(concat!(
                 "Run one fixed source task over ordered {id,text,task_args?} NDJSON and exact {\"flush\":true} controls. NER, keyphrases and summarize use shipped options unless --defaults or per-record typed task_args supplies explicit bounded options. For answer, text is the question and task_args supplies separately typed passages, options and budget; no passage set is invented or reused implicitly. Defaults files use complete SourceBatchArgs JSON, including its task selector and budget. A record cannot switch tasks or raise the CLI ceilings. ",
                 "Execution is serial by default. --compute-threads N selects one persistent output-row team for the ENTIRE stream, including every document, token and flush. Worker scratch and the process thread envelope are admitted before IO; run_complete is published after all workers join under the original deadline and checkpoint budget. ",
-                "Add --prefill-rows P for bounded layer-major prompts on independent records, with or without the persistent team. The coordinator workspace and fixed worker row capacity are admitted together and reused across every record; no cohort fill is required. Alternatively, --cohort-documents N groups up to N complete documents through shared native decoder layers, preserving each task budget, grammar, source/passages and causal KV. Teams cannot combine with document cohorts. The entire cohort window plus one lookahead is memory-admitted before IO. Partial windows execute at flush or EOF; interactive producers must fill a window or send a flush before waiting. ",
+                "Add --prefill-rows P for bounded layer-major prompts on independent records, with or without the persistent team. The coordinator workspace and fixed worker row capacity are admitted together and reused across every record; no cohort fill is required. Alternatively, --cohort-documents N groups up to N complete documents through shared native decoder layers, preserving each task budget, grammar, source/passages and causal KV. A persistent team can span every cohort and packed prompt pass, with worker capacity sized for the larger of N documents and P prompt rows. The complete cohort window, lookahead plan and worker scratch are memory-admitted before IO. Partial windows execute at flush or EOF; interactive producers must fill a window or send a flush before waiting. ",
                 "Results and rejected records remain ordered, and IDs reset only after a drained flush. Every completed event carries candidate provenance. Require run_complete AND exit 0 for whole-run success; earlier completed groups remain valid if a later record fails. Native work, masks, checkpoints and transport ceilings span all documents, workers, cohorts and epochs. ",
                 "Full-vocabulary projection remains the default. Explicit --max-selected-rows N fixes all-legal-row projection for serial, worker-team, cohort or packed-cohort execution; N must be 1..=166144. Every item binds the cap and original built-in finalizer before admission. Per-record arguments cannot override projection policy. A legal set exceeding the cap returns no result, never a pruned language or an automatic retry. Summary prose and answer text may need a wide ceiling. This path checks only selected logits; native parity and performance require separate evidence. ",
                 "With --cohort-documents, explicit --prefill-rows P packs at most P TOTAL prompt and already sampled feedback positions per native pass, 1..=64, with independent extra scratch admission. P may be smaller than the document window. Omitting it retains the existing cohort schedule. No sampling or repair retry. Structural citations do not certify semantic support; failed inference is never abstention. Input/writer ownership survives cancellation until hosted cleanup. Blocking IO is cooperative, not preemptible."))
@@ -96,16 +96,12 @@ impl BatchArgs {
             || !(1..=16 * 1024 * MIB).contains(&stream.max_total_input_bytes)
             || !(1..=16 * 1024 * MIB).contains(&stream.max_total_output_bytes)
             || self.source.options_path().is_some()
-            || (args.compute.threads() != 1 && stream.cohort_documents.is_some())
             || self.source.selected_rows()?.is_some()
             || stream.defaults.as_ref().is_some_and(|path| path.as_os_str().is_empty() || path.as_os_str() == "-") {
             return Err(CandidateError::Arguments);
         }
-        let mut common = if stream.cohort_documents.is_some() {
-            self.source.validate_batch_with_prefill(args)?
-        } else {
-            self.source.validate_population_with_threaded_prefill(args)?
-        };
+        let mut common = self.source.validate_population_with_threaded_prefill(args)?;
+        common.compute = self.compute_admission(args)?;
         let encoding = args.input_encoding.policy(args.max_input_bytes, common.max_prompt_tokens)?;
         let encoding_workspace_bytes = args.input_encoding.workspace_bytes(args.max_input_bytes, common.max_prompt_tokens)?;
         let one = match selected_rows {
@@ -141,7 +137,7 @@ impl BatchArgs {
             let quote = memory.requirements_for_execution_with_document_encoding(args.group_width, native, transport,
                 selected_rows, prefill, &encoding).map_err(|_| CandidateError::Arguments)?;
             let execution = sum(&[quote.native.kv_bytes, quote.workspace_bytes,
-                quote.input_bytes, quote.output_reservation_bytes])?;
+                quote.input_bytes, quote.output_reservation_bytes, common.compute.workspace_bytes])?;
             common.minimum_memory_bytes = grouped_memory_floor(args, common, execution)?;
             // Retain the single-document native quote. A scheduling window
             // cannot widen TaskBudget, change TaskIR, or share source authority.
@@ -155,6 +151,17 @@ impl BatchArgs {
         Ok(BatchLimits { common, transport, native, output_bytes: stream.max_total_output_bytes,
             io_bytes, preparation_reserve_bytes, encoding_workspace_bytes,
             cohort_documents: stream.cohort_documents, selected_rows })
+    }
+    fn compute_admission(&self, args: &Int4Args) -> Result<compute::Admission, CandidateError> {
+        let prefill = args.prefill()?;
+        match self.stream.cohort_documents {
+            Some(documents) => {
+                if !(1..=64).contains(&documents) { return Err(CandidateError::Arguments); }
+                args.compute.admit_cohort_rows(args.group_width,
+                    documents.max(prefill.map_or(1, |limits| limits.max_batch_rows)))
+            }
+            None => args.compute.admit_with_prefill(args.group_width, prefill),
+        }
     }
     fn selected_rows(&self) -> Result<Option<constrained_int4::sparse::Int4JsonSparseLimits>, CandidateError> {
         self.stream.max_selected_rows.map(|max_rows_per_step| {

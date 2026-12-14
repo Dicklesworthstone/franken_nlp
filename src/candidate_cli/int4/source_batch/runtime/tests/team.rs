@@ -2,7 +2,7 @@
 use super::*;
 
 #[allow(clippy::too_many_arguments)]
-fn command(task: &str, threads: usize, prefill_rows: Option<usize>, selected: bool, compact: bool, snapshot: &str, pin: &str,
+fn command(task: &str, threads: usize, cohort_documents: Option<usize>, prefill_rows: Option<usize>, selected: bool, compact: bool, snapshot: &str, pin: &str,
     memory: &str, kernel: &str) -> (BatchArgs, Int4Args, BatchLimits) {
     let width = threads.to_string();
     let mut argv = vec!["candidate", "source-int4", task, "--snapshot", snapshot,
@@ -12,6 +12,8 @@ fn command(task: &str, threads: usize, prefill_rows: Option<usize>, selected: bo
     if selected { argv.extend(["--max-selected-rows", "166144"]); }
     let rows = prefill_rows.map(|rows| rows.to_string());
     if let Some(rows) = rows.as_deref() { argv.extend(["--prefill-rows", rows]); }
+    let documents = cohort_documents.map(|documents| documents.to_string());
+    if let Some(documents) = documents.as_deref() { argv.extend(["--cohort-documents", documents]); }
     if compact { argv.extend(["--input-encoding", "safe-bpe-v1"]); }
     let matches = crate::candidate_cli::definition().try_get_matches_from(argv).unwrap();
     let CandidateCommand::SourceInt4(command) = CandidateCommand::from_matches(&matches).unwrap()
@@ -34,9 +36,9 @@ fn snapshot_source_teams_preserve_all_tasks_evidence_work_errors_and_flushes_and
     let tasks = ["ner-batch", "keyphrases-batch", "summarize-batch", "answer-batch"];
     let policies = [(false, false), (false, true), (true, false), (true, true)];
     let preparation_bytes = tasks.iter().flat_map(|task| policies.map(|(selected, compact)|
-        command(task, 4, Some(64), selected, compact, &snapshot, &pin, &memory, &kernel).2.common.preparation_bytes))
+        command(task, 4, Some(4), Some(64), selected, compact, &snapshot, &pin, &memory, &kernel).2.common.preparation_bytes))
         .max().unwrap();
-    let (_, base_args, base_limits) = command(tasks[0], 4, Some(64), false, true, &snapshot, &pin, &memory, &kernel);
+    let (_, base_args, base_limits) = command(tasks[0], 4, Some(4), Some(64), false, true, &snapshot, &pin, &memory, &kernel);
     let engine = NlpEngine::builder().resource_config(compute::resource_config(base_limits.common)).build().unwrap();
     let idle = engine.resources().memory_snapshot();
     let lease = engine.resources().acquire_lease();
@@ -50,14 +52,17 @@ fn snapshot_source_teams_preserve_all_tasks_evidence_work_errors_and_flushes_and
         let resident = engine.resources().memory_snapshot();
         for task in tasks {
             for (selected, compact) in policies {
-                let mut expected: Option<Vec<u8>> = None;
+                let mut expected: Option<Vec<serde_json::Value>> = None;
                 let mut expected_summary = None;
-                let (serial_batch, serial_args, serial_limits) = command(task, 1, None, selected, compact,
+                let (serial_batch, serial_args, serial_limits) = command(task, 1, None, None, selected, compact,
                     &snapshot, &pin, &memory, &kernel);
                 let task_budget = serial_batch.source.budget(&serial_args, serial_limits.common);
                 let input = source_parity_input(serial_batch.kind, task_budget);
-                for (threads, rows) in [(1, None), (2, None), (4, None), (1, Some(1)), (2, Some(3)), (4, Some(64))] {
-                    let (batch, args, limits) = command(task, threads, rows, selected, compact,
+                for (threads, cohort_documents, rows) in [(1, None, None), (2, None, None), (4, None, None),
+                    (1, None, Some(1)), (2, None, Some(3)), (4, None, Some(64)),
+                    (1, Some(3), None), (2, Some(3), None), (4, Some(4), None),
+                    (1, Some(3), Some(2)), (2, Some(3), Some(2)), (4, Some(2), Some(8)), (4, Some(4), Some(1))] {
+                    let (batch, args, limits) = command(task, threads, cohort_documents, rows, selected, compact,
                         &snapshot, &pin, &memory, &kernel);
                     let budget = batch.source.budget(&args, limits.common);
                     assert_eq!(budget, task_budget);
@@ -83,15 +88,27 @@ fn snapshot_source_teams_preserve_all_tasks_evidence_work_errors_and_flushes_and
                     let output = SharedOutput::default();
                     let reader = Cursor::new(input.clone());
                     let cancellation = CancellationToken::default();
-                    let summary = match (limits.common.prefill, threads) {
-                        (None, 1) => engine.batch_int4_source(&model, Arc::new(planner), Arc::new(vocabulary), config,
+                    let summary = match (limits.cohort_documents, limits.common.prefill, threads) {
+                        (None, None, 1) => engine.batch_int4_source(&model, Arc::new(planner), Arc::new(vocabulary), config,
                             corpus, limits.common.kernel, reader, output.clone(), cancellation),
-                        (None, _) => engine.batch_int4_source_with_threads(&model, Arc::new(planner), Arc::new(vocabulary), config,
+                        (None, None, _) => engine.batch_int4_source_with_threads(&model, Arc::new(planner), Arc::new(vocabulary), config,
                             corpus, limits.common.kernel, threads, reader, output.clone(), cancellation),
-                        (Some(prefill), 1) => engine.batch_int4_source_layer_major(&model, Arc::new(planner), Arc::new(vocabulary),
+                        (None, Some(prefill), 1) => engine.batch_int4_source_layer_major(&model, Arc::new(planner), Arc::new(vocabulary),
                             config, corpus, limits.common.kernel, prefill, reader, output.clone(), cancellation),
-                        (Some(prefill), _) => engine.batch_int4_source_layer_major_with_threads(&model, Arc::new(planner),
+                        (None, Some(prefill), _) => engine.batch_int4_source_layer_major_with_threads(&model, Arc::new(planner),
                             Arc::new(vocabulary), config, corpus, limits.common.kernel, threads, prefill, reader, output.clone(), cancellation),
+                        (Some(documents), None, 1) => engine.batch_int4_source_cohorts(&model, Arc::new(planner), Arc::new(vocabulary),
+                            config, corpus, documents, limits.common.kernel, reader, output.clone(), cancellation)
+                            .map(|result| result.summary),
+                        (Some(documents), None, _) => engine.batch_int4_source_cohorts_with_threads(&model, Arc::new(planner),
+                            Arc::new(vocabulary), config, corpus, documents, limits.common.kernel, threads, reader,
+                            output.clone(), cancellation).map(|result| result.summary),
+                        (Some(documents), Some(prefill), 1) => engine.batch_int4_source_cohorts_packed(&model, Arc::new(planner),
+                            Arc::new(vocabulary), config, corpus, documents, limits.common.kernel, prefill, reader,
+                            output.clone(), cancellation).map(|result| result.summary),
+                        (Some(documents), Some(prefill), _) => engine.batch_int4_source_cohorts_packed_with_threads(&model,
+                            Arc::new(planner), Arc::new(vocabulary), config, corpus, documents, limits.common.kernel,
+                            threads, prefill, reader, output.clone(), cancellation).map(|result| result.summary),
                     }.expect("invalid records must be reported while the protocol still drains");
                     let bytes = output.0.lock().unwrap().clone();
                     assert!(bytes.ends_with(b"\n"));
@@ -99,7 +116,9 @@ fn snapshot_source_teams_preserve_all_tasks_evidence_work_errors_and_flushes_and
                     let records: Vec<serde_json::Value> = bytes.split(|&byte| byte == b'\n')
                         .filter(|line| !line.is_empty()).map(|line| serde_json::from_slice(line).unwrap()).collect();
                     assert_eq!(records.first().unwrap()["event"], "run_start");
-                    for record in &records { assert_eq!(record["execution"], crate::batch::BATCH_EXECUTION); }
+                    for record in &records { assert_eq!(record["execution"], if limits.cohort_documents.is_some() {
+                        crate::batch::grouped::GROUPED_EXECUTION
+                    } else { crate::batch::BATCH_EXECUTION }); }
                     let documents: Vec<_> = records.iter().filter(|record| record["event"] == "doc").collect();
                     assert_eq!(documents.len(), 5);
                     assert_eq!(documents.iter().map(|record| record["request_seq"].as_u64().unwrap())
@@ -126,13 +145,16 @@ fn snapshot_source_teams_preserve_all_tasks_evidence_work_errors_and_flushes_and
                     assert_eq!(summary.input_bytes, input.len() as u64);
                     assert_eq!(summary.requests, 8); assert_eq!(summary.succeeded, 5);
                     assert_eq!(summary.failed, 2); assert_eq!(summary.flushes, 2);
-                    // Raw byte equality retains task-finalized evidence, passage
-                    // IDs, UTF-8/scalar offsets, tokens, exact work and all errors.
-                    // Each encoding and selected-row policy retains its own baseline.
+                    // Exclude only the outer transport execution label. Keep
+                    // every task-finalized evidence span, passage ID, scalar
+                    // offset, token, work counter, error, epoch and footer.
+                    let events: Vec<_> = records.into_iter().map(|mut record| {
+                        record.as_object_mut().unwrap().remove("execution"); record
+                    }).collect();
                     if let Some(expected) = &expected {
-                        assert!(bytes.as_slice() == expected.as_slice(), "{task}, selected={selected}, compact={compact}, threads={threads}, rows={rows:?}");
+                        assert_eq!(&events, expected, "{task}, selected={selected}, compact={compact}, threads={threads}, documents={cohort_documents:?}, rows={rows:?}");
                         assert_eq!(Some(summary), expected_summary);
-                    } else { expected = Some(bytes); expected_summary = Some(summary); }
+                    } else { expected = Some(events); expected_summary = Some(summary); }
                     assert_eq!(engine.resources().memory_snapshot(), resident);
                     let closures = engine.resources().outstanding_closure_snapshot();
                     assert_eq!(closures.active_closures, 0); assert_eq!(closures.wrapper_cancelled_closures, 0);

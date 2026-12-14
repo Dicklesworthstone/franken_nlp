@@ -131,22 +131,34 @@ fn source_schedule_provenance_declares_policy_without_private_bindings_or_work_c
                     "admitted_workspace_bytes":extra})));
             assert_eq!(scheduled, serial);
         }
+        provenance.prefill_schedule = None;
+        provenance.compute_schedule = compute::Schedule::for_threads(4);
+        for (documents, rows) in [(3, None), (3, Some(2)), (2, Some(8))] {
+            provenance.cohort_schedule = Some(CohortSchedule::new(documents, rows));
+            let mut scheduled = serde_json::to_value(&provenance).unwrap();
+            assert_eq!(scheduled.as_object_mut().unwrap().remove("compute_schedule"),
+                Some(serde_json::json!({"execution":"int4-output-row-team-v1", "declared_compute_threads":4})));
+            assert_eq!(scheduled.as_object_mut().unwrap().remove("cohort_schedule"),
+                Some(serde_json::to_value(CohortSchedule::new(documents, rows)).unwrap()));
+            assert_eq!(scheduled, serial);
+        }
     }
 }
 
 #[test]
 fn owned_source_teams_recheck_schedule_and_process_envelope_before_private_io() {
     for name in ["ner-batch", "keyphrases-batch", "summarize-batch", "answer-batch"] {
-        let command = super::super::tests::command(name, &["--compute-threads", "4",
-            "--max-selected-rows", "7", "--defaults", "private-defaults.json"]);
-        let Int4Command { task: Int4Task::SourceBatch(mut batch), args, batch: None, job: None } = command
+        let command = super::super::tests::command(name, &["--compute-threads", "4", "--cohort-documents", "3",
+            "--prefill-rows", "2", "--max-selected-rows", "7", "--defaults", "private-defaults.json"]);
+        let Int4Command { task: Int4Task::SourceBatch(mut batch), mut args, batch: None, job: None } = command
             else { panic!("wrong source task"); };
+        args.memory_mib = 262_144;
         let quoted = batch.validate(&args).unwrap();
         let config = compute::resource_config(quoted.common);
         assert_eq!(config.scoped_cpu_children_per_coordinator, 3);
         assert_eq!(config.max_blocking_coordinators, 1); assert_eq!(config.runtime_workers, 1);
         assert_eq!(config.thread_ceiling, 5); assert_eq!(config.memory_ceiling_bytes, quoted.common.memory_bytes);
-        batch.stream.cohort_documents = Some(1);
+        batch.stream.cohort_documents = Some(65);
         assert_eq!(execute(args, batch, quoted, NoIo, NoIo), Err(CandidateError::Arguments));
     }
 }

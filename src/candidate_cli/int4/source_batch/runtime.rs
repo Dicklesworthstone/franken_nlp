@@ -17,7 +17,7 @@ pub(super) fn execute<R: Read + Send + 'static, W: Write + Send + 'static>(
     let limits = batch.validate(&args)?;
     let common = limits.common;
     if !super::super::prefill::matches(&args, common)?
-        || common.compute != args.compute.admit_with_prefill(args.group_width, common.prefill)? {
+        || common.compute != batch.compute_admission(&args)? {
         return Err(CandidateError::Arguments);
     }
     let encoding = args.input_encoding.policy(args.max_input_bytes, common.max_prompt_tokens)?;
@@ -93,11 +93,16 @@ pub(super) fn execute<R: Read + Send + 'static, W: Write + Send + 'static>(
     };
     let summary = if let Some(max_documents) = limits.cohort_documents {
         let planner = Arc::new(planner); let vocabulary = Arc::new(vocabulary);
-        let result = match common.prefill {
-            Some(prefill) => engine.batch_int4_source_cohorts_packed(&model, planner, vocabulary, config,
+        let result = match (common.prefill, common.compute.threads) {
+            (Some(prefill), 1) => engine.batch_int4_source_cohorts_packed(&model, planner, vocabulary, config,
                 corpus, max_documents, common.kernel, prefill, reader, writer, cancellation),
-            None => engine.batch_int4_source_cohorts(&model, planner, vocabulary, config,
+            (Some(prefill), threads) => engine.batch_int4_source_cohorts_packed_with_threads(&model,
+                planner, vocabulary, config, corpus, max_documents, common.kernel, threads,
+                prefill, reader, writer, cancellation),
+            (None, 1) => engine.batch_int4_source_cohorts(&model, planner, vocabulary, config,
                 corpus, max_documents, common.kernel, reader, writer, cancellation),
+            (None, threads) => engine.batch_int4_source_cohorts_with_threads(&model, planner, vocabulary,
+                config, corpus, max_documents, common.kernel, threads, reader, writer, cancellation),
         };
         result.map_err(|_| CandidateError::Batch)?.summary
     } else {

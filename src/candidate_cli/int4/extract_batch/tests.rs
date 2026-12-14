@@ -71,17 +71,15 @@ fn extraction_stream_team_adds_one_workspace_and_preserves_selected_policy_and_a
 }
 
 #[test]
-fn extraction_stream_refuses_invalid_team_widths_and_mixed_schedules_before_io() {
+fn extraction_stream_refuses_invalid_team_and_cohort_widths_before_io() {
     for flags in [
         &["--compute-threads", "0"][..], &["--compute-threads", "65"][..],
-        &["--compute-threads", "2", "--cohort-documents", "1"][..],
-        &["--compute-threads", "4", "--cohort-documents", "2", "--prefill-rows", "1"][..],
+        &["--compute-threads", "2", "--cohort-documents", "0"][..],
+        &["--compute-threads", "4", "--cohort-documents", "65", "--prefill-rows", "1"][..],
     ] {
         let (batch, args) = arguments(flags);
         assert_eq!(batch.execute_owned(args, NoRead, NoWrite), Err(CandidateError::Arguments));
     }
-    let (batch, mut args) = arguments(&["--compute-threads", "1", "--cohort-documents", "2", "--prefill-rows", "1"]);
-    args.memory_mib = 262_144; batch.validate(&args).unwrap();
 }
 
 #[test]

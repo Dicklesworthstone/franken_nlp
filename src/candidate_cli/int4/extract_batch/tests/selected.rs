@@ -39,7 +39,7 @@ fn explicit_stream_rows_price_all_outputs_without_weakening_task_memory_or_masks
 }
 
 #[test]
-fn invalid_rows_and_packing_without_a_cohort_refuse_before_private_io() {
+fn invalid_rows_and_cohort_windows_refuse_before_private_io() {
     for cap in [0, NANBEIGE_VOCAB_SIZE + 1, usize::MAX] {
         let count = cap.to_string(); let (batch, args) = arguments(&["--max-selected-rows", &count]);
         assert_eq!(batch.execute_owned(args, NoRead, NoWrite), Err(CandidateError::Arguments));
@@ -50,7 +50,7 @@ fn invalid_rows_and_packing_without_a_cohort_refuse_before_private_io() {
     let command = definition().try_get_matches_from(["extract-batch", "--source-dir", "source",
         "--source-manifest", "manifest", "--memory-mib", "8192", "--schema", "schema.json",
         "--max-selected-rows", "7", "--prefill-rows", "1"]);
-    assert!(command.is_err());
+    assert!(command.is_ok());
 }
 
 #[test]
