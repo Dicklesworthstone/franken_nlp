@@ -89,13 +89,79 @@ fn invalid_geometry_and_incompatible_global_modes_refuse_before_io() {
         assert_eq!(selected.execute(&mut NoIo, &mut NoIo), Err(CandidateError::Arguments));
     }
     for (task, flags) in [
-        ("summarize", vec!["--reduce-summary"]),
         ("summarize", vec!["--synthesize-summary"]),
-        ("keyphrases", vec!["--reduce-keyphrases"]),
         ("answer", vec!["--synthesize-answer"]),
     ] {
         assert_eq!(selected(task, &flags).execute(&mut NoIo, &mut NoIo),
             Err(CandidateError::Arguments));
+    }
+}
+
+#[test]
+fn exact_document_reducers_compose_with_explicit_cohorts_workers_and_compact_input() {
+    for (task, reducer, top_k) in [("summarize", "--reduce-summary", "--summary-bullets"),
+        ("keyphrases", "--reduce-keyphrases", "--document-keyphrases")] {
+        for width in [1, 3, 4] {
+            for workers in ["1", "4"] {
+                for compact in [false, true] {
+                    let mut flags = vec![reducer, top_k, "1", "--compute-threads", workers,
+                        "--max-selected-rows", "256"];
+                    if compact { flags.extend(["--input-encoding", "safe-bpe-v1"]); }
+                    let mut reduced = selected(task, &flags);
+                    reduced.cohort_chunks = Some(width);
+                    let (args, limits) = reduced.validate().unwrap();
+                    let plain = selected(task, &[]);
+                    let (_, plain_limits) = plain.validate().unwrap();
+                    assert_eq!(args.compute.admit_cohort_rows(width).unwrap(), limits.compute);
+                    assert_eq!(reduced.host.task_budget(limits), plain.host.task_budget(plain_limits));
+                    assert_eq!(reduced.work_ceiling(), plain.work_ceiling());
+                    assert_eq!(reduced.max_total_mask_node_visits, plain.max_total_mask_node_visits);
+                    assert_eq!(reduced.mapping_limits(ChunkLimits::default()).reduction.map_batch_chunks, width);
+                    assert_eq!(reduced.cohort_selection().unwrap().unwrap().max_rows_per_step, 256);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn aggregate_peak_prices_full_evidence_workspace_independently_of_final_top_k() {
+    for (task, reducer, top_k) in [("summarize", "--reduce-summary", "--summary-bullets"),
+        ("keyphrases", "--reduce-keyphrases", "--document-keyphrases")] {
+        let plain = selected(task, &["--compute-threads", "4"]);
+        let (plain_args, plain_limits) = plain.validate().unwrap();
+        let plain_peak = plain.extraction.schedule_peak_bytes(&plain, &plain_args, plain_limits).unwrap();
+        let mut previous = None;
+        for cap in ["1", "16"] {
+            let reduced = selected(task, &[reducer, top_k, cap, "--compute-threads", "4"]);
+            let (args, mut limits) = reduced.validate().unwrap();
+            let extra = match reduced.summary.limits(reduced.max_map_result_bytes).unwrap() {
+                Some(summary) => summary.cohort_reduction_workspace_bytes().unwrap(),
+                None => reduced.keyphrases.limits(reduced.max_map_result_bytes).unwrap().unwrap()
+                    .cohort_reduction_workspace_bytes().unwrap(),
+            };
+            let peak = reduced.extraction.schedule_peak_bytes(&reduced, &args, limits).unwrap();
+            assert!(extra > 0);
+            assert_eq!(peak - plain_peak, extra);
+            if let Some(previous) = previous { assert_eq!(peak, previous); }
+            previous = Some(peak);
+            limits.memory_bytes = peak;
+            reduced.extraction.check_schedule_memory(&reduced, &args, limits).unwrap();
+            limits.memory_bytes -= 1;
+            assert_eq!(reduced.extraction.check_schedule_memory(&reduced, &args, limits),
+                Err(CandidateError::Arguments));
+        }
+    }
+}
+
+#[test]
+fn changed_aggregate_task_selection_cannot_silently_drop_the_requested_reducer() {
+    for (task, reducer, foreign) in [("summarize", "--reduce-summary", "keyphrases"),
+        ("keyphrases", "--reduce-keyphrases", "summarize")] {
+        let mut command = selected(task, &[reducer]);
+        command.validate().unwrap();
+        command.task = foreign.to_owned();
+        assert_eq!(command.cohort_selection().err(), Some(CandidateError::Arguments));
     }
 }
 

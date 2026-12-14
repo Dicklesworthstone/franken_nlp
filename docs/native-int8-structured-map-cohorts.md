@@ -187,3 +187,52 @@ vote or relabeled as a calibrated global answer.
 Late cancellation prevents successful publication. When native work already
 returned a typed cancellation, a later checkpoint preserves that original
 cause while cleanup and worker joining proceed.
+
+## Standalone map CLI
+
+The explicit `--cohort-chunks` schedule composes with `--reduce-summary` and
+`--reduce-keyphrases`. For example, with a locally prepared candidate model
+and a memory allowance appropriate to the declared context and chunk limits:
+
+```sh
+fnlp candidate map document.txt --task summarize \
+  --model candidate.fnlpq --memory-mib 32768 \
+  --reduce-summary --summary-bullets 8 \
+  --cohort-chunks 3 --compute-threads 4
+
+fnlp candidate map document.txt --task keyphrases \
+  --model candidate.fnlpq --memory-mib 32768 \
+  --reduce-keyphrases --document-keyphrases 16 \
+  --cohort-chunks 3 --compute-threads 4 --input-encoding safe-bpe-v1
+```
+
+These are command shapes, not executed inference or memory-performance
+measurements. Cohort width controls simultaneous native chunk rows; compute
+threads control the persistent numerical team, including its coordinator.
+Omit `--compute-threads` for a scalar coordinator. Compact input retains exact
+original-source coordinates. `--max-selected-rows` optionally bounds the
+complete legal token set and fails if that set is larger than its allowance.
+
+The CLI checks task/reducer compatibility and simultaneous memory admission
+before private input IO. After reading the source, it selects the projection
+policy and preflights every actual chunk/window before model weights are
+materialized. It derives the original aggregate completion authority at that
+point, then rechecks the returned semantic result and physical schedule before
+bounded output delivery. Input, preparation and final-output reservations
+remain owned for their full lifetimes: host input/native claims survive
+physical worker join, and CLI preparation and final-output claims survive
+serialization, writing and flushing.
+
+Final `--summary-bullets` or `--document-keyphrases` limits affect only the
+complete union. They do not prune intermediate candidates, reduce verification
+work allowances or discount the full reducer workspace. A late invalid chunk,
+exhausted whole-document allowance or failed aggregate verification refuses
+the complete result. The JSON envelope contains the reduced document plus its
+cohort counters and, when requested, compute and source-encoding reports.
+
+Neural `--synthesize-summary` and `--synthesize-answer` still have their own
+schedules and cannot be combined with `--cohort-chunks`. Packed prompt prefill
+also remains a mutually exclusive schedule. Durable job and corpus adapters
+are unchanged. Existing summary/keyphrase occurrence scans retain their
+preexisting internal cancellation boundaries; bounded cancellation latency
+inside those scans has not been established by this change.

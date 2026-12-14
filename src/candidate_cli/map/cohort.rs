@@ -21,12 +21,12 @@ impl MapCommand {
         self.extraction.validate(&self.task)?;
         self.extraction.object_limits(self)?;
         self.entities.limits(&self.task, self.max_map_result_bytes)?;
+        self.summary.validate(&self.task, self.max_map_result_bytes)?;
+        self.keyphrases.validate(&self.task, self.max_map_result_bytes)?;
         if !(1..=MAX_BATCH_ROWS).contains(&width) || width > self.max_chunks
             || self.extraction.prefill()?.is_some() || self.summary.synthesis.synthesize_summary
             || self.question.synthesis.synthesize_answer
-            || (self.task == "extract" && self.options.is_some())
-            || self.summary.limits(self.max_map_result_bytes)?.is_some()
-            || self.keyphrases.limits(self.max_map_result_bytes)?.is_some() {
+            || (self.task == "extract" && self.options.is_some()) {
             return Err(CandidateError::Arguments);
         }
         let selected = Int8JsonSparseLimits {

@@ -194,6 +194,18 @@ impl MapCommand {
         let reserve = mul(self.reduction_reserve_mib, MIB)?;
         let mut storage = ScheduleStorage { output_tokens: tokens,
             reduction_bytes: sum(&[retained, mul(tokens, 8)?, reserve])?, question_bytes: 0 };
+        if self.cohort_chunks.is_some() {
+            // Independent occurrence scans and the complete union exist before
+            // serialized frontier checks. Final top-k cannot discount them.
+            if let Some(summary) = self.summary.limits(self.max_map_result_bytes)? {
+                storage.reduction_bytes = sum(&[storage.reduction_bytes,
+                    summary.cohort_reduction_workspace_bytes().map_err(|_| CandidateError::Arguments)?])?;
+            }
+            if let Some(keyphrases) = self.keyphrases.limits(self.max_map_result_bytes)? {
+                storage.reduction_bytes = sum(&[storage.reduction_bytes,
+                    keyphrases.cohort_reduction_workspace_bytes().map_err(|_| CandidateError::Arguments)?])?;
+            }
+        }
         if self.task == "answer" {
             storage.question_bytes = mul(question::QUESTION_BYTES as u64, 4)?;
             // Independent QA and single-pass synthesis retain their complete
