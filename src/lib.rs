@@ -30,6 +30,7 @@ pub mod receipt;
 mod redaction_cli;
 pub mod robot;
 pub mod shared_model_store;
+pub mod shared_prefix_decoder;
 pub mod storage;
 pub mod tasks;
 pub mod template;
