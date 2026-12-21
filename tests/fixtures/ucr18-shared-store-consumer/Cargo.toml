@@ -1,0 +1,10 @@
+[package]
+name = "ucr18-shared-store-consumer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+franken_nlp = { path = "../../.." }

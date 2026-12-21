@@ -29,6 +29,7 @@ pub mod orchestrator;
 pub mod receipt;
 mod redaction_cli;
 pub mod robot;
+pub mod shared_model_store;
 pub mod storage;
 pub mod tasks;
 pub mod template;
