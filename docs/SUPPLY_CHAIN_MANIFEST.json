@@ -26,7 +26,7 @@
     {"name": "heck", "source": "registry+https://github.com/rust-lang/crates.io-index", "version": "0.5.0"},
     {"name": "is_terminal_polyfill", "source": "registry+https://github.com/rust-lang/crates.io-index", "version": "1.70.2"},
     {"name": "itoa", "source": "registry+https://github.com/rust-lang/crates.io-index", "version": "1.0.18"},
-    {"name": "libc", "source": "registry+https://github.com/rust-lang/crates.io-index", "version": "0.2.189"},
+    {"name": "libc", "source": "registry+https://github.com/rust-lang/crates.io-index", "version": "0.2.192"},
     {"name": "memchr", "source": "registry+https://github.com/rust-lang/crates.io-index", "version": "2.8.3"},
     {"name": "once_cell_polyfill", "source": "registry+https://github.com/rust-lang/crates.io-index", "version": "1.70.2"},
     {"name": "proc-macro2", "source": "registry+https://github.com/rust-lang/crates.io-index", "version": "1.0.107"},

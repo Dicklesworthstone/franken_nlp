@@ -128,14 +128,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
-name = "argon2"
-version = "0.5.3"
+name = "ar_archive_writer"
+version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c3610892ee6e0cbce8ae2700349fcf8f98adb0dbfbee85aec3c9179d29cc072"
+checksum = "523e5e187fff36fcb8d1d19ccf0ca4ca43ec3d158316057f66dc6f72716bc5ec"
+dependencies = [
+ "object",
+]
+
+[[package]]
+name = "argon2"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "134c52ddac6d63c576bef8168db10c83c49c26444ecbc68060fef078925a901c"
 dependencies = [
  "base64ct",
  "blake2",
- "cpufeatures 0.2.17",
+ "cpufeatures 0.3.0",
  "password-hash",
 ]
 
@@ -192,9 +201,9 @@ dependencies = [
 
 [[package]]
 name = "asupersync"
-version = "0.3.10"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76304753492160ffd546b203c5488366dee7530274799747f5f7b370dd4730e7"
+checksum = "dd9be531765145b804069bc42322f736ef5b03e73717f0ff139110126eca7bf2"
 dependencies = [
  "aes-gcm",
  "base64",
@@ -202,9 +211,9 @@ dependencies = [
  "chacha20poly1305",
  "crc32fast",
  "crossbeam-queue",
- "franken-decision 0.3.10 (registry+https://github.com/rust-lang/crates.io-index)",
- "franken-evidence 0.3.10 (registry+https://github.com/rust-lang/crates.io-index)",
- "franken-kernel 0.3.10 (registry+https://github.com/rust-lang/crates.io-index)",
+ "franken-decision",
+ "franken-evidence",
+ "franken-kernel",
  "futures-lite",
  "getrandom 0.4.3",
  "hashbrown 0.17.1",
@@ -213,72 +222,16 @@ dependencies = [
  "js-sys",
  "libc",
  "memchr",
- "nix",
+ "nix 0.31.3",
  "nkeys",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pin-project",
  "polling",
- "prost",
- "rmp-serde",
- "semver",
- "serde",
- "serde_json",
- "sha1",
- "sha2 0.11.0",
- "signal-hook",
- "slab",
- "smallvec",
- "socket2",
- "subtle",
- "sysinfo",
- "tempfile",
- "thiserror",
- "tracing",
- "tracing-log",
- "tracing-subscriber",
- "unicode-normalization",
- "visibility",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "windows-sys 0.61.2",
- "xattr",
- "zeroize",
-]
-
-[[package]]
-name = "asupersync"
-version = "0.3.10"
-source = "git+https://github.com/Dicklesworthstone/asupersync.git?rev=362dc5b174427f66cfa76ab2bdd68cce1a95c6cc#362dc5b174427f66cfa76ab2bdd68cce1a95c6cc"
-dependencies = [
- "aes-gcm",
- "base64",
- "bincode-next",
- "chacha20poly1305",
- "crc32fast",
- "crossbeam-queue",
- "franken-decision 0.3.10 (git+https://github.com/Dicklesworthstone/asupersync.git?rev=362dc5b174427f66cfa76ab2bdd68cce1a95c6cc)",
- "franken-evidence 0.3.10 (git+https://github.com/Dicklesworthstone/asupersync.git?rev=362dc5b174427f66cfa76ab2bdd68cce1a95c6cc)",
- "franken-kernel 0.3.10 (git+https://github.com/Dicklesworthstone/asupersync.git?rev=362dc5b174427f66cfa76ab2bdd68cce1a95c6cc)",
- "futures-lite",
- "getrandom 0.4.3",
- "hashbrown 0.17.1",
- "hex",
- "hmac",
- "js-sys",
- "libc",
- "memchr",
- "nix",
- "nkeys",
- "parking_lot",
- "pin-project",
- "polling",
+ "portable-atomic",
  "prost",
  "rmp-serde",
  "rustls",
- "rustls-pemfile",
  "rustls-pki-types",
- "semver",
  "serde",
  "serde_json",
  "sha1",
@@ -357,11 +310,11 @@ dependencies = [
 
 [[package]]
 name = "blake2"
-version = "0.10.6"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46502ad458c9a52b69d4d4d32775c788b7a1b85e8bc9d482d92250fc0e3f8efe"
+checksum = "5b5d4d889834ee8ecfc0f8426ad30faf7cdcb10f741a8e6d7224d95325479f6f"
 dependencies = [
- "digest 0.10.7",
+ "digest 0.11.3",
 ]
 
 [[package]]
@@ -738,9 +691,9 @@ dependencies = [
  "cfg-if",
  "crossbeam-utils",
  "hashbrown 0.14.5",
- "lock_api",
+ "lock_api 0.4.14",
  "once_cell",
- "parking_lot_core",
+ "parking_lot_core 0.9.12",
 ]
 
 [[package]]
@@ -788,7 +741,6 @@ checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
 dependencies = [
  "block-buffer 0.10.4",
  "crypto-common 0.1.7",
- "subtle",
 ]
 
 [[package]]
@@ -895,39 +847,20 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "franken-decision"
-version = "0.3.10"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69ebbe3cb66f3d9c4f780ff9d7f03d666b770d5cf8c2cbec20d64dd2c4efd394"
+checksum = "890e526005830aa9e8421e0bff6d5ff5c9b373670717d8d3144d993f31a1dff1"
 dependencies = [
- "franken-evidence 0.3.10 (registry+https://github.com/rust-lang/crates.io-index)",
- "franken-kernel 0.3.10 (registry+https://github.com/rust-lang/crates.io-index)",
- "serde",
-]
-
-[[package]]
-name = "franken-decision"
-version = "0.3.10"
-source = "git+https://github.com/Dicklesworthstone/asupersync.git?rev=362dc5b174427f66cfa76ab2bdd68cce1a95c6cc#362dc5b174427f66cfa76ab2bdd68cce1a95c6cc"
-dependencies = [
- "franken-evidence 0.3.10 (git+https://github.com/Dicklesworthstone/asupersync.git?rev=362dc5b174427f66cfa76ab2bdd68cce1a95c6cc)",
- "franken-kernel 0.3.10 (git+https://github.com/Dicklesworthstone/asupersync.git?rev=362dc5b174427f66cfa76ab2bdd68cce1a95c6cc)",
+ "franken-evidence",
+ "franken-kernel",
  "serde",
 ]
 
 [[package]]
 name = "franken-evidence"
-version = "0.3.10"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b88c812fbe5a25cad64e4bbe4bed49e1a5e8951e4c84d7778d7414bb85cdc46"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "franken-evidence"
-version = "0.3.10"
-source = "git+https://github.com/Dicklesworthstone/asupersync.git?rev=362dc5b174427f66cfa76ab2bdd68cce1a95c6cc#362dc5b174427f66cfa76ab2bdd68cce1a95c6cc"
+checksum = "a39a2796f4da0f2b58a9102f6418e5f910f6bb4db6f1a74094ba90d0ca2d9504"
 dependencies = [
  "serde",
  "serde_json",
@@ -935,17 +868,9 @@ dependencies = [
 
 [[package]]
 name = "franken-kernel"
-version = "0.3.10"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd75a2ab20875a185f2f9231f46561de802556f69fee2025c43091a12630ae92"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "franken-kernel"
-version = "0.3.10"
-source = "git+https://github.com/Dicklesworthstone/asupersync.git?rev=362dc5b174427f66cfa76ab2bdd68cce1a95c6cc#362dc5b174427f66cfa76ab2bdd68cce1a95c6cc"
+checksum = "e5f87b64b45bc3951dc602ec21e0f9f92c8a924ee9db8a97730030a743386947"
 dependencies = [
  "serde",
 ]
@@ -954,12 +879,12 @@ dependencies = [
 name = "franken_nlp"
 version = "0.1.0"
 dependencies = [
- "asupersync 0.3.10 (git+https://github.com/Dicklesworthstone/asupersync.git?rev=362dc5b174427f66cfa76ab2bdd68cce1a95c6cc)",
+ "asupersync",
  "clap",
+ "frankentorch-core",
+ "frankentorch-kernel-cpu",
  "fsqlite",
  "fsqlite-types",
- "ft-core",
- "ft-kernel-cpu",
  "ft-serialize",
  "serde",
  "serde_json",
@@ -967,33 +892,64 @@ dependencies = [
 ]
 
 [[package]]
-name = "fsqlite"
-version = "0.1.19"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite.git?rev=5676cb97486a62c4f0a19c053184e0ff3cfb2852#5676cb97486a62c4f0a19c053184e0ff3cfb2852"
+name = "frankentorch-core"
+version = "0.1.1"
+source = "git+https://github.com/Dicklesworthstone/frankentorch.git?rev=a0df5f55851921f62743c9715f6a0c327b88bd59#a0df5f55851921f62743c9715f6a0c327b88bd59"
 dependencies = [
+ "half",
+ "num-complex",
+]
+
+[[package]]
+name = "frankentorch-kernel-cpu"
+version = "0.1.2"
+source = "git+https://github.com/Dicklesworthstone/frankentorch.git?rev=a0df5f55851921f62743c9715f6a0c327b88bd59#a0df5f55851921f62743c9715f6a0c327b88bd59"
+dependencies = [
+ "frankentorch-core",
+ "libm",
+ "wide",
+]
+
+[[package]]
+name = "fsqlite"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7dcd8c64742edfdab1dce714b90f45d4496d643f172ef606fcc4f493461f837"
+dependencies = [
+ "asupersync",
+ "bitflags",
+ "fsqlite-ast",
  "fsqlite-core",
  "fsqlite-error",
  "fsqlite-ext-fts5",
+ "fsqlite-ext-icu",
  "fsqlite-ext-json",
+ "fsqlite-ext-misc",
  "fsqlite-ext-rtree",
+ "fsqlite-func",
  "fsqlite-parser",
  "fsqlite-types",
  "fsqlite-vfs",
+ "fsqlite-wal",
+ "stacker",
  "tracing",
 ]
 
 [[package]]
 name = "fsqlite-ast"
-version = "0.1.19"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite.git?rev=5676cb97486a62c4f0a19c053184e0ff3cfb2852#5676cb97486a62c4f0a19c053184e0ff3cfb2852"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "45ad1e3b681f04c23b78e3bdbcdfe38e0bfd2c39401eb096074748fa4f84c726"
 dependencies = [
  "fsqlite-types",
+ "smallvec",
 ]
 
 [[package]]
 name = "fsqlite-btree"
-version = "0.1.19"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite.git?rev=5676cb97486a62c4f0a19c053184e0ff3cfb2852#5676cb97486a62c4f0a19c053184e0ff3cfb2852"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9796bcfdd42dae01d8a09129ee72f960361c8b6173bc15f5ad4426fdcbfb5006"
 dependencies = [
  "foldhash",
  "fsqlite-error",
@@ -1009,10 +965,11 @@ dependencies = [
 
 [[package]]
 name = "fsqlite-core"
-version = "0.1.19"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite.git?rev=5676cb97486a62c4f0a19c053184e0ff3cfb2852#5676cb97486a62c4f0a19c053184e0ff3cfb2852"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12414d9d26bd0eca005d64860a058a77f8f37ed989025f9665ce5c413a1aa4ba"
 dependencies = [
- "asupersync 0.3.10 (registry+https://github.com/rust-lang/crates.io-index)",
+ "asupersync",
  "blake3",
  "foldhash",
  "fsqlite-ast",
@@ -1040,22 +997,26 @@ dependencies = [
  "serde",
  "serde_json",
  "smallvec",
+ "stacker",
+ "tempfile",
  "tracing",
  "xxhash-rust",
 ]
 
 [[package]]
 name = "fsqlite-error"
-version = "0.1.19"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite.git?rev=5676cb97486a62c4f0a19c053184e0ff3cfb2852#5676cb97486a62c4f0a19c053184e0ff3cfb2852"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a88c30513a45c78e4344f0ebee3fe64f54a7a5d272f9cfbeb4f567d3b260797d"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "fsqlite-ext-fts5"
-version = "0.1.19"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite.git?rev=5676cb97486a62c4f0a19c053184e0ff3cfb2852#5676cb97486a62c4f0a19c053184e0ff3cfb2852"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2aa46d65fa27e44f73446ce363f9bd37fc981b7c2498a8e52f4f40c73a2dccb"
 dependencies = [
  "fsqlite-error",
  "fsqlite-func",
@@ -1066,8 +1027,9 @@ dependencies = [
 
 [[package]]
 name = "fsqlite-ext-icu"
-version = "0.1.19"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite.git?rev=5676cb97486a62c4f0a19c053184e0ff3cfb2852#5676cb97486a62c4f0a19c053184e0ff3cfb2852"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95a9703e11c257e02aa0f44d177c1d07edb44e84a725688b1e24a844c0c6f97f"
 dependencies = [
  "fsqlite-error",
  "fsqlite-func",
@@ -1077,20 +1039,24 @@ dependencies = [
 
 [[package]]
 name = "fsqlite-ext-json"
-version = "0.1.19"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite.git?rev=5676cb97486a62c4f0a19c053184e0ff3cfb2852#5676cb97486a62c4f0a19c053184e0ff3cfb2852"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4fe6f466df948a60d3f148baf86ef5e27d5ded2777d353eefd026ee2627405d6"
 dependencies = [
  "fsqlite-error",
  "fsqlite-func",
  "fsqlite-types",
  "json5",
+ "memchr",
+ "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "fsqlite-ext-misc"
-version = "0.1.19"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite.git?rev=5676cb97486a62c4f0a19c053184e0ff3cfb2852#5676cb97486a62c4f0a19c053184e0ff3cfb2852"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc1dbe95c251f1b2b2b09726bc3e08368a1bc358126c7f611b2e64ad6d2382c1"
 dependencies = [
  "fsqlite-error",
  "fsqlite-func",
@@ -1102,8 +1068,9 @@ dependencies = [
 
 [[package]]
 name = "fsqlite-ext-rtree"
-version = "0.1.19"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite.git?rev=5676cb97486a62c4f0a19c053184e0ff3cfb2852#5676cb97486a62c4f0a19c053184e0ff3cfb2852"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0acbde7823f0189e7c0234b650e725be159b35b959a90dfe329ea2f2fde0d305"
 dependencies = [
  "fsqlite-error",
  "fsqlite-func",
@@ -1112,24 +1079,28 @@ dependencies = [
 
 [[package]]
 name = "fsqlite-func"
-version = "0.1.19"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite.git?rev=5676cb97486a62c4f0a19c053184e0ff3cfb2852#5676cb97486a62c4f0a19c053184e0ff3cfb2852"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42425cd380105e6eed61f5b43a98c4dc907ac48dc6cef347b4be91463cf89db7"
 dependencies = [
  "chrono",
  "fsqlite-error",
  "fsqlite-types",
+ "rand 0.10.2",
  "tracing",
 ]
 
 [[package]]
 name = "fsqlite-mvcc"
-version = "0.1.19"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite.git?rev=5676cb97486a62c4f0a19c053184e0ff3cfb2852#5676cb97486a62c4f0a19c053184e0ff3cfb2852"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b2b89e1345234fe1d93378871c00667b6a4538fa2253d81e56ad98daa8ee116"
 dependencies = [
- "asupersync 0.3.10 (registry+https://github.com/rust-lang/crates.io-index)",
+ "asupersync",
  "blake3",
  "crc32c",
  "crossbeam-epoch",
+ "foldhash",
  "fsqlite-btree",
  "fsqlite-error",
  "fsqlite-observability",
@@ -1137,8 +1108,8 @@ dependencies = [
  "fsqlite-types",
  "fsqlite-vfs",
  "fsqlite-wal",
- "nix",
- "parking_lot",
+ "nix 0.32.0",
+ "parking_lot 0.13.0",
  "serde",
  "smallvec",
  "thiserror",
@@ -1148,22 +1119,24 @@ dependencies = [
 
 [[package]]
 name = "fsqlite-observability"
-version = "0.1.19"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite.git?rev=5676cb97486a62c4f0a19c053184e0ff3cfb2852#5676cb97486a62c4f0a19c053184e0ff3cfb2852"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "21716ed6a11296d460ecc92c5de7adbbf02cfa3b5dd5ec5509b8a796063f0be9"
 dependencies = [
  "fsqlite-types",
- "parking_lot",
+ "parking_lot 0.13.0",
  "serde",
  "tracing",
 ]
 
 [[package]]
 name = "fsqlite-pager"
-version = "0.1.19"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite.git?rev=5676cb97486a62c4f0a19c053184e0ff3cfb2852#5676cb97486a62c4f0a19c053184e0ff3cfb2852"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ba61f74901587fd29b6148e7e0e012644b05fad753ee06b0faacdc6c2ef0b56e"
 dependencies = [
  "argon2",
- "asupersync 0.3.10 (registry+https://github.com/rust-lang/crates.io-index)",
+ "asupersync",
  "blake3",
  "bumpalo",
  "chacha20poly1305",
@@ -1174,8 +1147,10 @@ dependencies = [
  "fsqlite-types",
  "fsqlite-vfs",
  "fsqlite-wal",
+ "getrandom 0.4.3",
  "hashbrown 0.17.1",
- "parking_lot",
+ "parking_lot 0.13.0",
+ "rand 0.10.2",
  "smallvec",
  "tracing",
  "xxhash-rust",
@@ -1183,8 +1158,9 @@ dependencies = [
 
 [[package]]
 name = "fsqlite-parser"
-version = "0.1.19"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite.git?rev=5676cb97486a62c4f0a19c053184e0ff3cfb2852#5676cb97486a62c4f0a19c053184e0ff3cfb2852"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "516134ca7b71a2a29b31e03f9b8a2e703def3a0b170acb29d51fd002312e2005"
 dependencies = [
  "fsqlite-ast",
  "fsqlite-error",
@@ -1196,8 +1172,9 @@ dependencies = [
 
 [[package]]
 name = "fsqlite-planner"
-version = "0.1.19"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite.git?rev=5676cb97486a62c4f0a19c053184e0ff3cfb2852#5676cb97486a62c4f0a19c053184e0ff3cfb2852"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "903fc8077a588a101e8b9166c89371593b1516d2b6aefd172ea0e7d36a0f2802"
 dependencies = [
  "blake3",
  "fsqlite-ast",
@@ -1213,15 +1190,16 @@ dependencies = [
 
 [[package]]
 name = "fsqlite-types"
-version = "0.1.19"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite.git?rev=5676cb97486a62c4f0a19c053184e0ff3cfb2852#5676cb97486a62c4f0a19c053184e0ff3cfb2852"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "db58b6f1b732868b0ed92c1d25c5477d9323ffadc2edf37925981a9c34d8d78d"
 dependencies = [
- "asupersync 0.3.10 (registry+https://github.com/rust-lang/crates.io-index)",
+ "asupersync",
  "bitflags",
  "blake3",
  "fsqlite-error",
  "memchr",
- "parking_lot",
+ "parking_lot 0.13.0",
  "serde",
  "simdutf8",
  "smallvec",
@@ -1232,16 +1210,18 @@ dependencies = [
 
 [[package]]
 name = "fsqlite-vdbe"
-version = "0.1.19"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite.git?rev=5676cb97486a62c4f0a19c053184e0ff3cfb2852#5676cb97486a62c4f0a19c053184e0ff3cfb2852"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9cac4435e2186250d5c813254971abe897e925d54d3a1f719b31fa40c10ac445"
 dependencies = [
- "asupersync 0.3.10 (registry+https://github.com/rust-lang/crates.io-index)",
+ "asupersync",
  "crossbeam-deque",
  "fsqlite-ast",
  "fsqlite-btree",
  "fsqlite-error",
  "fsqlite-func",
  "fsqlite-mvcc",
+ "fsqlite-observability",
  "fsqlite-pager",
  "fsqlite-parser",
  "fsqlite-types",
@@ -1254,17 +1234,19 @@ dependencies = [
 
 [[package]]
 name = "fsqlite-vfs"
-version = "0.1.19"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite.git?rev=5676cb97486a62c4f0a19c053184e0ff3cfb2852#5676cb97486a62c4f0a19c053184e0ff3cfb2852"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "db3888a2731b7e296ae1954864f123c200302ef4d9e6f644a6f5275b4c835d97"
 dependencies = [
  "advisory-lock",
- "asupersync 0.3.10 (registry+https://github.com/rust-lang/crates.io-index)",
+ "asupersync",
+ "foldhash",
  "fsqlite-error",
  "fsqlite-observability",
  "fsqlite-types",
  "io-uring",
  "libc",
- "nix",
+ "nix 0.32.0",
  "smallvec",
  "tracing",
  "windows-sys 0.61.2",
@@ -1272,16 +1254,18 @@ dependencies = [
 
 [[package]]
 name = "fsqlite-wal"
-version = "0.1.19"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite.git?rev=5676cb97486a62c4f0a19c053184e0ff3cfb2852#5676cb97486a62c4f0a19c053184e0ff3cfb2852"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b19c122f18f7893eda22c47cefde6b913f665b7b5139040be201b63284f8b9c0"
 dependencies = [
- "asupersync 0.3.10 (registry+https://github.com/rust-lang/crates.io-index)",
+ "asupersync",
  "blake3",
  "crc32c",
  "fsqlite-error",
+ "fsqlite-observability",
  "fsqlite-types",
  "fsqlite-vfs",
- "parking_lot",
+ "parking_lot 0.13.0",
  "rand 0.10.2",
  "serde",
  "tracing",
@@ -1289,34 +1273,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "ft-core"
-version = "0.1.0"
-source = "git+https://github.com/Dicklesworthstone/frankentorch.git?rev=523aaf827faf538aa541126ee222fcd7af348410#523aaf827faf538aa541126ee222fcd7af348410"
-dependencies = [
- "half",
- "num-complex",
-]
-
-[[package]]
-name = "ft-kernel-cpu"
-version = "0.1.0"
-source = "git+https://github.com/Dicklesworthstone/frankentorch.git?rev=523aaf827faf538aa541126ee222fcd7af348410#523aaf827faf538aa541126ee222fcd7af348410"
-dependencies = [
- "ft-core",
- "libm",
- "matrixmultiply",
- "rayon",
- "wide",
-]
-
-[[package]]
 name = "ft-serialize"
 version = "0.1.0"
-source = "git+https://github.com/Dicklesworthstone/frankentorch.git?rev=523aaf827faf538aa541126ee222fcd7af348410#523aaf827faf538aa541126ee222fcd7af348410"
+source = "git+https://github.com/Dicklesworthstone/frankentorch.git?rev=a0df5f55851921f62743c9715f6a0c327b88bd59#a0df5f55851921f62743c9715f6a0c327b88bd59"
 dependencies = [
- "asupersync 0.3.10 (registry+https://github.com/rust-lang/crates.io-index)",
+ "asupersync",
  "bytemuck",
- "ft-core",
+ "frankentorch-core",
  "safetensors",
  "serde",
  "serde_json",
@@ -1593,9 +1556,9 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
 name = "libc"
-version = "0.2.189"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libm"
@@ -1619,6 +1582,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lock_api"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65d91b22da179613dcf4d6ec8349563f52a363f6849e03b00dd0a185ec4a59af"
+dependencies = [
+ "scopeguard",
+]
+
+[[package]]
 name = "log"
 version = "0.4.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1626,9 +1598,9 @@ checksum = "0ceec5bc11778974d1bcb055b18002eba7f4b3518b6a0081b3af5f21666da9ad"
 
 [[package]]
 name = "lru"
-version = "0.18.1"
+version = "0.19.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b6180140927ee907000b0aa540091f6ea512ead4447c92b8fc35bc72788a5a6"
+checksum = "d4e2a1b977b42ee8b53a2a4adbd1183431c493f1d1960b7ccd893e2f0b9407ba"
 dependencies = [
  "hashbrown 0.17.1",
 ]
@@ -1640,16 +1612,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d1525a2a28c7f4fa0fc98bb91ae755d1e2d1505079e05539e35bc876b5d65ae9"
 dependencies = [
  "regex-automata",
-]
-
-[[package]]
-name = "matrixmultiply"
-version = "0.3.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f607c237553f086e7043417a51df26b2eb899d3caff94e6a67592ff992fedc7"
-dependencies = [
- "autocfg",
- "rawpointer",
 ]
 
 [[package]]
@@ -1678,6 +1640,19 @@ name = "nix"
 version = "0.31.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+ "memoffset",
+]
+
+[[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
 dependencies = [
  "bitflags",
  "cfg-if",
@@ -1830,6 +1805,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "object"
+version = "0.39.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e5a6c098c7a3b6547378093f5cc30bc54fd361ce711e05293a5cc589562739b"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "oid-registry"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1862,8 +1846,18 @@ version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
 dependencies = [
- "lock_api",
- "parking_lot_core",
+ "lock_api 0.4.14",
+ "parking_lot_core 0.9.12",
+]
+
+[[package]]
+name = "parking_lot"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a9cf937ca4e1d0b7578784559063422fc39ae7c5a00f02471f2614d5486fd226"
+dependencies = [
+ "lock_api 0.5.0",
+ "parking_lot_core 0.10.0",
 ]
 
 [[package]]
@@ -1874,20 +1868,31 @@ checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
 dependencies = [
  "cfg-if",
  "libc",
- "redox_syscall",
+ "redox_syscall 0.5.18",
+ "smallvec",
+ "windows-link",
+]
+
+[[package]]
+name = "parking_lot_core"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
+dependencies = [
+ "libc",
+ "redox_syscall 0.9.5",
  "smallvec",
  "windows-link",
 ]
 
 [[package]]
 name = "password-hash"
-version = "0.5.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "346f04948ba92c43e8469c1ee6736c7563d71012b17d40745260fe106aac2166"
+checksum = "aab41826031698d6ffcd9cff78ef56ef998e39dc7e5067cdfebe373842d4723b"
 dependencies = [
- "base64ct",
- "rand_core 0.6.4",
- "subtle",
+ "getrandom 0.4.3",
+ "phc",
 ]
 
 [[package]]
@@ -1903,6 +1908,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "88b39c9bfcfc231068454382784bb460aae594343fb030d46e9f50a645418412"
 dependencies = [
  "base64ct",
+]
+
+[[package]]
+name = "phc"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "44dc769b75f93afdddd8c7fa12d685292ddeff1e66f7f0f3a234cf1818afe892"
+dependencies = [
+ "base64ct",
+ "ctutils",
+ "getrandom 0.4.3",
 ]
 
 [[package]]
@@ -1977,6 +1993,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "portable-atomic"
+version = "1.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
+
+[[package]]
 name = "powerfmt"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2021,6 +2043,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "psm"
+version = "0.1.32"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4dcd034599e63b970727f70d79e02d62390a4a84f7c6b827c27c46d5ac3fa622"
+dependencies = [
+ "ar_archive_writer",
+ "cc",
 ]
 
 [[package]]
@@ -2095,36 +2127,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "rawpointer"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "60a357793950651c4ed0f3f52338f53b2f809f32d83a07f72909fa13e4c6c1e3"
-
-[[package]]
-name = "rayon"
-version = "1.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb39b166781f92d482534ef4b4b1b2568f42613b53e5b6c160e24cfbfa30926d"
-dependencies = [
- "either",
- "rayon-core",
-]
-
-[[package]]
-name = "rayon-core"
-version = "1.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
-dependencies = [
- "crossbeam-deque",
- "crossbeam-utils",
-]
-
-[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
+dependencies = [
+ "bitflags",
+]
+
+[[package]]
+name = "redox_syscall"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
 dependencies = [
  "bitflags",
 ]
@@ -2225,15 +2240,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rustls-pemfile"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dce314e5fee3f39953d46bb63bb8a46d40c2f8fb7cc5a3b6cab2bde9721d6e50"
-dependencies = [
- "rustls-pki-types",
-]
-
-[[package]]
 name = "rustls-pki-types"
 version = "1.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2260,23 +2266,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
-name = "safe_arch"
-version = "0.7.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "96b02de82ddbe1b636e6170c21be622223aea188ef2e139be0a5b219ec215323"
-dependencies = [
- "bytemuck",
-]
-
-[[package]]
 name = "safetensors"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "675656c1eabb620b921efea4f9199f97fc86e36dd6ffd1fbbe48d0f59a4987f5"
+checksum = "79b079b829cb27a1c3c374341345ed2e8b2c0c839034522cee576c140bd7f846"
 dependencies = [
  "hashbrown 0.16.1",
+ "libc",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -2290,10 +2289,6 @@ name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
-dependencies = [
- "serde",
- "serde_core",
-]
 
 [[package]]
 name = "serde"
@@ -2443,9 +2438,9 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "smallvec"
-version = "1.15.2"
+version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
+checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "socket2"
@@ -2465,6 +2460,19 @@ checksum = "d91ed6c858b01f942cd56b37a94b3e0a1798290327d1236e4d9cf4eaca44d29d"
 dependencies = [
  "base64ct",
  "der",
+]
+
+[[package]]
+name = "stacker"
+version = "0.1.25"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "707f49d46706bacf8a2b00d51dace3f9de527c13eec3778f570c411f89e69967"
+dependencies = [
+ "cc",
+ "cfg-if",
+ "libc",
+ "psm",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2514,9 +2522,9 @@ dependencies = [
 
 [[package]]
 name = "sysinfo"
-version = "0.39.6"
+version = "0.40.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2071df9448915b71c4fe6d25deaf1c22f12bd234f01540b77312bb8e41361e6"
+checksum = "0ebe31c61260d7bc4bfc204a2d096c428a4c9ef59ca48bfa693d17fec4f129ad"
 dependencies = [
  "libc",
  "memchr",
@@ -2851,12 +2859,11 @@ dependencies = [
 
 [[package]]
 name = "wide"
-version = "0.7.33"
+version = "1.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ce5da8ecb62bcd8ec8b7ea19f69a51275e91299be594ea5cc6ef7819e16cd03"
+checksum = "bbd369bff78f02972ae98b7c4f78e737b626266f55d779fb1e40e91babb72a09"
 dependencies = [
  "bytemuck",
- "safe_arch",
 ]
 
 [[package]]

@@ -22,7 +22,7 @@ pub mod sentiment;
 pub mod source;
 pub(crate) mod int4_document;
 mod framing;
-mod output;
+pub(crate) mod output;
 #[cfg(any(feature = "asupersync-runtime", test))]
 pub(crate) mod deferred;
 use framing::{Frame, read_frame};

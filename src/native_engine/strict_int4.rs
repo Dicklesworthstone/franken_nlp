@@ -208,7 +208,6 @@ impl<'weights> StrictInt4Engine<'weights> {
     /// Only the hosted whole-request team installs an executor. It must use
     /// this exact immutable model and checked integer kernel. Its separately
     /// admitted workspace outlives the engine and drains with the host scope.
-    #[cfg(any(feature = "asupersync-runtime", test))]
     pub(crate) fn with_projection_executor(mut self,
         executor: &'weights mut (dyn Int4ProjectionExecutor + 'weights)) -> Result<Self, StrictInt4Error> {
         projection::check_binding(self.weights.identity(), self.kernel.kind(), executor)?;

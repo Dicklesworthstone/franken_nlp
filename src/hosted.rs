@@ -31,7 +31,7 @@ pub use parallel::{HostedInt8ChatTeamResult, HostedInt8TeamResult, Int8ComputeRe
 mod pull;
 #[cfg(feature = "asupersync-runtime")]
 pub use pull::{HostedNetworkPullError, NetworkPullHostOptions};
-mod grouped_int4;
+pub(crate) mod grouped_int4;
 #[cfg(all(feature = "metadata-store", target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub use grouped_int4::{int4_question_document_job_requirements,

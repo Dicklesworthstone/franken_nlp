@@ -40,12 +40,15 @@ sha2 = "0.10"
 
 # The release default does not select the currently Rayon-backed kernel surface.
 # franken_nlp-xmx replaces this pin with the reviewed no-Rayon leaf surface.
-asupersync = { git = "https://github.com/Dicklesworthstone/asupersync.git", rev = "362dc5b174427f66cfa76ab2bdd68cce1a95c6cc", default-features = false, features = ["tls-webpki-roots"], optional = true }
-ft-core = { git = "https://github.com/Dicklesworthstone/frankentorch.git", rev = "523aaf827faf538aa541126ee222fcd7af348410", package = "ft-core", optional = true }
-ft-kernel-cpu = { git = "https://github.com/Dicklesworthstone/frankentorch.git", rev = "523aaf827faf538aa541126ee222fcd7af348410", package = "ft-kernel-cpu", optional = true }
-ft-serialize = { git = "https://github.com/Dicklesworthstone/frankentorch.git", rev = "523aaf827faf538aa541126ee222fcd7af348410", package = "ft-serialize", optional = true }
-fsqlite = { git = "https://github.com/Dicklesworthstone/frankensqlite.git", rev = "5676cb97486a62c4f0a19c053184e0ff3cfb2852", package = "fsqlite", optional = true }
-fsqlite-types = { git = "https://github.com/Dicklesworthstone/frankensqlite.git", rev = "5676cb97486a62c4f0a19c053184e0ff3cfb2852", package = "fsqlite-types", optional = true }
+# UCR-19 unified runtime & storage package identities on crates.io (eliminating
+# dual Git + registry `asupersync` identities across `asupersync-runtime` and
+# `metadata-store`).
+asupersync = { version = "0.7.0", default-features = false, features = ["runtime-core", "native-runtime", "service-protocols", "tls-webpki-roots"], optional = true }
+ft-core = { git = "https://github.com/Dicklesworthstone/frankentorch.git", rev = "a0df5f55851921f62743c9715f6a0c327b88bd59", package = "frankentorch-core", optional = true }
+ft-kernel-cpu = { git = "https://github.com/Dicklesworthstone/frankentorch.git", rev = "a0df5f55851921f62743c9715f6a0c327b88bd59", package = "frankentorch-kernel-cpu", default-features = false, optional = true }
+ft-serialize = { git = "https://github.com/Dicklesworthstone/frankentorch.git", rev = "a0df5f55851921f62743c9715f6a0c327b88bd59", package = "ft-serialize", optional = true }
+fsqlite = { version = "0.6.0", optional = true }
+fsqlite-types = { version = "0.6.0", optional = true }
 
 [lints.rust]
 unsafe_code = "deny"

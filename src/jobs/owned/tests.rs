@@ -547,8 +547,15 @@ fn spool_length_caps_and_serialization_failure_never_commit_a_result() {
 #[test]
 fn authenticated_journal_refuses_injected_authority_json() {
     let dir = root(); drop(create(&dir));
-    let db = fsqlite::Connection::open(dir.join("journal.fsqlite").to_str().unwrap()).unwrap();
-    db.execute_batch("UPDATE job_header SET body = '{}' WHERE ordinal = 0").unwrap(); drop(db);
+    let db = crate::storage::drive_fsqlite_future(fsqlite::Connection::open(
+        dir.join("journal.fsqlite").to_str().unwrap(),
+    ))
+    .unwrap();
+    crate::storage::drive_fsqlite_future(
+        db.execute_batch("UPDATE job_header SET body = '{}' WHERE ordinal = 0"),
+    )
+    .unwrap();
+    drop(db);
     assert!(OwnedJob::resume(&dir, key(), manifest(), TailPolicy::DiscardUncommitted, &mut Control::default()).is_err());
 }
 

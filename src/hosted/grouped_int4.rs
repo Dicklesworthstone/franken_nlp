@@ -318,7 +318,7 @@ fn check_tokenizer(model: &[u8], config: &[u8]) -> Result<(), HostedError> {
     }
     Ok(())
 }
-fn checkpoint(control: &mut RunControl) -> Result<(), HostedError> {
+fn checkpoint(control: &mut impl DecodeStepControl) -> Result<(), HostedError> {
     match control.prefill_checkpoint(0) {
         Some(cause) => Err(model_error(Int4ModelError::Cancelled(cause))), None => Ok(()),
     }

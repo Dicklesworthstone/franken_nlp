@@ -1,0 +1,12 @@
+[package]
+name = "audit05-suite-consumer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+asupersync = { version = "0.7.0", default-features = false, features = ["runtime-core", "native-runtime", "service-protocols", "tls-webpki-roots"] }
+fsqlite = "0.6.0"
+franken_nlp = { path = "../../..", features = ["asupersync-runtime", "metadata-store"] }

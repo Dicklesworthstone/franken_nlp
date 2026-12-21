@@ -272,11 +272,12 @@ fn ambient_current_authority_matches_the_reviewed_pin() {
 
     const LEGACY_PIN: &str = "362dc5b174427f66cfa76ab2bdd68cce1a95c6cc";
     const RELEASE_PIN: &str = "78b64636e99fea4ea2d868096576021dd3b8e519";
+    const CRATES_IO_0_7_0_PIN: &str = "version = \"0.7.0\"";
     let dependency = include_str!("../../../Cargo.toml")
         .lines()
         .find(|line| line.starts_with("asupersync = "))
         .expect("the direct runtime dependency is recorded");
-    let release_pin = dependency.contains(RELEASE_PIN);
+    let release_pin = dependency.contains(RELEASE_PIN) || dependency.contains(CRATES_IO_0_7_0_PIN);
     assert!(
         release_pin || dependency.contains(LEGACY_PIN),
         "review changed pin semantics before extending this census: {dependency}"

@@ -23,6 +23,16 @@ const SUITE_ROOTS: &[&str] = &[
     "fsqlite",
     "fsqlite-types",
 ];
+const SUITE_PACKAGE_NAMES: &[&str] = &[
+    "asupersync",
+    "ft-core",
+    "frankentorch-core",
+    "ft-kernel-cpu",
+    "frankentorch-kernel-cpu",
+    "ft-serialize",
+    "fsqlite",
+    "fsqlite-types",
+];
 const FORBIDDEN_DIRECT: &[&str] = &[
     "anyhow",
     "ctrlc",
@@ -436,6 +446,73 @@ fn manifest_suite_pin_rejects_non_immutable_revision() {
     assert!(!is_immutable_git_revision(git, revision));
 }
 
+#[test]
+fn lockfile_resolves_single_registry_asupersync_and_rejects_mismatched_graphs() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let lock = fs::read_to_string(root.join("Cargo.lock")).expect("read Cargo.lock");
+    let resolved = lockfile_asupersync_entries(&lock);
+    assert_eq!(
+        resolved,
+        vec![(
+            "0.7.0".to_owned(),
+            "registry+https://github.com/rust-lang/crates.io-index".to_owned(),
+        )],
+        "Cargo.lock must resolve exactly one crates.io asupersync 0.7.0 identity across all feature edges"
+    );
+
+    // Negative control: intentionally mismatched dual-identity lockfile (registry 0.7.0 + git/0.6.2).
+    let mismatched_lock = r#"
+[[package]]
+name = "asupersync"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "asupersync"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#;
+    assert_eq!(
+        lockfile_asupersync_entries(mismatched_lock).len(),
+        2,
+        "mismatched dual-version asupersync graph must be detected"
+    );
+}
+
+fn lockfile_asupersync_entries(lock: &str) -> Vec<(String, String)> {
+    let mut entries = Vec::new();
+    for section in lock.split("[[package]]").skip(1) {
+        let mut name = None;
+        let mut version = None;
+        let mut source = None;
+        for line in section.lines().map(str::trim) {
+            if let Some(v) = line
+                .strip_prefix("name = \"")
+                .and_then(|s| s.strip_suffix('\"'))
+            {
+                name = Some(v);
+            } else if let Some(v) = line
+                .strip_prefix("version = \"")
+                .and_then(|s| s.strip_suffix('\"'))
+            {
+                version = Some(v);
+            } else if let Some(v) = line
+                .strip_prefix("source = \"")
+                .and_then(|s| s.strip_suffix('\"'))
+            {
+                source = Some(v);
+            }
+        }
+        if name == Some("asupersync") {
+            entries.push((
+                version.unwrap_or_default().to_owned(),
+                source.unwrap_or_default().to_owned(),
+            ));
+        }
+    }
+    entries
+}
+
 fn current_policy(root: &Path) -> Result<PolicyReport, PolicyFailure> {
     validate_declared_suite_pins(root)?;
     let metadata = cargo_metadata(root)?;
@@ -677,7 +754,7 @@ fn validate_direct_dependency(
                 .to_owned(),
         });
     }
-    if !COMMODITY_ROOTS.contains(&name) && !SUITE_ROOTS.contains(&name) {
+    if !COMMODITY_ROOTS.contains(&name) && !SUITE_PACKAGE_NAMES.contains(&name) {
         return Err(PolicyFailure {
             offending_crate: dependency.name.clone(),
             full_path: dependency_path.to_owned(),
@@ -724,22 +801,65 @@ fn validate_declared_suite_pins(root: &Path) -> Result<(), PolicyFailure> {
     })?;
 
     for dependency in SUITE_ROOTS {
-        let Some((git, revision)) = manifest_git_revision(&manifest, dependency) else {
+        let Some(declaration) = manifest_dependency_declaration(&manifest, dependency) else {
             return Err(PolicyFailure {
                 offending_crate: (*dependency).to_owned(),
                 full_path: manifest_path.display().to_string(),
-                detail: "FrankenSuite dependency must declare inline `git` and immutable 40-hex `rev` fields in Cargo.toml".to_owned(),
+                detail: "FrankenSuite dependency declaration is missing from [dependencies] in Cargo.toml".to_owned(),
             });
         };
-        if !is_immutable_git_revision(git, revision) {
+        if let Some(git) = quoted_inline_attribute(declaration, "git") {
+            let Some(revision) = quoted_inline_attribute(declaration, "rev") else {
+                return Err(PolicyFailure {
+                    offending_crate: (*dependency).to_owned(),
+                    full_path: manifest_path.display().to_string(),
+                    detail: "Git FrankenSuite dependency must declare an immutable 40-hex `rev` in Cargo.toml".to_owned(),
+                });
+            };
+            if !is_immutable_git_revision(git, revision) {
+                return Err(PolicyFailure {
+                    offending_crate: (*dependency).to_owned(),
+                    full_path: manifest_path.display().to_string(),
+                    detail: "FrankenSuite dependency must declare a Git URL and immutable 40-hex `rev` in Cargo.toml".to_owned(),
+                });
+            }
+        } else if let Some(version) = quoted_inline_attribute(declaration, "version") {
+            if !is_pinned_registry_version(version) {
+                return Err(PolicyFailure {
+                    offending_crate: (*dependency).to_owned(),
+                    full_path: manifest_path.display().to_string(),
+                    detail: format!(
+                        "registry FrankenSuite dependency must declare an explicit major.minor.patch version (found {version:?})"
+                    ),
+                });
+            }
+        } else {
             return Err(PolicyFailure {
                 offending_crate: (*dependency).to_owned(),
                 full_path: manifest_path.display().to_string(),
-                detail: "FrankenSuite dependency must declare a Git URL and immutable 40-hex `rev` in Cargo.toml".to_owned(),
+                detail: "FrankenSuite dependency must declare either an explicit registry `version` or inline `git` + immutable 40-hex `rev` in Cargo.toml".to_owned(),
             });
         }
     }
     Ok(())
+}
+
+fn is_pinned_registry_version(version: &str) -> bool {
+    let trimmed = version.strip_prefix('=').unwrap_or(version);
+    let mut parts = trimmed.split('.');
+    let Some(major) = parts.next() else {
+        return false;
+    };
+    let Some(minor) = parts.next() else {
+        return false;
+    };
+    let Some(patch) = parts.next() else {
+        return false;
+    };
+    parts.next().is_none()
+        && [major, minor, patch]
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 fn manifest_git_revision<'a>(manifest: &'a str, dependency: &str) -> Option<(&'a str, &'a str)> {

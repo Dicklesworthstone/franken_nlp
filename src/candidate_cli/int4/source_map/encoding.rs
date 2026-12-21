@@ -24,7 +24,6 @@ pub(in crate::candidate_cli::int4) struct EncodingLimits {
     pub complete: SafeBpeWorkLimits,
 }
 impl EncodingLimits {
-    #[cfg(feature = "asupersync-runtime")]
     pub(in crate::candidate_cli::int4) fn policy(self) -> UntrustedEncoding { UntrustedEncoding::SafeBpeV1(self.call) }
     pub(in crate::candidate_cli::int4) fn workspace_bytes(self) -> Result<u64, CandidateError> {
         self.complete.validate().map_err(|_| CandidateError::Arguments)?;

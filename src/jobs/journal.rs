@@ -2,6 +2,7 @@
 //! Rows contain only keyed bindings, counters, states and spool pointers.
 use super::{Commitment, JobError, JobSecret, manifest::bounded_json};
 use crate::canonjson::{self, ParseLimits};
+use crate::storage::drive_fsqlite_future;
 use fsqlite::{Connection, SqliteValue};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::path::Path;
@@ -35,16 +36,29 @@ struct Sealed<T> { body: T, mac: Commitment }
 
 impl Journal {
     pub fn open(path: &Path, max_bytes: u64) -> Result<Self, JobError> {
-        let connection = Connection::open(path.to_str().ok_or(JobError::UnsafeStorage)?).map_err(|_| JobError::Journal)?;
+        let connection = drive_fsqlite_future(Connection::open(
+            path.to_str().ok_or(JobError::UnsafeStorage)?,
+        ))
+        .map_err(|_| JobError::Journal)?;
         let journal = Self { connection };
         // No optimistic claim based on accepting a PRAGMA: verify the actual
         // mode and limits. Unsupported foundation behavior fails closed.
-        let rows = journal.connection.query_with_params("PRAGMA journal_mode = DELETE", &[]).map_err(|_| JobError::Journal)?;
+        let rows = drive_fsqlite_future(
+            journal
+                .connection
+                .query_with_params("PRAGMA journal_mode = DELETE", &[]),
+        )
+        .map_err(|_| JobError::Journal)?;
         match rows.as_slice() {
             [row] if matches!(row.get(0), Some(SqliteValue::Text(mode)) if mode.as_str().eq_ignore_ascii_case("delete")) => {},
             _ => return Err(JobError::Journal),
         }
-        journal.connection.execute_batch("PRAGMA synchronous = FULL; PRAGMA page_size = 4096;").map_err(|_| JobError::Journal)?;
+        drive_fsqlite_future(
+            journal
+                .connection
+                .execute_batch("PRAGMA synchronous = FULL; PRAGMA page_size = 4096;"),
+        )
+        .map_err(|_| JobError::Journal)?;
         if journal.integer("PRAGMA synchronous")? != 2 || journal.integer("PRAGMA page_size")? != 4096 {
             return Err(JobError::Journal);
         }
@@ -53,7 +67,8 @@ impl Journal {
         Ok(journal)
     }
     fn integer(&self, sql: &str) -> Result<u64, JobError> {
-        let rows = self.connection.query_with_params(sql, &[]).map_err(|_| JobError::Journal)?;
+        let rows = drive_fsqlite_future(self.connection.query_with_params(sql, &[]))
+            .map_err(|_| JobError::Journal)?;
         match rows.as_slice() {
             [row] => match row.get(0) {
                 Some(SqliteValue::Integer(n)) => u64::try_from(*n).map_err(|_| JobError::Corrupt),
@@ -68,14 +83,16 @@ impl Journal {
         Ok(())
     }
     pub fn create_schema(&self) -> Result<(), JobError> {
-        self.connection.execute_batch(
+        drive_fsqlite_future(self.connection.execute_batch(
             "CREATE TABLE job_header (ordinal INTEGER PRIMARY KEY, body TEXT NOT NULL);\
-             CREATE TABLE job_items (ordinal INTEGER PRIMARY KEY, body TEXT NOT NULL);"
-        ).map_err(|_| JobError::Journal)
+             CREATE TABLE job_items (ordinal INTEGER PRIMARY KEY, body TEXT NOT NULL);",
+        ))
+        .map_err(|_| JobError::Journal)
     }
     pub fn read<T: DeserializeOwned + Serialize>(&self, table: Table, ordinal: u64, key: &JobSecret) -> Result<T, JobError> {
         let parameter = SqliteValue::Integer(i64::try_from(ordinal).map_err(|_| JobError::Limit)?);
-        let rows = self.connection.query_with_params(table.read(), &[parameter]).map_err(|_| JobError::Journal)?;
+        let rows = drive_fsqlite_future(self.connection.query_with_params(table.read(), &[parameter]))
+            .map_err(|_| JobError::Journal)?;
         let row = match rows.as_slice() { [row] => row, _ => return Err(JobError::Corrupt) };
         let text = match (row.get(0), row.get(1)) {
             (Some(SqliteValue::Integer(n)), Some(SqliteValue::Text(text)))
@@ -99,18 +116,23 @@ impl Journal {
         let sealed = bounded_json(&SealedRef { body: value, mac }, ROW_BYTES)?;
         let text = String::from_utf8(sealed).map_err(|_| JobError::Serialization)?;
         let parameters = [SqliteValue::Integer(i64::try_from(ordinal).map_err(|_| JobError::Limit)?), SqliteValue::Text(text.into())];
-        if self.connection.execute_with_params(table.write(insert), &parameters).map_err(|_| JobError::Journal)? != 1 {
+        if drive_fsqlite_future(self.connection.execute_with_params(table.write(insert), &parameters))
+            .map_err(|_| JobError::Journal)?
+            != 1
+        {
             return Err(JobError::Corrupt);
         }
         Ok(())
     }
     pub fn transaction<T>(&self, operation: impl FnOnce(&Self) -> Result<T, JobError>) -> Result<T, JobError> {
-        self.connection.execute_batch("BEGIN IMMEDIATE").map_err(|_| JobError::Journal)?;
+        drive_fsqlite_future(self.connection.execute_batch("BEGIN IMMEDIATE"))
+            .map_err(|_| JobError::Journal)?;
         let mut transaction = Transaction { journal: self, committed: false };
         let result = operation(self)?;
         // Failure can be ambiguous. The owner poisons the current session and
         // requires authenticated recovery; it never retries COMMIT in place.
-        self.connection.execute_batch("COMMIT").map_err(|_| JobError::Journal)?;
+        drive_fsqlite_future(self.connection.execute_batch("COMMIT"))
+            .map_err(|_| JobError::Journal)?;
         transaction.committed = true;
         Ok(result)
     }
@@ -118,6 +140,8 @@ impl Journal {
 struct Transaction<'a> { journal: &'a Journal, committed: bool }
 impl Drop for Transaction<'_> {
     fn drop(&mut self) {
-        if !self.committed { let _ = self.journal.connection.execute_batch("ROLLBACK"); }
+        if !self.committed {
+            let _ = drive_fsqlite_future(self.journal.connection.execute_batch("ROLLBACK"));
+        }
     }
 }

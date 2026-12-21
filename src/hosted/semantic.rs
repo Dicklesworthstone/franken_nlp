@@ -1,7 +1,7 @@
 //! One admitted INT8 extraction and explicitly requested correlated review.
 //! Both stages share one native engine, physical invocation and work ceiling.
 use super::*;
-mod document;
+pub(crate) mod document;
 pub use document::{Int8SemanticObjectDocumentHostLimits, Int8SemanticObjectDocumentRequirements,
     int8_semantic_object_document_requirements};
 use crate::{

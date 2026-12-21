@@ -84,7 +84,6 @@ impl<'weights> Int4CohortEngine<'weights> {
     pub fn with_kernel(mut self, kernel: PackedInt4Kernel) -> Self { self.kernel = kernel; self }
     /// Install one admitted team for the entire cohort. The host owns physical
     /// formation and drain; native execution can only dispatch projection rows.
-    #[cfg(any(feature = "asupersync-runtime", test))]
     pub(crate) fn with_projection_executor(mut self,
         executor: &'weights mut (dyn Int4ProjectionExecutor + 'weights)) -> Result<Self, StrictInt4Error> {
         projection::check_binding(self.weights.identity(), self.kernel.kind(), executor)?;

@@ -172,7 +172,10 @@ pub(super) fn planner_for_policy(facts: &ArtifactIdentity, document: &DocumentLi
     Ok((Arc::new(planner), Arc::new(vocabulary)))
 }
 
-fn judge_identity(mut identity: crate::ExecutionIdentity, judge: &JudgePlanner) -> crate::ExecutionIdentity {
+fn judge_identity(
+    mut identity: crate::execution_identity::ExecutionIdentity,
+    judge: &JudgePlanner,
+) -> crate::execution_identity::ExecutionIdentity {
     identity.task_spec = "judge-v1".to_owned();
     identity.tokenizer_digest = judge.tokenizer_digest();
     identity.template_digest = *judge.template_digest();

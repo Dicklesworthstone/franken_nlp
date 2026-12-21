@@ -196,7 +196,7 @@ fn refill_contexts(members: &[Int4ChatBatchMember], active: usize) -> Result<Vec
     let longest = members.iter().map(|member| member.context_tokens).max()
         .filter(|&context| context != 0).ok_or(HostedError::Limits("INT4 refill context"))?;
     let width = members[0].prepared.native_plan().group_width();
-    let slot = Int4MemoryRequirement::for_context(longest, width).map_err(HostedError::Native)?;
+    let slot = Int4MemoryRequirement::for_context(longest, width).map_err(super::native_error)?;
     if members.iter().any(|member| slot.kv_bytes > member.prepared.task_plan().ir().budget().max_kv_bytes) {
         return Err(HostedError::Limits("INT4 refill slot exceeds queued task KV ceiling"));
     }

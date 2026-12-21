@@ -717,6 +717,33 @@ impl MetadataStore {
 }
 
 #[cfg(feature = "metadata-store")]
+pub(crate) fn drive_fsqlite_future<F: std::future::Future>(future: F) -> F::Output {
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Wake, Waker};
+    use std::thread::{self, Thread};
+
+    struct ThreadWaker(Thread);
+    impl Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut pinned = std::pin::pin!(future);
+    loop {
+        match pinned.as_mut().poll(&mut cx) {
+            Poll::Ready(value) => return value,
+            Poll::Pending => thread::park(),
+        }
+    }
+}
+
+#[cfg(feature = "metadata-store")]
 pub struct EnabledMetadataStore {
     connection: fsqlite::Connection,
 }
@@ -728,7 +755,7 @@ impl EnabledMetadataStore {
         let path = database_path
             .to_str()
             .ok_or(StorageError::InvalidDatabasePath)?;
-        let connection = fsqlite::Connection::open(path)
+        let connection = drive_fsqlite_future(fsqlite::Connection::open(path))
             .map_err(|_| StorageError::DatabaseOperationFailed { operation: "open" })?;
         let store = Self { connection };
         store.initialize_schema()?;
@@ -736,58 +763,57 @@ impl EnabledMetadataStore {
     }
 
     fn initialize_schema(&self) -> Result<(), StorageError> {
-        self.connection
-            .execute_batch(
-                "CREATE TABLE IF NOT EXISTS jobs (\
-                    job_id INTEGER PRIMARY KEY,\
-                    manifest_digest TEXT NOT NULL,\
-                    state TEXT NOT NULL,\
-                    created_at_ms INTEGER NOT NULL,\
-                    updated_at_ms INTEGER NOT NULL\
-                );\
-                CREATE TABLE IF NOT EXISTS items (\
-                    item_id INTEGER PRIMARY KEY,\
-                    job_id INTEGER NOT NULL,\
-                    input_digest TEXT NOT NULL,\
-                    state TEXT NOT NULL,\
-                    attempt_count INTEGER NOT NULL,\
-                    updated_at_ms INTEGER NOT NULL\
-                );\
-                CREATE TABLE IF NOT EXISTS state_transitions (\
-                    transition_id INTEGER PRIMARY KEY,\
-                    job_id INTEGER NOT NULL,\
-                    item_id INTEGER NOT NULL,\
-                    state TEXT NOT NULL,\
-                    recorded_at_ms INTEGER NOT NULL\
-                );\
-                CREATE TABLE IF NOT EXISTS attempts (\
-                    attempt_id INTEGER PRIMARY KEY,\
-                    job_id INTEGER NOT NULL,\
-                    item_id INTEGER NOT NULL,\
-                    attempt_number INTEGER NOT NULL,\
-                    state TEXT NOT NULL,\
-                    recorded_at_ms INTEGER NOT NULL\
-                );\
-                CREATE TABLE IF NOT EXISTS metrics (\
-                    metric_id INTEGER PRIMARY KEY,\
-                    job_id INTEGER NOT NULL,\
-                    item_id INTEGER NOT NULL,\
-                    kind_code INTEGER NOT NULL,\
-                    value REAL NOT NULL,\
-                    recorded_at_ms INTEGER NOT NULL\
-                );\
-                CREATE TABLE IF NOT EXISTS errors (\
-                    error_id INTEGER PRIMARY KEY,\
-                    job_id INTEGER NOT NULL,\
-                    item_id INTEGER NOT NULL,\
-                    error_code INTEGER NOT NULL,\
-                    context_code INTEGER NOT NULL,\
-                    recorded_at_ms INTEGER NOT NULL\
-                );",
-            )
-            .map_err(|_| StorageError::DatabaseOperationFailed {
-                operation: "initialize schema",
-            })
+        drive_fsqlite_future(self.connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS jobs (\
+                job_id INTEGER PRIMARY KEY,\
+                manifest_digest TEXT NOT NULL,\
+                state TEXT NOT NULL,\
+                created_at_ms INTEGER NOT NULL,\
+                updated_at_ms INTEGER NOT NULL\
+            );\
+            CREATE TABLE IF NOT EXISTS items (\
+                item_id INTEGER PRIMARY KEY,\
+                job_id INTEGER NOT NULL,\
+                input_digest TEXT NOT NULL,\
+                state TEXT NOT NULL,\
+                attempt_count INTEGER NOT NULL,\
+                updated_at_ms INTEGER NOT NULL\
+            );\
+            CREATE TABLE IF NOT EXISTS state_transitions (\
+                transition_id INTEGER PRIMARY KEY,\
+                job_id INTEGER NOT NULL,\
+                item_id INTEGER NOT NULL,\
+                state TEXT NOT NULL,\
+                recorded_at_ms INTEGER NOT NULL\
+            );\
+            CREATE TABLE IF NOT EXISTS attempts (\
+                attempt_id INTEGER PRIMARY KEY,\
+                job_id INTEGER NOT NULL,\
+                item_id INTEGER NOT NULL,\
+                attempt_number INTEGER NOT NULL,\
+                state TEXT NOT NULL,\
+                recorded_at_ms INTEGER NOT NULL\
+            );\
+            CREATE TABLE IF NOT EXISTS metrics (\
+                metric_id INTEGER PRIMARY KEY,\
+                job_id INTEGER NOT NULL,\
+                item_id INTEGER NOT NULL,\
+                kind_code INTEGER NOT NULL,\
+                value REAL NOT NULL,\
+                recorded_at_ms INTEGER NOT NULL\
+            );\
+            CREATE TABLE IF NOT EXISTS errors (\
+                error_id INTEGER PRIMARY KEY,\
+                job_id INTEGER NOT NULL,\
+                item_id INTEGER NOT NULL,\
+                error_code INTEGER NOT NULL,\
+                context_code INTEGER NOT NULL,\
+                recorded_at_ms INTEGER NOT NULL\
+            );",
+        ))
+        .map_err(|_| StorageError::DatabaseOperationFailed {
+            operation: "initialize schema",
+        })
     }
 
     fn record_job(&self, record: JobMetadata) -> Result<(), StorageError> {
@@ -798,15 +824,14 @@ impl EnabledMetadataStore {
             sqlite_integer(record.created_at_ms)?,
             sqlite_integer(record.updated_at_ms)?,
         ];
-        self.connection
-            .execute_with_params(
-                "INSERT INTO jobs (job_id, manifest_digest, state, created_at_ms, updated_at_ms) \
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                &parameters,
-            )
-            .map_err(|_| StorageError::DatabaseOperationFailed {
-                operation: "record job",
-            })?;
+        drive_fsqlite_future(self.connection.execute_with_params(
+            "INSERT INTO jobs (job_id, manifest_digest, state, created_at_ms, updated_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            &parameters,
+        ))
+        .map_err(|_| StorageError::DatabaseOperationFailed {
+            operation: "record job",
+        })?;
         Ok(())
     }
 
@@ -819,15 +844,14 @@ impl EnabledMetadataStore {
             fsqlite::SqliteValue::Integer(i64::from(record.attempt_count)),
             sqlite_integer(record.updated_at_ms)?,
         ];
-        self.connection
-            .execute_with_params(
-                "INSERT INTO items (item_id, job_id, input_digest, state, attempt_count, updated_at_ms) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                &parameters,
-            )
-            .map_err(|_| StorageError::DatabaseOperationFailed {
-                operation: "record item",
-            })?;
+        drive_fsqlite_future(self.connection.execute_with_params(
+            "INSERT INTO items (item_id, job_id, input_digest, state, attempt_count, updated_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            &parameters,
+        ))
+        .map_err(|_| StorageError::DatabaseOperationFailed {
+            operation: "record item",
+        })?;
         Ok(())
     }
 
@@ -839,30 +863,27 @@ impl EnabledMetadataStore {
             fsqlite::SqliteValue::Text(record.state.as_database_value().into()),
             sqlite_integer(record.recorded_at_ms)?,
         ];
-        self.connection
-            .execute_with_params(
-                "INSERT INTO state_transitions (transition_id, job_id, item_id, state, recorded_at_ms) \
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                &parameters,
-            )
-            .map_err(|_| StorageError::DatabaseOperationFailed {
-                operation: "record state transition",
-            })?;
+        drive_fsqlite_future(self.connection.execute_with_params(
+            "INSERT INTO state_transitions (transition_id, job_id, item_id, state, recorded_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            &parameters,
+        ))
+        .map_err(|_| StorageError::DatabaseOperationFailed {
+            operation: "record state transition",
+        })?;
         let state_parameters = [
             fsqlite::SqliteValue::Text(record.state.as_database_value().into()),
             sqlite_integer(record.recorded_at_ms)?,
             sqlite_integer(record.item_id.get())?,
             sqlite_integer(record.job_id.get())?,
         ];
-        let updated = self
-            .connection
-            .execute_with_params(
-                "UPDATE items SET state = ?1, updated_at_ms = ?2 WHERE item_id = ?3 AND job_id = ?4",
-                &state_parameters,
-            )
-            .map_err(|_| StorageError::DatabaseOperationFailed {
-                operation: "apply item state transition",
-            })?;
+        let updated = drive_fsqlite_future(self.connection.execute_with_params(
+            "UPDATE items SET state = ?1, updated_at_ms = ?2 WHERE item_id = ?3 AND job_id = ?4",
+            &state_parameters,
+        ))
+        .map_err(|_| StorageError::DatabaseOperationFailed {
+            operation: "apply item state transition",
+        })?;
         if updated != 1 {
             return Err(StorageError::DatabaseOperationFailed {
                 operation: "apply exactly one item state transition",
@@ -880,15 +901,14 @@ impl EnabledMetadataStore {
             fsqlite::SqliteValue::Text(record.state.as_database_value().into()),
             sqlite_integer(record.recorded_at_ms)?,
         ];
-        self.connection
-            .execute_with_params(
-                "INSERT INTO attempts (attempt_id, job_id, item_id, attempt_number, state, recorded_at_ms) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                &parameters,
-            )
-            .map_err(|_| StorageError::DatabaseOperationFailed {
-                operation: "record attempt",
-            })?;
+        drive_fsqlite_future(self.connection.execute_with_params(
+            "INSERT INTO attempts (attempt_id, job_id, item_id, attempt_number, state, recorded_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            &parameters,
+        ))
+        .map_err(|_| StorageError::DatabaseOperationFailed {
+            operation: "record attempt",
+        })?;
         Ok(())
     }
 
@@ -901,15 +921,14 @@ impl EnabledMetadataStore {
             fsqlite::SqliteValue::Float(record.value),
             sqlite_integer(record.recorded_at_ms)?,
         ];
-        self.connection
-            .execute_with_params(
-                "INSERT INTO metrics (metric_id, job_id, item_id, kind_code, value, recorded_at_ms) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                &parameters,
-            )
-            .map_err(|_| StorageError::DatabaseOperationFailed {
-                operation: "record metric",
-            })?;
+        drive_fsqlite_future(self.connection.execute_with_params(
+            "INSERT INTO metrics (metric_id, job_id, item_id, kind_code, value, recorded_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            &parameters,
+        ))
+        .map_err(|_| StorageError::DatabaseOperationFailed {
+            operation: "record metric",
+        })?;
         Ok(())
     }
 
@@ -922,15 +941,14 @@ impl EnabledMetadataStore {
             fsqlite::SqliteValue::Integer(i64::from(record.summary.context_code)),
             sqlite_integer(record.recorded_at_ms)?,
         ];
-        self.connection
-            .execute_with_params(
-                "INSERT INTO errors (error_id, job_id, item_id, error_code, context_code, recorded_at_ms) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                &parameters,
-            )
-            .map_err(|_| StorageError::DatabaseOperationFailed {
-                operation: "record typed error",
-            })?;
+        drive_fsqlite_future(self.connection.execute_with_params(
+            "INSERT INTO errors (error_id, job_id, item_id, error_code, context_code, recorded_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            &parameters,
+        ))
+        .map_err(|_| StorageError::DatabaseOperationFailed {
+            operation: "record typed error",
+        })?;
         Ok(())
     }
 
@@ -958,9 +976,7 @@ impl EnabledMetadataStore {
                 });
             }
         };
-        let rows = self
-            .connection
-            .query_with_params(query, &parameters)
+        let rows = drive_fsqlite_future(self.connection.query_with_params(query, &parameters))
             .map_err(|_| StorageError::DatabaseOperationFailed {
                 operation: "read stored state",
             })?;

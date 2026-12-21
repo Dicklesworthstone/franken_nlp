@@ -678,7 +678,6 @@ impl Write for BoundedOutput {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CandidateError {
     Arguments,
-    #[cfg(not(feature = "asupersync-runtime"))]
     Unavailable,
     Input, Memory, Runtime, Model, Identity, Planning, Timeout, Execution, Output, Batch,
     /// Retains the original terminal cause after native workers and their
@@ -689,8 +688,7 @@ impl CandidateError {
     fn message(self) -> &'static str {
         match self {
             Self::Arguments => "invalid or inconsistent finite limits/options",
-            #[cfg(not(feature = "asupersync-runtime"))]
-            Self::Unavailable => "this build requires the asupersync-runtime feature for candidate inference",
+            Self::Unavailable => "this build requires the required runtime/storage feature for this command",
             Self::Input => "input refused: check byte limits, UTF-8 and the selected task input/options contract",
             Self::Memory => "process preparation memory admission failed",
             Self::Runtime => "process runtime initialization refused",

@@ -283,4 +283,11 @@ pub(in crate::hosted) fn run_population<P: DurableBatchProcessor, C: DecodeStepC
     if materialize { runner.materialize_ordered(control) } else { Ok(progress) }
 }
 
+fn checkpoint(control: &mut RunControl) -> Result<(), HostedError> {
+    match control.checkpoint(0) {
+        Some(cause) => Err(HostedError::Native(StrictInt8Error::Cancelled(cause))),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)] mod tests;

@@ -64,7 +64,7 @@ pub(super) struct SampledSentimentCommand {
     top_p_ppm: u32,
     /// Independent addressed generations per axis; all must complete.
     #[arg(long, default_value_t = 4)]
-    samples: usize,
+    pub(in crate::candidate_cli) samples: usize,
     #[arg(long, default_value_t = 512)]
     max_justification_chars: usize,
     #[arg(long, default_value_t = 8192)]

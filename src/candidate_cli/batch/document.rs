@@ -255,7 +255,7 @@ impl BatchCommand {
     /// The complete map frontier coexists with the stream compiler/transport
     /// owner. Bound one active document, never multiply retained bytes by the
     /// number of input records. The shared schema is independently retained.
-    pub(super) fn schedule_document_reserve(&self) -> Result<(u64, u64), CandidateError> {
+    pub(in crate::candidate_cli) fn schedule_document_reserve(&self) -> Result<(u64, u64), CandidateError> {
         let Some(d) = self.document_settings()? else {
             return Ok((0, self.host.max_new_tokens as u64));
         };
