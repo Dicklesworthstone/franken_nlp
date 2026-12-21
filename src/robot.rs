@@ -1,3 +1,4 @@
+// fnlp-claim: robot-schema-contract; wording=targeted
 //! Versioned, data-only robot-mode NDJSON surface.
 //!
 //! This is intentionally a typed emission skeleton. Parsing external NDJSON

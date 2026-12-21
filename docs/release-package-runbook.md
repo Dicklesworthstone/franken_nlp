@@ -1,3 +1,4 @@
+<!-- fnlp-claim: portable-quant-v1-identity-or-fallback; wording=targeted -->
 # Model release packaging runbook
 
 This runbook packages one immutable Generic `.fnlpq` artifact for a draft GitHub Release. It never rewrites a release asset, uses no wildcard upload, and treats an old release as permanently downloadable by an offline client that already holds its manifest.

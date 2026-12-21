@@ -1,3 +1,4 @@
+<!-- fnlp-claim: portable-quant-v1-identity-or-fallback; wording=targeted -->
 # Changelog
 
 All notable changes to `franken_nlp` will be recorded here.

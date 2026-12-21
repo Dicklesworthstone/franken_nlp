@@ -1,3 +1,4 @@
+// fnlp-claim: cli-target-system-identity; wording=targeted
 //! Public command dispatch. Existing maintainer commands remain byte-identical
 //! in cli_existing.rs; task commands share their root help and argument parser.
 use std::{ffi::OsString, io::{self, BufRead, IsTerminal, Write}, process::ExitCode};

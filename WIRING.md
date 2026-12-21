@@ -19,14 +19,31 @@ The required retained DSR terminal receipt schema is:
 DSR_CHECKPOINT source_sha=<40-lower-hex> source_tree=clean production_graph=production entrypoint=scripts/check.sh dsr_run_id=<stable-id> result=PASS|FAIL
 ```
 
-At the current implementation snapshot, that receipt cannot yet be minted:
+At the current implementation snapshot, the three initial setup blockers have
+been landed in-tree, while the controller-owned DSR terminal receipt itself
+remains **UNRUN / BLOCKED** on remaining `scripts/check.sh` gates and owner DSR
+execution:
 
-- `Cargo.toml` does not define the named `production` feature;
-- `scripts/check.sh` invokes Cargo on the default feature graph rather than the
-  named release graph;
-- the release-graph dependency-policy script has not landed, so the check
-  entrypoint cannot yet reject Rayon or multiple `asupersync` sources in the
-  selected product closure.
+- `Cargo.toml` now defines the named `production` feature
+  (`["asupersync-runtime", "metadata-store", "frankentorch-leaves"]`);
+- `scripts/check.sh` enforces `CHECK_FEATURE_GRAPH=production` (rejecting
+  default-empty and `--all-features`) and passes its 6-case selftest
+  (`scripts/test_check.sh`);
+- `scripts/check_dependency_policy.sh` and `scripts/check_suite_lock.sh` have
+  landed and pass on `--locked --features production` (`asupersync=0.7.0`
+  count=1, `rayon` count=0, `test-internals` absent, `SUITE_LOCK` drift=none);
+- remaining pre-DSR `scripts/check.sh` blockers observed on Linux
+  `x86_64-unknown-linux-gnu` (`nightly-2026-08-31` / `1.100.0-nightly`):
+  1. repository-wide `cargo fmt --check` drift (`1,115,415` diff lines);
+  2. `scripts/check_toolchain.sh` pin mismatch (`TOOLCHAIN.lock` expects
+     `1.99.0-nightly` / `2026-07-19` / LLVM `22.1.8` vs `rust-toolchain.toml`
+     `nightly-2026-08-31` / `1.100.0-nightly` / LLVM `23.1.0`);
+  3. `cargo check --locked --features production --all-targets` (`lib test`
+     currently has 79 pre-existing unit-test compile errors and 37 lib warnings,
+     although production library + `fnlp`/`franken_nlp` binaries compile and
+     `tests/audit03_production_and_local_model.rs` passes 3/3);
+  4. controller-owned `/dsr` checkpoint receipt (`DSR_CHECKPOINT`) has not yet
+     been minted by the owner's DSR runner (`UNRUN`).
 
 The earlier repository-authority blocker is now resolved without creating build
 evidence. Commit `8cb62536e72388a52ddd0a47e3cddb7edd72f635` retained
@@ -207,5 +224,5 @@ BOOTSTRAP campaign-wiring RESULT=PASS-WITH-NOTE detail=owner-approved 11/12-work
 ## Current verdict
 
 ```text
-DSR_AUTHORITY RESULT=BLOCKED detail=exact clean-SHA DSR PASS|FAIL receipt for scripts/check.sh on production plus live br/bv/Mail wiring not yet retained
+DSR_AUTHORITY RESULT=BLOCKED detail=production graph and dependency/suite-lock/claims scripts landed, but exact clean-SHA DSR PASS|FAIL receipt for scripts/check.sh remains UNRUN (pre-existing fmt, toolchain-lock, and lib-test compile failures remain)
 ```

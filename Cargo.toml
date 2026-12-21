@@ -25,6 +25,10 @@ required-features = ["asupersync-census"]
 
 [features]
 default = []
+# Named production release closure selected by scripts/check.sh and DSR
+# checkpoints: unified crates.io asupersync + metadata-store + reviewed
+# no-Rayon frankentorch leaves. Never includes asupersync-census/test-internals.
+production = ["asupersync-runtime", "metadata-store", "frankentorch-leaves"]
 asupersync-runtime = ["dep:asupersync"]
 # Census-only: exposes the pin's test-internals constructors (Cx::for_testing,
 # Scope::new) for the OQ-35 executable census. Never part of the release graph.

@@ -26,6 +26,12 @@ make_fixture_tree() {
     cp "${CHECK_SOURCE}" "${fixture_root}/scripts/check.sh"
     cp "${TENSOR_CENSUS_GENERATOR_SOURCE}" "${fixture_root}/scripts/gen_tensor_census.py"
     cp "${TENSOR_CENSUS_ARTIFACT_SOURCE}" "${fixture_root}/docs/truth-pack/tensor_census.json"
+    cat >"${fixture_root}/scripts/validate_adrs.py" <<'PY'
+print("ADR_REGISTRY RESULT=PASS adrs=0")
+PY
+    cat >"${fixture_root}/scripts/validate_platform_surfaces.py" <<'PY'
+print("PLATFORM_SURFACES RESULT=PASS")
+PY
     chmod +x "${fixture_root}/scripts/check.sh"
     cat >"${fixture_root}/bin/cargo" <<'CARGO'
 #!/usr/bin/env bash
@@ -40,6 +46,7 @@ fi
 exit 0
 CARGO
     chmod +x "${fixture_root}/bin/cargo"
+    printf '%s\n' '[package]' 'name = "fixture"' 'version = "0.1.0"' '' '[features]' 'default = []' 'production = []' >"${fixture_root}/Cargo.toml"
     printf '%s\n' '# Fixture' >"${fixture_root}/README.md"
     printf '%s\n' '# Fixture docs' >"${fixture_root}/docs/fixture.md"
     printf '%s' "${fixture_root}"
@@ -49,11 +56,10 @@ run_fixture_check() {
     local fixture_root="$1"
     local output_path="$2"
     shift 2
-    if PATH="${fixture_root}/bin:${SYSTEM_PATH}" CHECK_LOG_DIR="${fixture_root}/logs" "$@" \
-        "${fixture_root}/scripts/check.sh" >"${output_path}" 2>&1; then
-        return 0
-    fi
-    return $?
+    local rc=0
+    PATH="${fixture_root}/bin:${SYSTEM_PATH}" CHECK_LOG_DIR="${fixture_root}/logs" "$@" \
+        "${fixture_root}/scripts/check.sh" >"${output_path}" 2>&1 || rc=$?
+    return "${rc}"
 }
 
 assert_contains() {
@@ -149,13 +155,29 @@ case_duplicate_target_warning_fails() {
     printf 'CHECK_SELFTEST case=warning-grep result=PASS scratch=%s\n' "${fixture_root}"
 }
 
+case_non_production_feature_graph_fails_closed() {
+    local fixture_root output_path
+    fixture_root="$(make_fixture_tree non-prod-graph)"
+    output_path="${fixture_root}/non-prod.log"
+    if run_fixture_check "${fixture_root}" "${output_path}" env CHECK_FEATURE_GRAPH=default; then
+        fail_case non-production-graph
+        return
+    fi
+    if ! assert_contains "${output_path}" 'CHECK section=bootstrap result=FAIL'; then
+        fail_case non-production-graph
+        return
+    fi
+    printf 'CHECK_SELFTEST case=non-production-graph result=PASS scratch=%s\n' "${fixture_root}"
+}
+
 main() {
     for case_function in \
         case_clean_scaffold \
         case_tensor_census_drift_fails_before_cargo \
         case_fmt_failure_is_fail_fast \
         case_dead_doc_link_fails \
-        case_duplicate_target_warning_fails; do
+        case_duplicate_target_warning_fails \
+        case_non_production_feature_graph_fails_closed; do
         CASE_COUNT=$((CASE_COUNT + 1))
         "${case_function}"
     done

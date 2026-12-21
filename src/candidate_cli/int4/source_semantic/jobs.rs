@@ -40,7 +40,6 @@ pub(in crate::candidate_cli::int4) fn definitions() -> Vec<clap::Command> {
                         "The CLI quotes complete preparation, population, native, combined output, journal, serializer and team memory before key/source-options/population/model IO after bounded semantic-options and limits reads. Source conversion, independently pinned snapshots and optional snapshot saving share the route. Record-specific semantic admission occurs during preparation; a refused record never becomes a successful abstention. ",
                         "Stdout is metadata only. --materialize publishes verified materialized.ndjson after all items commit. Failure after durable acknowledgement does not imply rollback. Review remains an experimental uncalibrated same-model diagnostic; original semantic_support stays not_assessed. No repair, acceptance authority, automatic retry, selected rows, cohorts, sampling, thinking or tools. Requires metadata-store and asupersync-runtime on Linux x86-64/AArch64."))
                     .after_help(job_cli::INPUT_RETENTION_HELP)
-                    .mut_arg("store_results", |arg| arg.help("Required consent to retain private source results and complete reviews in the protected spool"))
                     .mut_arg("options", |arg| arg.help("Fixed complete source-task options for every item; omitted uses the typed task default"))
                     .mut_arg("input", |arg| arg.help(match kind {
                         Kind::Summarize => "COMPLETE original {id,text} NDJSON; omit with --use-retained-input; '-' reads stdin",
@@ -48,6 +47,7 @@ pub(in crate::candidate_cli::int4) fn definitions() -> Vec<clap::Command> {
                     }))
                     .mut_arg("max_input_bytes", |arg| arg.help("Outer record and complete decoded source-input cap; immutable JobLimits item cap must fit"))
                     .mut_arg("max_checkpoints", |arg| arg.help("Checkpoints for this invocation; persisted work and attempts never renew")))
+                    .mut_arg("store_results", |arg| arg.help("Required consent to retain private source results and complete reviews in the protected spool"))
             };
             let start = operation("start", "Create an explicitly retained source-result and complete-review population");
             let resume = operation("resume", "Authenticate the frozen source-review job and run pending records")

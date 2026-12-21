@@ -2,9 +2,8 @@
 # Canonical validation entrypoint for an occasional controller-authorized DSR
 # checkpoint at one clean immutable SHA. Ordinary panes never invoke this
 # script, Cargo, RCH, DSR, or GitHub Actions; direct RCH/GHA output is
-# non-authoritative. A release-authority receipt also requires this entrypoint
-# to select the explicitly named `production` graph; until that wiring lands,
-# WIRING.md correctly reports the DSR checkpoint as BLOCKED.
+# non-authoritative. This entrypoint always selects the explicitly named
+# `production` feature graph (never default-empty and never `--all-features`).
 #
 # CHECK_UBS_TIMEOUT_S bounds `ubs --diff` (default: 180 seconds).  UBS is
 # intentionally optional only when its binary is absent; every other gate is
@@ -16,6 +15,7 @@ readonly CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
 readonly CHECK_LOG_DIR="${CHECK_LOG_DIR:-${CARGO_TARGET_DIR}/check-logs}"
 readonly CHECK_RUN_ID="${CHECK_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
 readonly CHECK_UBS_TIMEOUT_S="${CHECK_UBS_TIMEOUT_S:-180}"
+readonly CHECK_FEATURE_GRAPH="${CHECK_FEATURE_GRAPH:-production}"
 export CARGO_TARGET_DIR
 
 CHECK_SECTIONS=0
@@ -30,6 +30,20 @@ case "${CHECK_UBS_TIMEOUT_S}" in
     ''|*[!0-9]*) usage_error 'CHECK_UBS_TIMEOUT_S must be a positive integer' ;;
     0) usage_error 'CHECK_UBS_TIMEOUT_S must be greater than zero' ;;
 esac
+
+case "${CHECK_FEATURE_GRAPH}" in
+    production) ;;
+    *) usage_error 'CHECK_FEATURE_GRAPH must be explicitly set to production (default-empty and --all-features are forbidden)' ;;
+esac
+
+if [[ ! -f "${REPO_ROOT}/Cargo.toml" ]] || ! awk '
+    /^[[:space:]]*\[features\][[:space:]]*$/ { in_features = 1; next }
+    in_features && /^[[:space:]]*\[/ { exit }
+    in_features && /^[[:space:]]*production[[:space:]]*=/ { found = 1; exit }
+    END { exit(found ? 0 : 1) }
+' "${REPO_ROOT}/Cargo.toml"; then
+    usage_error 'Cargo.toml does not declare the named production feature'
+fi
 
 mkdir -p "${CHECK_LOG_DIR}"
 cd "${REPO_ROOT}"
@@ -94,7 +108,7 @@ cargo_check_without_duplicate_target_warning() {
     local output_path="${CHECK_LOG_DIR}/${CHECK_RUN_ID}-cargo-check-output.log"
     local status
 
-    if cargo check --locked --all-targets >"${output_path}" 2>&1; then
+    if cargo check --locked --features "${CHECK_FEATURE_GRAPH}" --all-targets >"${output_path}" 2>&1; then
         status=0
     else
         status=$?
@@ -259,8 +273,8 @@ main() {
     run_section fmt cargo fmt --check
     run_section tensor-census validate_tensor_census
     run_section cargo-check cargo_check_without_duplicate_target_warning
-    run_section clippy cargo clippy --locked --all-targets -- -D warnings
-    run_section test cargo test --locked
+    run_section clippy cargo clippy --locked --features "${CHECK_FEATURE_GRAPH}" --all-targets -- -D warnings
+    run_section test cargo test --locked --features "${CHECK_FEATURE_GRAPH}"
     run_section doc-links validate_doc_links
     run_section adr-registry python3 scripts/validate_adrs.py
     run_section platform-surfaces validate_platform_surfaces
