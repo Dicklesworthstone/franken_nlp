@@ -13,6 +13,7 @@ pub mod calibration;
 mod candidate_cli;
 pub mod canonjson;
 pub mod cli;
+pub mod constrained_decoder;
 pub mod corpus;
 pub mod error;
 pub mod execution_identity;
